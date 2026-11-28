@@ -522,12 +522,39 @@ pub fn route(logits: &Tensor, bias: Option<&Tensor>, k: usize, scale: f32) -> Re
 
 /// Routed experts of one layer as stored: `fmt` 0 Q8, 1 NVFP4; gate_up `[E, 2I, H]` (gate rows
 /// first), down `[E, H, I]`; per-expert f32 scales.
+/// Expert weight bytes: on the device, or in pinned host memory mapped into the device address
+/// space (`--moe-strategy offload`), which the kernels read over PCIe.
+pub enum WBuf {
+    Dev(Tensor),
+    Host(super::cuda::PinnedHost),
+}
+
+impl WBuf {
+    fn arg(&self) -> Result<A> {
+        match self {
+            WBuf::Dev(t) => p(t),
+            WBuf::Host(h) => Ok(A::P(h.dptr)),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            WBuf::Dev(t) => t.elem_count() * t.dtype().size_in_bytes(),
+            WBuf::Host(h) => h.len(),
+        }
+    }
+
+    pub fn is_host(&self) -> bool {
+        matches!(self, WBuf::Host(_))
+    }
+}
+
 pub struct ExpertWeights {
     pub fmt: u32,
-    pub gu_codes: Tensor,
-    pub gu_scales: Tensor,
-    pub dn_codes: Tensor,
-    pub dn_scales: Tensor,
+    pub gu_codes: WBuf,
+    pub gu_scales: WBuf,
+    pub dn_codes: WBuf,
+    pub dn_scales: WBuf,
     pub gs: Tensor,
     pub ds: Tensor,
     pub gs_host: Vec<f32>,
@@ -538,10 +565,12 @@ pub struct ExpertWeights {
 
 impl ExpertWeights {
     pub fn bytes(&self) -> usize {
-        [&self.gu_codes, &self.gu_scales, &self.dn_codes, &self.dn_scales]
-            .iter()
-            .map(|t| t.elem_count() * t.dtype().size_in_bytes())
-            .sum()
+        [&self.gu_codes, &self.gu_scales, &self.dn_codes, &self.dn_scales].iter().map(|t| t.bytes()).sum()
+    }
+
+    /// The weights live in host memory.
+    pub fn on_host(&self) -> bool {
+        self.gu_codes.is_host()
     }
 }
 
@@ -580,7 +609,7 @@ pub fn moe_gemv_parts(ew: &ExpertWeights, x: &Tensor, xq: Option<&QAct>, ids: &T
         ((ii / 32) as u32, pairs as u32, 1),
         256,
         0,
-        &[p(&ew.gu_codes)?, p(&ew.gu_scales)?, p(&ew.gs)?, p(&xq.q)?, p(&xq.d)?, p(ids)?, p(&aq)?, p(&ad)?, i(k), i(ii), i(h), A::F(beta), A::F(lb)],
+        &[ew.gu_codes.arg()?, ew.gu_scales.arg()?, p(&ew.gs)?, p(&xq.q)?, p(&xq.d)?, p(ids)?, p(&aq)?, p(&ad)?, i(k), i(ii), i(h), A::F(beta), A::F(lb)],
     )?;
     launch(
         dev,
@@ -588,7 +617,7 @@ pub fn moe_gemv_parts(ew: &ExpertWeights, x: &Tensor, xq: Option<&QAct>, ids: &T
         (h.div_ceil(32) as u32, t as u32, k as u32),
         256,
         0,
-        &[p(&ew.dn_codes)?, p(&ew.dn_scales)?, p(&ew.ds)?, p(&aq)?, p(&ad)?, p(ids)?, p(wts)?, p(&part)?, i(h), i(k), i(ii), i(h)],
+        &[ew.dn_codes.arg()?, ew.dn_scales.arg()?, p(&ew.ds)?, p(&aq)?, p(&ad)?, p(ids)?, p(wts)?, p(&part)?, i(h), i(k), i(ii), i(h)],
     )?;
     if parts_only {
         return Ok(part);
@@ -609,10 +638,10 @@ pub fn expert_dequant(ew: &ExpertWeights, e: usize, down: bool, out: &Tensor) ->
     launch(
         out.device(),
         &format!("ink_expert_dequant_{}", ew.fmt),
-        grid_stride(rows * cols / 2),
+        grid_stride(rows * cols / 32),
         256,
         0,
-        &[p(codes)?, p(scales)?, i(e), A::P(rows as u64), i(cols), A::F(g), p(out)?],
+        &[codes.arg()?, scales.arg()?, i(e), A::P(rows as u64), i(cols), A::F(g), p(out)?],
     )
 }
 

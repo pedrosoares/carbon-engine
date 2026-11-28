@@ -439,7 +439,7 @@ impl LayerStack {
         }
         #[cfg(feature = "cuda")]
         {
-            let body = inkling::Body::load(src, &cfg, &p.device)?;
+            let body = inkling::Body::load(src, &cfg, &p.device, moe_opts)?;
             let rotary = Rotary::new(&cfg, 1, &p)?;
             Ok(Self {
                 range,

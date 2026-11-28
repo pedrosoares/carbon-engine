@@ -841,26 +841,63 @@ extern "C" __global__ void ink_moe_sum(const float* part, float* y, int T, int K
     }
 }
 
-// Expert e's weights [rows, K] -> bf16 (prefill: then a dense GEMM).
+// Expert e's weights [rows, K] -> bf16 (prefill: then a dense GEMM). A thread makes 32
+// consecutive values from 16-byte loads (the weights may be host memory read over PCIe, where
+// narrow loads crawl). rows * K % 32 == 0. grid-stride over rows * K / 32.
+__device__ __forceinline__ void store_bf16x32(u16* out, const float* v) {
+    uint4* o = (uint4*)out;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        u32 w[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) w[j] = (u32)f2bf(v[q * 8 + 2 * j]) | ((u32)f2bf(v[q * 8 + 2 * j + 1]) << 16);
+        o[q] = make_uint4(w[0], w[1], w[2], w[3]);
+    }
+}
+
 extern "C" __global__ void ink_expert_dequant_0(const u8* codes, const u8* scales, int e, long rows, int K,
                                                 float g, u16* out) {
     const signed char* w = (const signed char*)codes + (long)e * rows * K;
     const u16* s = (const u16*)scales + (long)e * rows * (K / 32);
-    const long n = rows * K;
-    for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x)
-        out[i] = f2bf((float)w[i] * f16f(s[i >> 5]) * g);
+    const long n = rows * K / 32;
+    for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x) {
+        const int4 a = *(const int4*)(w + i * 32), b = *(const int4*)(w + i * 32 + 16);
+        const float d = f16f(s[i]) * g;
+        const signed char* c0 = (const signed char*)&a;
+        const signed char* c1 = (const signed char*)&b;
+        float v[32];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            v[j] = (float)c0[j] * d;
+            v[16 + j] = (float)c1[j] * d;
+        }
+        store_bf16x32(out + i * 32, v);
+    }
 }
 
 extern "C" __global__ void ink_expert_dequant_1(const u8* codes, const u8* scales, int e, long rows, int K,
                                                 float g, u16* out) {
     const u8* w = codes + (long)e * rows * (K / 2);
     const u8* s = scales + (long)e * rows * (K / 16);
-    const long n = rows * K;
+    const long n = rows * K / 32;
     for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x) {
-        const long grp = i >> 4;
-        const int v = i & 15;
-        const u32 c = w[grp * 8 + (v & 7)];
-        out[i] = f2bf(e2m1f(v < 8 ? (c & 15) : (c >> 4)) * e4m3f(s[grp]) * g);
+        // two 16-value groups: 8 code bytes each (value v < 8 in byte v's low nibble, else
+        // byte v - 8's high nibble) and one e4m3 scale each
+        const uint4 c = *(const uint4*)(w + i * 16);
+        const u16 sc = *(const u16*)(s + i * 2);
+        const u8* cb = (const u8*)&c;
+        float v[32];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const float d = e4m3f((u8)(h ? sc >> 8 : sc & 0xFF)) * g;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const u32 b = cb[h * 8 + j];
+                v[h * 16 + j] = e2m1f(b & 15) * d;
+                v[h * 16 + 8 + j] = e2m1f(b >> 4) * d;
+            }
+        }
+        store_bf16x32(out + i * 32, v);
     }
 }
 

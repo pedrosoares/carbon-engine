@@ -26,7 +26,8 @@
 use crate::batch::BatchMeta;
 use crate::config::{InklingConfig, ModelConfig};
 use crate::gguf::{Gguf, GgmlType, NVFP4_BLOCK};
-use crate::kernels::inkling::{self as k, ExpertWeights, KvSource, RowNorm, Tables, Q8};
+use crate::kernels::inkling::{self as k, ExpertWeights, KvSource, RowNorm, Tables, WBuf, Q8};
+use crate::model::moe::{MoeOptions, MoeStrategy};
 use crate::weights::WeightSource;
 use anyhow::{bail, ensure, Context, Result};
 use candle_core::{DType, Device, Tensor, D};
@@ -162,8 +163,24 @@ fn load_q8(g: &Gguf, names: &[String], dev: &Device) -> Result<Q8> {
     })
 }
 
-/// A 3-D expert tensor `[E, rows, cols]` in the kernels' layout: (codes, scales, format).
-fn load_expert_tensor(g: &Gguf, name: &str, dev: &Device) -> Result<(Tensor, Tensor, u32, [usize; 3])> {
+/// Bytes as an expert weight buffer: on `dev`, or (`host`) in pinned host memory mapped into
+/// its address space.
+fn weight_buf<T: candle_core::WithDType>(v: Vec<T>, host: bool, dev: &Device) -> Result<WBuf> {
+    if !host {
+        let n = v.len();
+        return Ok(WBuf::Dev(Tensor::from_vec(v, n, &Device::Cpu)?.to_device(dev)?));
+    }
+    let bytes = std::mem::size_of_val(v.as_slice());
+    let mut mem = crate::kernels::cuda::PinnedHost::new(dev.as_cuda_device()?, bytes)?;
+    // SAFETY: plain numeric values, read as their bytes
+    let src = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, bytes) };
+    mem.as_mut_slice().par_chunks_mut(1 << 22).zip(src.par_chunks(1 << 22)).for_each(|(d, s)| d.copy_from_slice(s));
+    Ok(WBuf::Host(mem))
+}
+
+/// A 3-D expert tensor `[E, rows, cols]` in the kernels' layout: (codes, scales, format), on
+/// the device or (`host`) in mapped host memory.
+fn load_expert_tensor(g: &Gguf, name: &str, host: bool, dev: &Device) -> Result<(WBuf, WBuf, u32, [usize; 3])> {
     let t = info(g, name)?;
     let &[e, rows, cols] = t.shape.as_slice() else {
         bail!("inkling: '{name}' has shape {:?}", t.shape);
@@ -182,12 +199,7 @@ fn load_expert_tensor(g: &Gguf, name: &str, dev: &Device) -> Result<(Tensor, Ten
                     *s = half::f16::from_bits(u16::from_le_bytes([blk[0], blk[1]]));
                     c.copy_from_slice(&blk[2..]);
                 });
-            Ok((
-                Tensor::from_vec(codes, n, &Device::Cpu)?.to_device(dev)?,
-                Tensor::from_vec(scales, n / 32, &Device::Cpu)?.to_device(dev)?,
-                0,
-                [e, rows, cols],
-            ))
+            Ok((weight_buf(codes, host, dev)?, weight_buf(scales, host, dev)?, 0, [e, rows, cols]))
         }
         GgmlType::Nvfp4 => {
             let n = e * rows * cols;
@@ -204,19 +216,61 @@ fn load_expert_tensor(g: &Gguf, name: &str, dev: &Device) -> Result<(Tensor, Ten
                         s[sub] = if blk[sub] == 0x7F { 0 } else { blk[sub] };
                     }
                 });
-            Ok((
-                Tensor::from_vec(codes, n / 2, &Device::Cpu)?.to_device(dev)?,
-                Tensor::from_vec(scales, n / 16, &Device::Cpu)?.to_device(dev)?,
-                1,
-                [e, rows, cols],
-            ))
+            Ok((weight_buf(codes, host, dev)?, weight_buf(scales, host, dev)?, 1, [e, rows, cols]))
         }
         other => bail!("inkling: expert tensor '{name}' is {other:?} (supported: NVFP4, Q8_0)"),
     }
 }
 
+/// Bytes of `blk.{l}`'s routed experts in the GGUF.
+fn expert_file_bytes(g: &Gguf, l: usize) -> usize {
+    ["ffn_gate_up_exps.weight", "ffn_down_exps.weight"]
+        .iter()
+        .filter_map(|s| g.tensors.get(&format!("blk.{l}.{s}")))
+        .map(|t| g.bytes(t).len())
+        .sum()
+}
+
+/// The layers whose experts stay in host memory. `CARBON_INKLING_HOST_LAYERS=20,21` names them;
+/// otherwise, under `--moe-strategy offload`, the fewest layers visited once (not looped, so
+/// their experts cross PCIe once per token) that leave the device room for a KV cache of
+/// `kv_reserve_tokens` next to the other weights, largest first.
+fn host_layer_plan(g: &Gguf, ic: &InklingConfig, opts: &MoeOptions, need: usize, device: &Device) -> Result<Vec<usize>> {
+    if let Ok(v) = std::env::var("CARBON_INKLING_HOST_LAYERS") {
+        let ids = v.split(',').filter(|x| !x.trim().is_empty()).map(|x| x.trim().parse::<usize>()).collect::<Result<Vec<_>, _>>()?;
+        ensure!(ids.iter().all(|&l| l < ic.layers), "CARBON_INKLING_HOST_LAYERS: layer out of range in '{v}'");
+        return Ok(ids);
+    }
+    if opts.strategy != MoeStrategy::Offload {
+        return Ok(vec![]);
+    }
+    let free = crate::device::free_memory(device).context("inkling2 offload: device free memory unknown")?;
+    // everything the device keeps: the GGUF's tensors less the host-side embedding table
+    let resident: usize = g.tensors.values().map(|t| g.bytes(t).len()).sum::<usize>()
+        - g.tensors.get("token_embd.weight").map_or(0, |t| g.bytes(t).len());
+    let mut cand: Vec<usize> = (0..ic.layers).filter(|&l| l < ic.loop_start || l >= ic.loop_end).collect();
+    cand.sort_by_key(|&l| std::cmp::Reverse((expert_file_bytes(g, l), l)));
+    let (mut on_dev, mut out) = (resident, vec![]);
+    for l in cand {
+        if free.saturating_sub(on_dev) >= need {
+            break;
+        }
+        on_dev -= expert_file_bytes(g, l);
+        out.push(l);
+    }
+    if free.saturating_sub(on_dev) < need {
+        tracing::warn!(
+            "inkling2 offload: every once-visited layer's experts in host memory still leaves {:.1} of the {:.1} GiB wanted",
+            free.saturating_sub(on_dev) as f64 / (1u64 << 30) as f64,
+            need as f64 / (1u64 << 30) as f64
+        );
+    }
+    out.sort();
+    Ok(out)
+}
+
 impl Body {
-    pub fn load(src: &dyn WeightSource, cfg: &ModelConfig, device: &Device) -> Result<Self> {
+    pub fn load(src: &dyn WeightSource, cfg: &ModelConfig, device: &Device, opts: &MoeOptions) -> Result<Self> {
         let ic = cfg.inkling.clone().context("not an inkling2 config")?;
         let g = src.gguf().context("inkling2 loads from a GGUF file")?;
         ensure!(device.is_cuda(), "inkling2 runs on a CUDA device");
@@ -229,6 +283,35 @@ impl Body {
             Ok(src.load_raw(name).with_context(|| format!("loading '{name}'"))?.to_dtype(DType::F32)?.to_device(device)?)
         };
         let flat = |name: &str| -> Result<Tensor> { Ok(f32_of(name)?.flatten_all()?) };
+        // the cache layout: one KV pool per full-attention visit, one ring per sliding-window visit
+        let mut slots = Vec::with_capacity(ic.visits());
+        let (mut n_global, mut n_ring) = (0, 0);
+        for il in 0..ic.visits() {
+            if ic.swa[ic.phys(il)] {
+                slots.push(Cache::Ring(n_ring));
+                n_ring += 1;
+            } else {
+                slots.push(Cache::Global(n_global));
+                n_global += 1;
+            }
+        }
+        let host_layers = {
+            let kv_bpt = Self::kv_bytes(n_global, nkv);
+            let states = opts.state_slots.max(1) * Self::state_bytes_of(&ic, n_ring, slots.len(), nkv, h);
+            // KV + states + activations, and a margin for the vision tower and the allocator
+            let need = opts.kv_reserve_tokens.unwrap_or(0) * kv_bpt
+                + states
+                + crate::device::workspace_reserve(device)
+                + (3usize << 29);
+            host_layer_plan(g, &ic, opts, need, device)?
+        };
+        if !host_layers.is_empty() {
+            let bytes: usize = host_layers.iter().map(|&l| expert_file_bytes(g, l)).sum();
+            tracing::info!(
+                "inkling2: experts of layers {host_layers:?} in host memory ({:.1} GiB, read over PCIe)",
+                bytes as f64 / (1u64 << 30) as f64
+            );
+        }
         let mut layers = Vec::with_capacity(ic.layers);
         let mut total = 0usize;
         for l in 0..ic.layers {
@@ -253,8 +336,9 @@ impl Body {
             } else {
                 Tensor::cat(&[sink, f32_of(&n("attn_k_conv_proj.weight"))?, f32_of(&n("attn_v_conv_proj.weight"))?], 0)?
             };
-            let (gu_c, gu_s, fmt, gdims) = load_expert_tensor(g, &n("ffn_gate_up_exps.weight"), device)?;
-            let (dn_c, dn_s, fmt2, ddims) = load_expert_tensor(g, &n("ffn_down_exps.weight"), device)?;
+            let host = host_layers.contains(&l);
+            let (gu_c, gu_s, fmt, gdims) = load_expert_tensor(g, &n("ffn_gate_up_exps.weight"), host, device)?;
+            let (dn_c, dn_s, fmt2, ddims) = load_expert_tensor(g, &n("ffn_down_exps.weight"), host, device)?;
             ensure!(fmt == fmt2, "inkling2: layer {l} gate_up and down experts differ in format");
             ensure!(
                 gdims == [ic.num_experts, 2 * ic.expert_ff, h] && ddims == [ic.num_experts, h, ic.expert_ff],
@@ -282,7 +366,7 @@ impl Body {
                 hidden: h,
                 inter: ic.expert_ff,
             };
-            total += proj.bytes() + wo.bytes() + experts.bytes();
+            total += proj.bytes() + wo.bytes() + if experts.on_host() { 0 } else { experts.bytes() };
             let attn_query = if g.tensors.contains_key(&n("attn_res_query.weight")) {
                 Some(f32_of(&n("attn_res_query.weight"))?.reshape(((), h))?)
             } else {
@@ -337,17 +421,6 @@ impl Body {
         } else {
             Tensor::cat(&loops.iter().map(|l| l.msg_query.clone()).collect::<Vec<_>>(), 0)?
         };
-        let mut slots = Vec::with_capacity(ic.visits());
-        let (mut n_global, mut n_ring) = (0, 0);
-        for il in 0..ic.visits() {
-            if ic.swa[ic.phys(il)] {
-                slots.push(Cache::Ring(n_ring));
-                n_ring += 1;
-            } else {
-                slots.push(Cache::Global(n_global));
-                n_global += 1;
-            }
-        }
         tracing::info!(
             "inkling2: {} layers, core {}..{} x{} ({} visits: {n_global} full attention, {n_ring} sliding window {}), {:.1} GiB of weights",
             ic.layers,
@@ -392,15 +465,23 @@ impl Body {
     }
 
     pub fn kv_bytes_per_token(&self) -> usize {
+        Self::kv_bytes(self.n_global, self.nkv)
+    }
+
+    fn kv_bytes(n_global: usize, nkv: usize) -> usize {
         let per = if Self::q8_pool().unwrap_or(false) { 128 + 4 } else { 256 };
-        self.n_global * 2 * self.nkv * per
+        n_global * 2 * nkv * per
     }
 
     /// Bytes of one sequence's recurrent state: the rings and the conv states.
     pub fn state_bytes(&self) -> usize {
-        let ring = 2 * self.ic.window * self.nkv * 128 * 2;
-        let conv = 3 * (2 * self.nkv * 128 + 2 * self.hidden) * 4;
-        self.n_ring * ring + self.slots.len() * conv
+        Self::state_bytes_of(&self.ic, self.n_ring, self.slots.len(), self.nkv, self.hidden)
+    }
+
+    fn state_bytes_of(ic: &InklingConfig, n_ring: usize, n_slots: usize, nkv: usize, hidden: usize) -> usize {
+        let ring = 2 * ic.window * nkv * 128 * 2;
+        let conv = 3 * (2 * nkv * 128 + 2 * hidden) * 4;
+        n_ring * ring + n_slots * conv
     }
 
     pub fn alloc(&self, num_slots: usize, num_states: usize) -> Result<()> {

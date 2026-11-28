@@ -387,6 +387,35 @@ RTX 5090, one stream, 400-token greedy answers (`scripts/bench_openai.py`):
 | 500k | 64 tok/s, prefill 221 s | does not fit | |
 | max context | 528,556 tokens (562,515 with `--text-only`) | 290,047 tokens | |
 
+### 1M-token context (experts in host memory)
+
+```bash
+carbon serve --model ~/models/Inkling-2-Mini-UD-Q4_K_XL.gguf --devices cuda:0 \
+  --moe-strategy offload --max-seq-len 1048576 --max-running-requests 1
+```
+
+The int8 KV cache takes 16.5 KiB per token, so the checkpoint's full 1,048,576-token context
+needs 17.7 GB, more than a 32 GB card has left beside 16.5 GB of weights. `--moe-strategy
+offload` keeps the routed experts of the fewest layers that make room for `--max-seq-len` in
+pinned host memory mapped into the GPU's address space, and the expert kernels read them in
+place over PCIe (no copies, no host round trip, CUDA graphs unchanged). It picks layers the
+token visits once (0..5 and 18..23, not the looped core, whose experts would cross PCIe three
+times per token), largest first. For 1M that is all twelve (8.3 GiB, of which the four Q8_0
+layers are 4.3), leaving a 1,064,035-token KV pool with one running request (four running
+requests: 1,003,096). `CARBON_INKLING_HOST_LAYERS=20,21,22,23` names the layers instead.
+Greedy output is byte-identical to the all-resident run. The cost is about 560 MB of expert
+reads per decoded token at ~36 GB/s (this machine's host-to-device DMA copy measures 28 GB/s).
+
+RTX 5090 (PCIe 5.0 x16), one stream, 400-token greedy answers:
+
+| context | offload, 1M max context | all resident (above) |
+|---|---|---|
+| short | 45.6 tok/s | 152 tok/s |
+| 32k | 43.5 tok/s, prefill 6.2 s | 130 tok/s, prefill 5.5 s |
+| 250k | 38.0 tok/s, prefill 76 s | 91 tok/s, prefill 74 s |
+| 500k | 32.2 tok/s, prefill 227 s | 64 tok/s, prefill 221 s |
+| 1M (1,044,479 prompt tokens) | 24.1 tok/s, prefill 807 s | does not fit |
+
 Checked against an independent f32 NumPy forward pass of the GGUF
 (`scripts/inkling_reference.py`): every greedy decode step is the reference's argmax, with
 log-probabilities within 0.03 (bf16 KV) / 0.09 (int8 KV), the int8 activations of the GEMVs

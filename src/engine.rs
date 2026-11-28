@@ -408,6 +408,11 @@ impl Engine {
         if num_slots < max_seq_len {
             let hint = if ec.kv_tokens.is_some() {
                 "raise --kv-tokens or lower --max-seq-len"
+            } else if cfg.inkling.is_some() {
+                // inkling2 takes bf16 / int8 KV only: room comes from its weights and states
+                "lower --max-seq-len, or free device memory: --moe-strategy offload (experts of \
+                 some layers in host memory), fewer --max-running-requests, --text-only (no \
+                 vision tower), fewer --state-snapshots"
             } else {
                 "lower --max-seq-len, or free device memory: --kv-dtype q8 / turbo4, --text-only \
                  (no vision tower), a smaller --max-prefill-tokens, fewer --state-snapshots"
