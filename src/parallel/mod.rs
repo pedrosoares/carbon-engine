@@ -45,6 +45,19 @@ pub trait Stage: Send + Sync {
     /// Copy recurrent-state slot `src` into `dst` (hybrid models' prefix snapshots).
     fn copy_state(&self, src: u32, dst: u32) -> Result<()>;
     fn stats(&self) -> Vec<StageStats>;
+    /// The stage rolls its recurrent state back itself after a speculative verify step
+    /// (`spec_rollback`), so verify steps need no per-token state slots.
+    fn rollback_in_place(&self) -> bool {
+        false
+    }
+    /// After a verify step: the recurrent state of each `(state slot, inputs kept)` sequence put
+    /// back to just after its kept inputs (stages with `rollback_in_place`).
+    fn spec_rollback(&self, items: &[(u32, u32)]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        anyhow::bail!("this stage cannot roll speculative steps back in place")
+    }
 }
 
 /// Weights, config and options needed to build stages.
@@ -57,6 +70,9 @@ pub struct BuildCtx {
     pub max_seq_len: usize,
     /// Single-device stages capture decode steps as CUDA graphs.
     pub cuda_graphs: bool,
+    /// Most tokens a sequence feeds per speculative verify step (0: no speculation); stages that
+    /// roll back in place size their history buffers for it.
+    pub spec_tokens: usize,
 }
 
 impl BuildCtx {
@@ -83,6 +99,7 @@ impl LocalStage {
             ctx.max_seq_len,
         )?;
         stack.enable_cuda_graphs(ctx.cuda_graphs);
+        stack.set_spec_tokens(ctx.spec_tokens);
         Ok(Self { stack })
     }
 }
@@ -115,6 +132,12 @@ impl Stage for LocalStage {
     }
     fn stats(&self) -> Vec<StageStats> {
         vec![self.stack.stats()]
+    }
+    fn rollback_in_place(&self) -> bool {
+        self.stack.rollback_in_place()
+    }
+    fn spec_rollback(&self, items: &[(u32, u32)]) -> Result<()> {
+        self.stack.spec_rollback(items)
     }
 }
 

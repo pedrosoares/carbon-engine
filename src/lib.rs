@@ -19,6 +19,7 @@ pub mod kernels;
 pub mod kvcache;
 pub mod launch;
 pub mod model;
+pub mod ngram;
 pub mod parallel;
 pub mod rpc;
 pub mod sampling;

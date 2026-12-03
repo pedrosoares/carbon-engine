@@ -39,7 +39,7 @@ few runtime choices.
 | MoE placement | resident, offload (global LRU expert cache), CPU, hybrid CPU-GPU split, picked from a bandwidth benchmark | the same four strategies, picked from `carbon bench bw` |
 | Offloaded experts | expert cache on the GPU fed from pinned host memory, CUDA-graph compatible | a device slot cache fed from pinned host memory by a GPU kernel at PCIe speed, routing and caching on the GPU, CUDA-graph compatible |
 | Elastic memory | VRAM moved between KV and experts at runtime | `POST /v1/cache/rebuild`, `carbon ctl cache --kv N --moe N` |
-| Quantized weights | FP8, NVFP4, MXFP4, GGUF Q4_0, BF16 | FP8 (block and per-tensor), NVFP4 (ModelOpt and compressed-tensors), GGUF Q4_K / Q6_K (dense Qwen3.5-family), GGUF Q8_0 (LFM2), BF16/F16/F32 |
+| Quantized weights | FP8, NVFP4, MXFP4, GGUF Q4_0, BF16 | FP8 (block and per-tensor), NVFP4 (ModelOpt and compressed-tensors), GGUF Q4_K / Q6_K (dense Qwen3.5-family), GGUF Q8_0 (LFM2), GGUF NVFP4 + Q8_0 (Inkling 2), BF16/F16/F32 |
 | Hybrid attention models | Gated DeltaNet (Qwen3.5/3.6/3.8) | Gated DeltaNet (Qwen3.5/3.6/3.8), fused decode and prefill kernels; LFM2 / LFM2.5 gated short convolutions |
 | CUDA graphs | decode steps | decode steps, including offloaded experts and multi-token (MTP verify) steps |
 | CLI | `ft serve / ctl / bench` | `carbon serve / generate / ctl / bench bw / devices / worker / launch / shell` |
@@ -50,8 +50,8 @@ few runtime choices.
 |---|---|---|
 | GPUs per server | one (`--gpu`) | any number, in pipeline and/or tensor-parallel groups |
 | Machines | one | several, over RPC (`carbon worker`) |
-| Speculative decoding | none | MTP drafts for Qwen3.8-Flash-Next (`--mtp`), verified in one multi-token step |
-| Models | Llama, Qwen2/3, Qwen3-MoE, Qwen3.5/3.6/3.8, DeepSeek-V4, GLM, gpt-oss, Gemma-4, MiniMax, ... | Llama/Mistral, Qwen2/2.5, Qwen3, Qwen3-MoE, Mixtral, Qwen3.5/3.6 (dense + MoE), Qwen3.8-Flash-Next, LFM2 / LFM2.5 (dense) |
+| Speculative decoding | none | MTP drafts for Qwen3.8-Flash-Next (`--mtp`), n-gram (prompt lookup) drafts for any model (`--ngram-spec`), verified in one multi-token step |
+| Models | Llama, Qwen2/3, Qwen3-MoE, Qwen3.5/3.6/3.8, DeepSeek-V4, GLM, gpt-oss, Gemma-4, MiniMax, ... | Llama/Mistral, Qwen2/2.5, Qwen3, Qwen3-MoE, Mixtral, Qwen3.5/3.6 (dense + MoE), Qwen3.8-Flash-Next, LFM2 / LFM2.5 (dense), Inkling 2 Mini (looped MoE) |
 | Image input | Qwen3.6/3.8, Qwen3-VL, Gemma-4, GLM, ... | Qwen3.5/3.6/3.8 (their vision tower); no video |
 | Fast-load weight format | FTW | the checkpoint format of `carbon checkpoint` |
 | Prefill with offloaded experts | whole layers streamed, double-buffered behind compute | through the slot cache: a layer's missing experts are copied in batches on a side stream while its resident ones compute, then grouped tensor-core NVFP4 expert GEMMs |
@@ -333,6 +333,138 @@ same state slots, prefix snapshots and CUDA graphs as the Gated DeltaNet models;
 RTX 5090, one stream, 400-token greedy answer: 731 tok/s, 874 tok/s with `--cuda-graphs`; eight
 concurrent streams about 2,800 tok/s (3,400 with graphs) in aggregate.
 
+## Running Inkling 2 Mini (Thinking Machines, GGUF)
+
+```bash
+# the Unsloth UD-Q4_K_XL file: 562k-token context (int8 KV), CUDA graphs on by default
+carbon serve --model ~/models/Inkling-2-Mini-UD-Q4_K_XL.gguf --devices cuda:0
+# bf16 KV instead: about 290k tokens, a little closer to the reference at depth
+carbon serve --model ~/models/Inkling-2-Mini-UD-Q4_K_XL.gguf --devices cuda:0 --kv-dtype model
+```
+
+Inkling 2 Mini (GGUF architecture `inkling2_loop`, 26.4B total / 3.4B active) is a looped MoE
+transformer with its own layer stack (`src/model/inkling.rs`, kernels in
+`src/kernels/inkling.cu` and `inkling_tc.cu`), written from llama.cpp's `inkling2` graphs:
+
+- 24 layers; layers 6..18 (the core) run three times with shared weights, so a token makes 48
+  layer visits, each with its own caches. From the second pass on, each core layer mixes a
+  message from the previous pass into its inputs through tanh gain / forget controllers.
+- Block attention residuals: a layer reads the RMS-normalized outputs of earlier 6-layer blocks
+  and its own stream through an attention over the depth instead of one residual stream.
+- Attention without rope: L2-clipped queries and keys, RMS-normalized values, a learned
+  relative-position bias within 1024 tokens, a per-query sink and a sigmoid output gate; keys,
+  values and both layer outputs pass a causal conv (input-dependent taps on the full-attention
+  layers). 40 of the 48 visits use a 1024-token sliding window (per-request rings), 8 use full
+  attention over the paged KV pool (16.5 KiB per token in int8, 32 KiB in bf16).
+- MoE: 128 experts, top 8, sigmoid routing with a selection bias, SiTU-gated experts in GGUF
+  NVFP4 (Q8_0 in four layers), read in place. Dense projections stay Q8_0.
+
+Decode runs on fused kernels (int8 activations and dp4a GEMVs, one CUDA graph per decode batch
+size, `CARBON_INKLING_GRAPHS=0` turns graphs off); prefill uses tensor-core flash attention
+(`CARBON_INKLING_FLASH=0` falls back to the CUDA-core kernel). Defaults for this model: int8 KV
+(`--kv-dtype auto`), at most 4 running requests (each keeps about 170 MB of sliding-window
+and conv state; `--max-running-requests` raises it) and, without `--max-seq-len`, the longest
+context the KV cache holds. Chat: the template's `<|message_model|>` / `<|content_*|>` turn
+markers become reasoning content and tool calls on the OpenAI, Anthropic and Responses APIs.
+
+Image input: the `mmproj` file next to the model (`inkling2v`, `src/model/inkling_vision.rs`)
+is loaded automatically (`--text-only` skips it and gives its 0.6 GiB to the KV cache: 562k
+instead of 528k tokens). Images keep their size, padded to a multiple of 40 pixels (scaled down
+only past 4,096 image tokens), one token per 40 x 40 pixels: a 640 x 480 image is 192 tokens,
+encoded in 44 ms; a 4,096-token image in 3.3 s. The encoder is a 23-layer ViT (CLS token, learned
+positions resized to the image, 2D rope, layer scale), a 2x2 merge and a GELU projector; its
+rows enter the language model without the token-embedding norm, as in llama.cpp. Against an
+independent NumPy pass of the projector (`vision()` in `scripts/inkling_reference.py`) the
+image tokens agree to a cosine of 0.9998 (bf16 weights).
+
+RTX 5090, one stream, 400-token greedy answers (`scripts/bench_openai.py`):
+
+| context | carbon (int8 KV) | carbon (bf16 KV) | LM Studio (llama.cpp 2.83) |
+|---|---|---|---|
+| short | 152 tok/s | 152 tok/s | 98 tok/s |
+| 32k | 130 tok/s, prefill 5.5 s | 128 tok/s, prefill 5.5 s | |
+| 250k | 91 tok/s, prefill 74 s | 63 tok/s, prefill 73 s | |
+| 500k | 64 tok/s, prefill 221 s | does not fit | |
+| max context | 528,556 tokens (562,515 with `--text-only`) | 290,047 tokens | |
+
+### 1M-token context (experts in host memory)
+
+```bash
+carbon serve --model ~/models/Inkling-2-Mini-UD-Q4_K_XL.gguf --devices cuda:0 \
+  --moe-strategy offload --max-seq-len 1048576 --max-running-requests 1
+```
+
+The int8 KV cache takes 16.5 KiB per token, so the checkpoint's full 1,048,576-token context
+needs 17.7 GB, more than a 32 GB card has left beside 16.5 GB of weights. `--moe-strategy
+offload` keeps the routed experts of the fewest layers that make room for `--max-seq-len` in
+pinned host memory mapped into the GPU's address space, and the expert kernels read them in
+place over PCIe (no copies, no host round trip, CUDA graphs unchanged). It picks layers the
+token visits once (0..5 and 18..23, not the looped core, whose experts would cross PCIe three
+times per token), largest first. For 1M that is all twelve (8.3 GiB, of which the four Q8_0
+layers are 4.3), leaving a 1,054,499-token KV pool with one running request (1,053,288 with `--ngram-spec`; four running
+requests: 1,003,096). `CARBON_INKLING_HOST_LAYERS=20,21,22,23` names the layers instead.
+Greedy output is byte-identical to the all-resident run. The cost is about 560 MB of expert
+reads per decoded token at ~36 GB/s (this machine's host-to-device DMA copy measures 28 GB/s).
+
+RTX 5090 (PCIe 5.0 x16), one stream, 400-token greedy answers:
+
+| context | offload, 1M max context | all resident (above) |
+|---|---|---|
+| short | 45.6 tok/s | 152 tok/s |
+| 32k | 43.5 tok/s, prefill 6.2 s | 130 tok/s, prefill 5.5 s |
+| 250k | 38.0 tok/s, prefill 76 s | 91 tok/s, prefill 74 s |
+| 500k | 32.2 tok/s, prefill 227 s | 64 tok/s, prefill 221 s |
+| 1M (1,044,479 prompt tokens) | 24.1 tok/s, prefill 807 s | does not fit |
+
+Checked against an independent f32 NumPy forward pass of the GGUF
+(`scripts/inkling_reference.py`): every greedy decode step is the reference's argmax, with
+log-probabilities within 0.03 (bf16 KV) / 0.09 (int8 KV), the int8 activations of the GEMVs
+being most of it. Where carbon's and LM Studio's greedy text part, at near-ties, carbon's token
+is the reference's.
+
+### N-gram speculative decoding (`--ngram-spec`)
+
+```bash
+carbon serve --model ~/models/Inkling-2-Mini-UD-Q4_K_XL.gguf --devices cuda:0 --ngram-spec
+```
+
+Inkling 2 has no MTP head, so its drafts come from the request itself (prompt lookup,
+`src/ngram.rs`): the tokens that followed the latest earlier occurrence of its last 2-4 tokens
+(`--ngram-min-match` / `--ngram-max-match`), up to `--ngram-drafts` (4). One step feeds the
+last token and the drafts, every row is sampled, and the drafts are kept while each equals the
+token sampled before it, so the output is what plain decoding gives (exact for greedy and for
+sampling; each row has its own random stream). Works for any model on one local CUDA device;
+`--mtp` and `--ngram-spec` exclude each other.
+
+A verify step costs more than a decode step (Inkling, one request: 6.6 ms for one token,
+11.8 ms for five: every extra token reads its own 8 experts), so drafting only pays when drafts
+get accepted. The scheduler keeps, per request, the running acceptance of a draft given the ones
+before it, measures each step shape's time, and feeds the number of drafts with the most
+expected tokens per millisecond, or none (a plain step; the acceptance then drifts back up so
+drafting is retried). Free text costs nothing; repetitive output (editing a file, quoting,
+JSON, lists) gets much faster. Verify steps of up to 8 rows replay CUDA graphs per (sequences x
+tokens) shape. Inkling rolls a rejected draft back in place: the sliding-window rings hold 16
+positions past the window (a draft only ever overwrites keys every later token's window has
+left; bit-identical output without speculation), and each conv records its starting state and
+inputs during a verify step, about 14 MB per sequence, from which one kernel restores the state
+after the kept tokens. Other hybrid models use spare per-token state slots, as with `--mtp`.
+
+RTX 5090, one request, greedy, 700 / 400 output tokens (the same answers either way):
+
+| workload | plain | `--ngram-spec` |
+|---|---|---|
+| rewrite a 3.6 KB Rust file with a rename (prompt cached) | 137 tok/s | 232 tok/s |
+| short story (thinking on) | 147.5 tok/s | 152 tok/s |
+| `bench_openai.py` story / code / math | 151.6 tok/s | 160-161 tok/s |
+| `bench_openai.py` json | 151.6 tok/s | 188 tok/s |
+
+Checked: greedy output identical with and without speculation on a 3.6k-token prompt and on a
+copy-heavy one (log-probabilities within 0.005); on free text the per-token log-probabilities
+stay at the level eager and CUDA-graph decoding differ by anyway (mean 0.012), while skipping
+the rollback measurably shifts them (max 0.06 to 0.22). `ngram_speculation_matches_plain_decoding`
+(tests/parallel.rs) checks greedy equality on tiny llama / Qwen3.8 / Qwen3.5-MoE / LFM2 models,
+one and two requests at a time.
+
 ## Architecture
 
 ```
@@ -599,6 +731,7 @@ carbon serve      --model DIR|ORG/NAME [--model-source huggingface|modelscope] [
                   [--hf-overrides JSON] [--yarn FACTOR [--yarn-original-ctx N]] [--devices ..] [--tp-size N] [--rpc-worker HOST:PORT]... [--layer-split ..]
                   [--dtype auto|bf16|f16|f32] [--kv-tokens N] [--memory-ratio 0.9] [--max-seq-len N]
                   [--moe-strategy ..] [--moe-cache-size N] [--moe-hybrid-max-fetch N]
+                  [--mtp [--mtp-drafts N]] [--ngram-spec [--ngram-drafts 4] [--ngram-min-match 2] [--ngram-max-match 4]]
                   [--max-running-requests 16] [--max-prefill-tokens 4096] [--host] [--port 1919]
                   [--served-model-name] [--reasoning-parser auto|on|off] [--tool-call-parser auto|hermes|off]
                   [--chat-template FILE] [--rpc-token SECRET] [--enable-cache-report BOOL]

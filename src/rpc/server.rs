@@ -183,6 +183,8 @@ fn process(s: &mut Session, cfg: &WorkerConfig, req: Request) -> Result<Response
                 moe,
                 max_seq_len,
                 cuda_graphs: cfg.cuda_graphs,
+                // speculation runs on one local device only
+                spec_tokens: 0,
             };
             let range = layers.0..layers.1;
             let groups: Vec<Vec<String>> = cfg

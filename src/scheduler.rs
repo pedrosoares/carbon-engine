@@ -153,6 +153,46 @@ enum Cmd {
     Rebuild(RebuildRequest, oneshot::Sender<Result<(), String>>),
 }
 
+/// Prior acceptance of an n-gram draft given the drafts before it were accepted: low enough
+/// that a request starts with one or two drafts per step and earns longer ones.
+const NGRAM_PRIOR_ACC: f32 = 0.5;
+
+/// Step times measured per (sequences, tokens per sequence) for the n-gram draft policy; the
+/// first samples of a shape are skipped (a CUDA graph is still warming up or being captured).
+#[derive(Default)]
+struct StepCosts {
+    ms: [[f32; crate::engine::MTP_MAX_DRAFTS + 2]; crate::engine::MTP_MAX_BATCH + 1],
+    seen: [[u8; crate::engine::MTP_MAX_DRAFTS + 2]; crate::engine::MTP_MAX_BATCH + 1],
+}
+
+impl StepCosts {
+    const SKIP: u8 = 2;
+
+    fn record(&mut self, cnt: usize, k: usize, ms: f64) {
+        if cnt == 0 || cnt >= self.ms.len() || k == 0 || k >= self.ms[0].len() {
+            return;
+        }
+        let seen = &mut self.seen[cnt][k];
+        if *seen < Self::SKIP {
+            *seen += 1;
+            return;
+        }
+        let (c, ms) = (&mut self.ms[cnt][k], ms as f32);
+        *c = if *c == 0.0 { ms } else if ms < *c { 0.5 * *c + 0.5 * ms } else { 0.9 * *c + 0.1 * ms.min(2.0 * *c) };
+    }
+
+    /// The step time of `cnt` sequences feeding `k` tokens each: measured, else the one-token
+    /// step's scaled by a prior (each extra token +30%, pessimistic for MoE models).
+    fn get(&self, cnt: usize, k: usize) -> f32 {
+        let m = self.ms[cnt][k];
+        if m > 0.0 {
+            return m;
+        }
+        let base = if self.ms[cnt][1] > 0.0 { self.ms[cnt][1] } else { 1.0 };
+        base * (1.0 + 0.3 * (k - 1) as f32)
+    }
+}
+
 /// Prior acceptance of a request's first and second MTP drafts, and the cycle cost of a second
 /// draft relative to one (see `Req::wants_two_drafts`).
 const MTP_PRIOR_ACC1: f32 = 0.8;
@@ -307,6 +347,8 @@ struct Req {
     /// they pick one or two drafts per step (see `wants_two_drafts`).
     mtp_acc1: f32,
     mtp_acc2: f32,
+    /// `--ngram-spec`: running acceptance of a draft given the drafts before it were accepted.
+    ngram_acc: f32,
     prompt_len: usize,
     /// KV slot of tokens[i]; `slots.len()` tokens have KV.
     slots: Vec<u32>,
@@ -386,6 +428,8 @@ pub struct Scheduler {
     free_snaps: Vec<u32>,
     /// Free spare state slots for MTP verify steps (a draft's state, kept if it is accepted).
     free_spare: Vec<u32>,
+    /// Step times for the n-gram draft policy (`ngram_drafts`).
+    step_costs: StepCosts,
     hybrid: bool,
     /// Prefix reuse: always for attention-only models; for hybrid ones only with snapshots.
     prefix_cache: bool,
@@ -435,6 +479,7 @@ pub fn spawn(engine: Engine, mut cfg: SchedulerConfig) -> Result<EngineHandle> {
         free_states: (0..live).rev().collect(),
         free_snaps: (live..total).rev().collect(),
         free_spare,
+        step_costs: StepCosts::default(),
         hybrid,
         prefix_cache: !hybrid || total > live,
     };
@@ -689,6 +734,7 @@ impl Scheduler {
             images: sub.images.iter().map(|span| ReqImage { span: span.clone(), features: None }).collect(),
             mtp_acc1: MTP_PRIOR_ACC1,
             mtp_acc2: MTP_PRIOR_ACC2,
+            ngram_acc: NGRAM_PRIOR_ACC,
             id: sub.id,
             tokens: sub.prompt,
             prompt_len,
@@ -862,6 +908,35 @@ impl Scheduler {
         true
     }
 
+    /// `--ngram-spec`: how many of the (at most `avail`) drafts the requests `idxs` feed this
+    /// step: the count with the most expected tokens per millisecond, from each request's
+    /// running acceptance and the measured step times; 0 when a plain decode step is expected to
+    /// be faster (the requests' acceptance then drifts back toward the prior, so drafting is
+    /// retried after a run of misses).
+    fn ngram_drafts(&mut self, idxs: &[usize], avail: usize) -> usize {
+        let cnt = idxs.len();
+        if avail == 0 || cnt >= self.step_costs.ms.len() {
+            return 0;
+        }
+        let accs: Vec<f32> = idxs.iter().map(|&i| self.running[i].ngram_acc).collect();
+        let mut best = (cnt as f32 / self.step_costs.get(cnt, 1), 0);
+        for n in 1..=avail {
+            // expected tokens: per request 1 + a + ... + a^n (a draft counts if all before it did)
+            let tokens: f32 = accs.iter().map(|&a| (0..=n).map(|j| a.powi(j as i32)).sum::<f32>()).sum();
+            let rate = tokens / self.step_costs.get(cnt, n + 1);
+            if rate > best.0 {
+                best = (rate, n);
+            }
+        }
+        if best.1 == 0 {
+            for &i in idxs {
+                let r = &mut self.running[i];
+                r.ngram_acc += 0.02 * (NGRAM_PRIOR_ACC - r.ngram_acc);
+            }
+        }
+        best.1
+    }
+
     /// One MTP verify step: every decoding request feeds its last token and its `n` drafts;
     /// all rows are sampled. Drafts are accepted while each equals the token sampled before it,
     /// and every accepted draft also yields the next sampled token (distribution-exact: each
@@ -870,8 +945,12 @@ impl Scheduler {
     /// over the verified rows, and with `--mtp-drafts 2` a further step from its own streams.
     /// Returns false (and does nothing) when the step does not qualify; the normal decode step
     /// then runs and keeps drafting.
+    ///
+    /// With `--ngram-spec` the drafts come from the request's own tokens (`ngram::draft`) just
+    /// before the step, and nothing is drafted after it.
     fn spec_decode_step(&mut self) -> bool {
-        if !self.engine.mtp_speculates() || self.cfg.anchor_token.is_some() {
+        let ngram = self.engine.ngram_spec();
+        if !(self.engine.mtp_speculates() || ngram.is_some()) || self.cfg.anchor_token.is_some() {
             return false;
         }
         let idxs: Vec<usize> = (0..self.running.len())
@@ -881,13 +960,22 @@ impl Scheduler {
         if cnt == 0 || cnt > crate::engine::MTP_MAX_BATCH {
             return false;
         }
+        if let Some(ng) = ngram {
+            for &i in &idxs {
+                let r = &mut self.running[i];
+                r.mtp_drafts = crate::ngram::draft(&r.tokens, ng.min_match, ng.max_match, ng.drafts);
+            }
+        }
+        let max_drafts = ngram.map_or(self.engine.mtp_drafts(), |g| g.drafts);
+        // Inkling 2 rolls a rejected draft's recurrent state back itself (no spare state slots)
+        let spare = self.hybrid && !self.engine.rollback_in_place();
         // the same number of drafts for every sequence (one captured graph per shape)
         let n = idxs
             .iter()
             .map(|&i| {
                 let r = &self.running[i];
                 // chains of more than two drafts were already cut by confidence when drafted
-                let want = if self.engine.mtp_drafts() > 2 {
+                let want = if ngram.is_some() || self.engine.mtp_drafts() > 2 {
                     usize::MAX
                 } else if r.wants_two_drafts() {
                     2
@@ -898,13 +986,14 @@ impl Scheduler {
             })
             .min()
             .unwrap()
-            .min(self.engine.mtp_drafts())
+            .min(max_drafts)
             // the decode kernels take 8 rows per step
             .min((8 / cnt).saturating_sub(1));
+        let n = if ngram.is_some() { self.ngram_drafts(&idxs, n) } else { n };
         let k = n + 1;
         if n == 0
             || idxs.iter().any(|&i| self.running[i].params.has_penalties())
-            || (self.hybrid && self.free_spare.len() < n * cnt)
+            || (spare && self.free_spare.len() < n * cnt)
         {
             return false;
         }
@@ -933,7 +1022,7 @@ impl Scheduler {
             }
             let r = &self.running[i];
             let mut st = vec![r.state_slot];
-            if self.hybrid {
+            if spare {
                 for _ in 0..n {
                     st.push(self.free_spare.pop().unwrap());
                 }
@@ -953,7 +1042,7 @@ impl Scheduler {
                 state_slot: r.state_slot,
                 slots: Arc::new(slots),
                 prev_tokens: r.tokens[pos.saturating_sub(PREV_TOKENS)..pos].to_vec(),
-                token_state_slots: if self.hybrid { st.clone() } else { vec![] },
+                token_state_slots: if spare { st.clone() } else { vec![] },
             });
             new_slots.push(own);
             states.push(st);
@@ -996,8 +1085,11 @@ impl Scheduler {
             }
         };
         let verify_ms = t0.elapsed().as_secs_f64() * 1e3;
+        self.step_costs.record(cnt, k, verify_ms);
         let mut emitted_total = 0;
         let mut draft_rows = Vec::with_capacity(cnt);
+        // (state slot, inputs kept) of sequences whose state the stages roll back
+        let mut rollback: Vec<(u32, u32)> = vec![];
         for (q, &i) in idxs.iter().enumerate() {
             let row = |j: usize| toks[k * q + j];
             let mut acc = 0;
@@ -1008,6 +1100,10 @@ impl Scheduler {
             self.stats.mtp_accepted += acc as u64;
             {
                 let r = &mut self.running[i];
+                // each draft looked at: accepted, or the first rejected one
+                for j in 0..(acc + 1).min(n) {
+                    r.ngram_acc = 0.9 * r.ngram_acc + 0.1 * f32::from(j < acc);
+                }
                 r.mtp_acc1 = 0.9 * r.mtp_acc1 + 0.1 * f32::from(acc >= 1);
                 if n >= 2 && acc >= 1 {
                     r.mtp_acc2 = 0.9 * r.mtp_acc2 + 0.1 * f32::from(acc >= 2);
@@ -1038,20 +1134,61 @@ impl Scheduler {
             let own = &new_slots[q];
             let r = &mut self.running[i];
             r.slots.extend(&own[..e]);
-            let live = states[q][e - 1];
-            if self.hybrid {
+            if spare {
+                let live = states[q][e - 1];
                 let old = std::mem::replace(&mut r.state_slot, live);
                 self.free_spare.extend(states[q].iter().copied().filter(|&s| s != live));
                 debug_assert!(old == states[q][0]);
+            } else if self.hybrid && e < k {
+                rollback.push((r.state_slot, e as u32));
             }
-            // the next position's slot stays assigned (a further draft step writes its MTP KV)
             if e < k {
-                r.mtp_next_slot = Some(own[e]);
-                self.alloc.free(&own[e + 1..]);
+                if ngram.is_some() {
+                    self.alloc.free(&own[e..]);
+                } else {
+                    // the next position's slot stays assigned (a further draft step writes
+                    // its MTP KV)
+                    r.mtp_next_slot = Some(own[e]);
+                    self.alloc.free(&own[e + 1..]);
+                }
             }
             emitted_total += e;
             self.stats.total_generated_tokens += e as u64;
             draft_rows.push((k * q + e - 1) as u32);
+        }
+        if let Err(e) = self.engine.spec_rollback(&rollback) {
+            // the rolled-back sequences' state is past their emitted tokens: they cannot go on
+            tracing::error!("speculative rollback failed: {e:#}");
+            let msg = format!("{e:#}");
+            let mut batch: Vec<usize> = idxs
+                .iter()
+                .copied()
+                .filter(|&i| rollback.iter().any(|&(s, _)| s == self.running[i].state_slot))
+                .collect();
+            batch.sort_unstable_by(|a, b| b.cmp(a));
+            for i in batch {
+                let r = self.running.swap_remove(i);
+                let _ = r.tx.send(Event::Error(msg.clone()));
+                self.alloc.free(&r.slots[r.tree_owned..]);
+                self.alloc.free(&r.dup_slots);
+                self.radix.unlock(r.node);
+                self.free_states.push(r.state_slot);
+                self.engine.release(&[r.id]);
+            }
+            self.reap();
+            return true;
+        }
+        if ngram.is_some() {
+            for &i in &idxs {
+                self.running[i].mtp_drafts.clear();
+            }
+            let avg = &mut self.stats.mtp_verify_ms;
+            *avg = if *avg == 0.0 { verify_ms } else { 0.9 * *avg + 0.1 * verify_ms };
+            self.last_step_end = Some(Instant::now());
+            self.stats.last_decode_tokens_per_s = emitted_total as f64 / t0.elapsed().as_secs_f64().max(1e-9);
+            self.decode_rate.add(Instant::now(), emitted_total);
+            self.reap();
+            return true;
         }
         // the head over every row (its KV for the kept positions), drafting from the last kept one
         let td = Instant::now();
@@ -1211,6 +1348,7 @@ impl Scheduler {
         let rows: Vec<u32> = (0..idxs.len() as u32).collect();
         let t0 = Instant::now();
         if self.run_and_sample(meta, &tokens, &rows, &idxs, idxs.clone()) {
+            self.step_costs.record(idxs.len(), 1, t0.elapsed().as_secs_f64() * 1e3);
             self.stats.last_decode_tokens_per_s =
                 idxs.len() as f64 / t0.elapsed().as_secs_f64().max(1e-9);
             self.decode_rate.add(Instant::now(), idxs.len());

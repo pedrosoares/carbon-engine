@@ -35,10 +35,13 @@ __device__ __forceinline__ unsigned long long carbon_mix(unsigned long long x) {
     return x ^ (x >> 31);
 }
 
-// uniform in (0, 1)
+// uniform in (0, 1), strictly: 23 random bits, so (k + 0.5) fits the 24-bit significand. (With
+// 24 bits the top value k = 2^24 - 1 rounded to exactly 1.0, the Gumbel noise of that token
+// became +inf, and about one sampled step in 80 over a 200k vocabulary was a uniformly random
+// token.)
 __device__ __forceinline__ float carbon_uniform(unsigned long long seed, unsigned long long i) {
     unsigned long long h = carbon_mix(seed ^ carbon_mix(i + 0x632be59bd9b4e019ull));
-    return ((float)(h >> 40) + 0.5f) * (1.0f / 16777216.0f);
+    return ((float)(h >> 41) + 0.5f) * (1.0f / 8388608.0f);
 }
 
 // Block-wide (max value, lowest index) of (v, i) across threads.
