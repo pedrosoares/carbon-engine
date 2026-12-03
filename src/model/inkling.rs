@@ -40,6 +40,11 @@ const MIX_EPS: f32 = 1e-6;
 /// Batches up to this many tokens use the decode kernels for the loop controllers.
 const SMALL_T: usize = 16;
 
+/// Sliding-window rings hold this many positions past the window: a speculative verify step
+/// writes its draft tokens' keys there, and a rejected draft only ever overwrote positions
+/// already out of every later token's window, so the rings need no rollback.
+const RING_PAD: usize = 16;
+
 struct Layer {
     swa: bool,
     /// SWA: [attn_norm]; full attention: q, k, v input norms.
@@ -84,10 +89,16 @@ enum Cache {
 #[derive(Default)]
 struct Caches {
     kv: Vec<crate::kvcache::LayerKv>,
-    /// (k, v) bf16 `[states * window, nkv * 128]` per sliding-window cache slot.
+    /// (k, v) bf16 `[states * ring, nkv * 128]` per sliding-window cache slot (`ring` is the
+    /// window plus `RING_PAD`).
     rings: Vec<(Tensor, Tensor)>,
     /// f32 `[states, 3, conv_channels]` per cache slot.
     conv: Vec<Tensor>,
+    /// Speculative decoding: f32 `[states, hist_rows, conv_channels]` per cache slot, each conv's
+    /// starting state and inputs of the last verify step (empty when speculation is off).
+    hist: Vec<Tensor>,
+    /// The conv then history pools' addresses (i64 `[2 * cache slots]`) for `ink_conv_commit`.
+    commit_ptrs: Option<Tensor>,
     num_slots: usize,
     num_states: usize,
 }
@@ -108,6 +119,9 @@ pub struct Body {
     n_ring: usize,
     caches: RwLock<Caches>,
     graphs: parking_lot::Mutex<Graphs>,
+    /// Most tokens a sequence feeds in one speculative verify step (0: no speculation); the
+    /// conv history pools hold 3 + this many rows.
+    spec_tokens: std::sync::atomic::AtomicUsize,
     device: Device,
 }
 
@@ -130,8 +144,9 @@ struct GraphEntry {
 #[derive(Default)]
 struct Graphs {
     disabled: bool,
-    seen: std::collections::HashMap<usize, u32>,
-    entries: std::collections::HashMap<usize, GraphEntry>,
+    /// Keyed by (sequences, tokens per sequence): 1 for decode, more for verify steps.
+    seen: std::collections::HashMap<(usize, usize), u32>,
+    entries: std::collections::HashMap<(usize, usize), GraphEntry>,
 }
 
 // CudaGraph holds raw driver handles; every use goes through the mutex.
@@ -445,6 +460,7 @@ impl Body {
             n_ring,
             caches: RwLock::new(Caches::default()),
             graphs: Default::default(),
+            spec_tokens: Default::default(),
             device: device.clone(),
             ic,
         })
@@ -475,13 +491,52 @@ impl Body {
 
     /// Bytes of one sequence's recurrent state: the rings and the conv states.
     pub fn state_bytes(&self) -> usize {
-        Self::state_bytes_of(&self.ic, self.n_ring, self.slots.len(), self.nkv, self.hidden)
+        let hist = self.hist_rows() * (2 * self.nkv * 128 + 2 * self.hidden) * 4 * self.slots.len();
+        Self::state_bytes_of(&self.ic, self.n_ring, self.slots.len(), self.nkv, self.hidden) + hist
     }
 
     fn state_bytes_of(ic: &InklingConfig, n_ring: usize, n_slots: usize, nkv: usize, hidden: usize) -> usize {
-        let ring = 2 * ic.window * nkv * 128 * 2;
+        let ring = 2 * (ic.window + RING_PAD) * nkv * 128 * 2;
         let conv = 3 * (2 * nkv * 128 + 2 * hidden) * 4;
         n_ring * ring + n_slots * conv
+    }
+
+    /// Positions each sliding-window ring holds.
+    fn ring(&self) -> usize {
+        self.ic.window + RING_PAD
+    }
+
+    /// Rows of each conv history pool (0: speculation off).
+    fn hist_rows(&self) -> usize {
+        match self.spec_tokens.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => 0,
+            n => 3 + n,
+        }
+    }
+
+    /// Speculative decoding feeds up to `tokens` per sequence and step (0: off); takes effect
+    /// at the next `alloc`.
+    pub fn set_spec_tokens(&self, tokens: usize) {
+        self.spec_tokens.store(tokens.min(k::GEMV_MAX_T), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// After a verify step: each `(state slot, inputs kept)` sequence's recurrent state put back
+    /// to just after its kept inputs (the rest were rejected drafts). The rings need nothing (see
+    /// `RING_PAD`); the KV pool rows of rejected drafts are the scheduler's to free.
+    pub fn spec_rollback(&self, items: &[(u32, u32)]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let c = self.caches.read();
+        let ptrs = c.commit_ptrs.as_ref().context("inkling2: speculation was not enabled before the caches were allocated")?;
+        let hk = c.hist[0].dim(1)?;
+        let ctot = c.conv[0].dim(2)?;
+        let mut flat = Vec::with_capacity(items.len() * 2);
+        for &(slot, kept) in items {
+            ensure!(kept >= 1 && kept as usize + 3 <= hk && (slot as usize) < c.num_states, "inkling2: rollback ({slot}, {kept})");
+            flat.extend_from_slice(&[slot, kept]);
+        }
+        k::conv_commit(ptrs, c.conv.len(), &flat, ctot, hk, &self.device)
     }
 
     pub fn alloc(&self, num_slots: usize, num_states: usize) -> Result<()> {
@@ -502,12 +557,24 @@ impl Body {
             c.kv.push(kv);
         }
         for _ in 0..self.n_ring {
-            let z = || Tensor::zeros((states * self.ic.window, w), DType::BF16, &self.device);
+            let z = || Tensor::zeros((states * self.ring(), w), DType::BF16, &self.device);
             c.rings.push((z()?, z()?));
         }
         let ctot = 2 * w + 2 * self.hidden;
         for _ in 0..self.slots.len() {
             c.conv.push(Tensor::zeros((states, 3, ctot), DType::F32, &self.device)?);
+        }
+        let hk = self.hist_rows();
+        if hk > 0 {
+            for _ in 0..self.slots.len() {
+                c.hist.push(Tensor::zeros((states, hk, ctot), DType::F32, &self.device)?);
+            }
+            let mut ptrs = Vec::with_capacity(2 * self.slots.len());
+            for t in c.conv.iter().chain(&c.hist) {
+                ptrs.push(crate::kernels::cuda::raw_ptr(t)? as i64);
+            }
+            let n = ptrs.len();
+            c.commit_ptrs = Some(Tensor::from_vec(ptrs, n, &self.device)?);
         }
         c.num_slots = num_slots;
         c.num_states = states;
@@ -527,7 +594,7 @@ impl Body {
             return Ok(());
         }
         let c = self.caches.read();
-        let win = self.ic.window;
+        let win = self.ring();
         for (kr, vr) in &c.rings {
             for t in [kr, vr] {
                 let rows = t.narrow(0, src as usize * win, win)?;
@@ -555,15 +622,23 @@ impl Body {
         self.run(&x, &b, &c)
     }
 
-    /// Decode steps (one new token per sequence, up to `GRAPH_MAX_BATCH` sequences) replay a
-    /// CUDA graph captured per batch size over static tables: the kernels read lengths from
-    /// device tables only, the slot table is sized to the KV pool and attention always splits
-    /// for the pool's length. `Ok(None)`: run eagerly.
+    /// Decode steps (one new token per sequence, up to `GRAPH_MAX_BATCH` sequences) and
+    /// speculative verify steps (the same number of tokens per sequence, at most
+    /// `k::GEMV_MAX_T` in all) replay a CUDA graph captured per shape over static tables: the
+    /// kernels read lengths from device tables only, the slot table is sized to the KV pool and
+    /// attention always splits for the pool's length. `Ok(None)`: run eagerly.
     fn forward_graph(&self, meta: &BatchMeta, x: &Tensor, c: &Caches) -> Result<Option<Tensor>> {
         let bsz = meta.seqs.len();
-        if !graphs_enabled() || bsz == 0 || bsz > GRAPH_MAX_BATCH || meta.seqs.iter().any(|s| s.q_len != 1) {
+        let q = meta.seqs.first().map_or(0, |s| s.q_len);
+        let shape_ok = match q {
+            1 => bsz <= GRAPH_MAX_BATCH,
+            // verify steps: the history pools must exist (speculation enabled)
+            _ => meta.is_decode && bsz * q <= k::GEMV_MAX_T && q + 3 <= c.hist.first().map_or(0, |h| h.dim(1).unwrap_or(0)),
+        };
+        if !graphs_enabled() || bsz == 0 || q == 0 || !shape_ok || meta.seqs.iter().any(|s| s.q_len != q) {
             return Ok(None);
         }
+        let key = (bsz, q);
         let Device::Cuda(dev) = &self.device else { return Ok(None) };
         let mut g = self.graphs.lock();
         if g.disabled {
@@ -573,7 +648,7 @@ impl Body {
         if total > c.num_slots {
             return Ok(None); // shared prefixes outgrow the static slot table: eagerly
         }
-        if let Some(e) = g.entries.get(&bsz) {
+        if let Some(e) = g.entries.get(&key) {
             let t0 = std::time::Instant::now();
             e.batch.refresh(meta)?;
             e.x_in.slice_set(x, 0, 0)?;
@@ -581,12 +656,12 @@ impl Body {
             let y = e.y_out.copy()?;
             if std::env::var("CARBON_INK_TIMING").is_ok() {
                 dev.cuda_stream().synchronize()?;
-                tracing::info!("inkling2: graph step {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
+                tracing::info!("inkling2: graph step {}x{} {:.2} ms", key.0, key.1, t0.elapsed().as_secs_f64() * 1e3);
             }
             return Ok(Some(y));
         }
         let _htod = dev.enable_cuda_graph_htod_cache();
-        let seen = g.seen.entry(bsz).or_insert(0);
+        let seen = g.seen.entry(key).or_insert(0);
         *seen += 1;
         let static_batch = Batch::graph_static(meta, c.num_slots, &self.device)?;
         if *seen < 2 {
@@ -618,13 +693,17 @@ impl Body {
             let y = y_out.copy()?;
             let d = (&y - &reference)?.abs()?.max_all()?.to_scalar::<f32>()?;
             let m = reference.abs()?.max_all()?.to_scalar::<f32>()?.max(1e-6);
-            ensure!(d / m <= 1e-3, "the captured decode graph (batch {bsz}) differs from eager decoding by {:.3e}", d / m);
+            ensure!(d / m <= 1e-3, "the captured decode graph (batch {bsz} x {q}) differs from eager decoding by {:.3e}", d / m);
             Ok((graph, y))
         })();
         match outcome {
             Ok((graph, y)) => {
-                tracing::info!("inkling2: captured a cuda graph for decode batch {bsz}");
-                g.entries.insert(bsz, GraphEntry { graph, x_in, y_out, batch: static_batch });
+                if q == 1 {
+                    tracing::info!("inkling2: captured a cuda graph for decode batch {bsz}");
+                } else {
+                    tracing::info!("inkling2: captured a cuda graph for verify steps of {bsz} x {q} tokens");
+                }
+                g.entries.insert(key, GraphEntry { graph, x_in, y_out, batch: static_batch });
                 Ok(Some(y))
             }
             Err(e) => {
@@ -721,6 +800,8 @@ impl Body {
         let (nh, nkv, ic) = (self.nh, self.nkv, &self.ic);
         let t = cur.dim(0)?;
         let state = &c.conv[il];
+        // verify steps record the conv history (a rejected draft's state is rolled back)
+        let hist = if b.verify { c.hist.get(il) } else { None };
         let boundary = ip % ic.block_size == 0;
         let same = ly.swa && msgs.is_none();
         // without a message the input norms are applied by the mix kernel itself
@@ -770,10 +851,10 @@ impl Body {
             k::q8_gemv_tail(&ly.proj, [q0, q1, q2], k_off, v_off, &y, Some(tail))?;
             let dst = match self.slots[il] {
                 Cache::Global(gi) => k::KvDst::Pool { k: &c.kv[gi].k, v: &c.kv[gi].v, q8: c.kv[gi].packed() },
-                Cache::Ring(ri) => k::KvDst::Ring { k: &c.rings[ri].0, v: &c.rings[ri].1, len: ic.window },
+                Cache::Ring(ri) => k::KvDst::Ring { k: &c.rings[ri].0, v: &c.rings[ri].1, len: self.ring() },
             };
             let tp = (!ly.swa).then_some((&small, nh, nh + taps));
-            let (kk, vv) = k::kv_prep(&y, k_off, v_off, tp, &ly.k_conv, &ly.v_conv, state, nkv, ic.qk_clip, self.eps, dst, tb)?;
+            let (kk, vv) = k::kv_prep(&y, k_off, v_off, tp, &ly.k_conv, &ly.v_conv, state, hist, nkv, ic.qk_clip, self.eps, dst, tb)?;
             let (q, r) = k::qr_prep(&y, q_off, r_off, &ly.q_clip, &ly.rel_clip, nh, ic.n_rel, ic.qk_clip, ic.rel_clip, log, tb.positions)?;
             (y, small, q, r, kk, vv)
         } else {
@@ -803,8 +884,8 @@ impl Body {
             } else {
                 (Some(small.narrow(1, nh, taps)?.contiguous()?), Some(small.narrow(1, nh + taps, taps)?.contiguous()?))
             };
-            let kc = k::conv_par(&y, k_off, kw, &ly.k_conv, kd.as_ref(), nkv, state, 0, None, 0, tb)?;
-            let vc = k::conv_par(&y, v_off, kw, &ly.v_conv, vd.as_ref(), nkv, state, kw, None, 0, tb)?;
+            let kc = k::conv_par(&y, k_off, kw, &ly.k_conv, kd.as_ref(), nkv, state, hist, 0, None, 0, tb)?;
+            let vc = k::conv_par(&y, v_off, kw, &ly.v_conv, vd.as_ref(), nkv, state, hist, kw, None, 0, tb)?;
             let q = k::rownorm(&y, q_off, nh, 128, Some(&ly.q_clip), RowNorm::Clip(ic.qk_clip), log, tb.positions)?;
             let kk = k::rownorm(&kc, 0, nkv, 128, None, RowNorm::Clip(ic.qk_clip), None, tb.positions)?;
             let vv = k::rownorm(&vc, 0, nkv, 128, None, RowNorm::Rms(self.eps), None, tb.positions)?;
@@ -818,7 +899,7 @@ impl Body {
             }
             Cache::Ring(ri) => {
                 let (kr, vr) = &c.rings[ri];
-                (KvSource::Ring { k: kr, v: vr, len: ic.window }, ic.window, b.max_kv.min(ic.window))
+                (KvSource::Ring { k: kr, v: vr, len: self.ring() }, ic.window, b.max_kv.min(ic.window))
             }
         };
         let args = k::AttnArgs {
@@ -849,8 +930,8 @@ impl Body {
                 }
                 Cache::Ring(ri) => {
                     let (kr, vr) = &c.rings[ri];
-                    k::ring_write(&kk, kr, ic.window, tb)?;
-                    k::ring_write(&vv, vr, ic.window, tb)?;
+                    k::ring_write(&kk, kr, self.ring(), tb)?;
+                    k::ring_write(&vv, vr, self.ring(), tb)?;
                 }
             }
         }
@@ -864,9 +945,9 @@ impl Body {
         };
         let res = if boundary { None } else { Some(&cur) };
         let post = if decode {
-            k::conv(&o, 0, self.hidden, &ly.post_conv, None, 1, state, 2 * kw, res, tb)?
+            k::conv(&o, 0, self.hidden, &ly.post_conv, None, 1, state, hist, 2 * kw, res, tb)?
         } else {
-            k::conv_par(&o, 0, self.hidden, &ly.post_conv, None, 1, state, 2 * kw, res, 0, tb)?
+            k::conv_par(&o, 0, self.hidden, &ly.post_conv, None, 1, state, hist, 2 * kw, res, 0, tb)?
         };
         if boundary {
             // the layer input closes a block: it joins the mixed states, the stream restarts
@@ -886,9 +967,9 @@ impl Body {
         };
         let (ys, nsum) = self.moe(ly, &hn, hq.as_ref())?;
         if decode {
-            k::conv_n(&ys, 0, self.hidden, &ly.ffn_conv, None, 1, state, 2 * kw + self.hidden, Some(&cur), nsum, tb)
+            k::conv_n(&ys, 0, self.hidden, &ly.ffn_conv, None, 1, state, hist, 2 * kw + self.hidden, Some(&cur), nsum, tb)
         } else {
-            k::conv_par(&ys, 0, self.hidden, &ly.ffn_conv, None, 1, state, 2 * kw + self.hidden, Some(&cur), nsum, tb)
+            k::conv_par(&ys, 0, self.hidden, &ly.ffn_conv, None, 1, state, hist, 2 * kw + self.hidden, Some(&cur), nsum, tb)
         }
     }
 
@@ -951,6 +1032,8 @@ struct Batch {
     num_tiles: usize,
     num_seqs: usize,
     max_kv: usize,
+    /// A speculative verify step (decode rows, several per sequence): the conv history is kept.
+    verify: bool,
 }
 
 impl Batch {
@@ -989,18 +1072,22 @@ impl Batch {
             tiles: Tensor::from_slice(&tiles, tiles.len(), dev)?,
             num_seqs: b,
             max_kv: meta.seqs.iter().map(|s| s.kv_len).max().unwrap_or(0),
+            verify: meta.is_decode && meta.seqs.iter().any(|s| s.q_len > 1),
         })
     }
 
-    /// Host contents of a decode batch's tables, the slot table padded to `cap`.
+    /// Host contents of a decode or verify batch's tables (every sequence feeding the same
+    /// number of tokens), the slot table padded to `cap`.
     fn host(meta: &BatchMeta, cap: usize) -> Result<[Vec<u32>; 6]> {
         let (mut conv, mut seqs, mut rowseq, mut slots) = (vec![], vec![], vec![], vec![]);
+        let q = meta.seqs.first().map_or(1, |s| s.q_len);
         for (i, s) in meta.seqs.iter().enumerate() {
-            ensure!(s.q_len == 1 && s.token_state_slots.is_empty(), "inkling2: not a plain decode step");
-            conv.extend_from_slice(&[i as u32, 1, s.state_slot, u32::from(s.kv_len == 1)]);
-            seqs.extend_from_slice(&[i as u32, 1, s.kv_len as u32, slots.len() as u32, s.state_slot]);
+            ensure!(s.q_len == q && s.token_state_slots.is_empty(), "inkling2: not a uniform decode step");
+            let q0 = (i * q) as u32;
+            conv.extend_from_slice(&[q0, q as u32, s.state_slot, u32::from(s.kv_len == q)]);
+            seqs.extend_from_slice(&[q0, q as u32, s.kv_len as u32, slots.len() as u32, s.state_slot]);
             slots.extend_from_slice(&s.slots[..s.kv_len]);
-            rowseq.push(i as u32);
+            rowseq.extend(std::iter::repeat_n(i as u32, q));
         }
         ensure!(slots.len() <= cap, "inkling2: slot table larger than the pool");
         slots.resize(cap.max(1), 0);
@@ -1025,6 +1112,7 @@ impl Batch {
             num_tiles: 0,
             num_seqs: meta.seqs.len(),
             max_kv: cap,
+            verify: meta.is_decode && meta.seqs.iter().any(|s| s.q_len > 1),
         })
     }
 

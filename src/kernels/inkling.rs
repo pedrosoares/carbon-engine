@@ -268,6 +268,30 @@ pub fn q8_matmul(w: &Q8, x: &Tensor) -> Result<Tensor> {
     Ok(x.to_dtype(DType::BF16)?.matmul(&wd.t()?)?.to_dtype(DType::F32)?)
 }
 
+/// The conv history pool of a speculative verify step (`[states, hk, ctot]` f32), as the
+/// kernels' (pointer, hk) arguments; none outside verify steps.
+fn hist_args(hist: Option<&Tensor>, ctot: usize) -> Result<[A; 2]> {
+    match hist {
+        Some(h) => {
+            let (_, hk, ct) = h.dims3()?;
+            ensure!(ct == ctot && hk >= 4, "conv history: shape {:?}", h.shape());
+            Ok([p(h)?, i(hk)])
+        }
+        None => Ok([A::P(0), A::I(0)]),
+    }
+}
+
+/// After a verify step: each item's (state slot, inputs kept) conv state restored from the
+/// history in every cache slot; `ptrs` u64 `[2 * nslots]` (state pools, then history pools).
+pub fn conv_commit(ptrs: &Tensor, nslots: usize, items: &[u32], ctot: usize, hk: usize, dev: &Device) -> Result<()> {
+    let n = items.len() / 2;
+    if n == 0 {
+        return Ok(());
+    }
+    let it = Tensor::from_slice(items, items.len(), dev)?;
+    launch(dev, "ink_conv_commit", (ctot.div_ceil(128) as u32, n as u32, nslots as u32), 128, 0, &[p(ptrs)?, i(nslots), p(&it)?, i(ctot), i(hk)])
+}
+
 /// Batch tables the sequence-aware kernels read.
 pub struct Tables<'a> {
     /// Per sequence: q_start, q_len, state slot, fresh (u32 `[B * 4]`).
@@ -299,11 +323,12 @@ pub fn conv(
     dyn_taps: Option<&Tensor>,
     heads: usize,
     state: &Tensor,
+    hist: Option<&Tensor>,
     off: usize,
     res: Option<&Tensor>,
     tb: &Tables<'_>,
 ) -> Result<Tensor> {
-    conv_n(x, col, c, w, dyn_taps, heads, state, off, res, 0, tb)
+    conv_n(x, col, c, w, dyn_taps, heads, state, hist, off, res, 0, tb)
 }
 
 /// [`conv`] whose input is the sum of `nsum` parts per row (`x [T * nsum, C]`) when nsum > 0.
@@ -316,6 +341,7 @@ pub fn conv_n(
     dyn_taps: Option<&Tensor>,
     heads: usize,
     state: &Tensor,
+    hist: Option<&Tensor>,
     off: usize,
     res: Option<&Tensor>,
     nsum: usize,
@@ -340,7 +366,10 @@ pub fn conv_n(
         (c.div_ceil(128) as u32, tb.num_seqs as u32, 1),
         128,
         0,
-        &[at(x, col)?, i(ldx), p(&out)?, i(c), p(w)?, opt(dyn_taps)?, i(ldd), i(heads.max(1)), p(state)?, i(ctot), i(off), p(tb.conv_seqs)?, i(c), A::F(inv), opt(res)?, i(c), i(nsum)],
+        &{
+            let [hp, hk] = hist_args(hist, ctot)?;
+            [at(x, col)?, i(ldx), p(&out)?, i(c), p(w)?, opt(dyn_taps)?, i(ldd), i(heads.max(1)), p(state)?, i(ctot), i(off), p(tb.conv_seqs)?, i(c), A::F(inv), opt(res)?, i(c), i(nsum), hp, hk]
+        },
     )?;
     if let Some(r) = res {
         ensure!(r.dims2()? == (t, c) && r.is_contiguous(), "conv: residual {:?}", r.shape());
@@ -802,6 +831,7 @@ pub fn kv_prep(
     wk: &Tensor,
     wv: &Tensor,
     state: &Tensor,
+    hist: Option<&Tensor>,
     nkv: usize,
     qk_clip: f32,
     eps: f32,
@@ -818,6 +848,7 @@ pub fn kv_prep(
         Some((tt, ko, vo)) => (at(tt, ko)?, at(tt, vo)?, tt.dim(1)?, 1.0 / 9f32.sqrt()),
         None => (A::P(0), A::P(0), 0, 1.0 / 5f32.sqrt()),
     };
+    let [hp, hk] = hist_args(hist, ctot)?;
     let (mode, kp, vp, ring) = match dst {
         KvDst::Pool { k, v, q8 } => (i32::from(q8), p(k)?, p(v)?, 0),
         KvDst::Ring { k, v, len } => (2, p(k)?, p(v)?, len),
@@ -831,6 +862,7 @@ pub fn kv_prep(
         &[
             p(y)?, i(ldy), i(kc), i(vc), kd, vd, i(ldd), p(wk)?, p(wv)?, p(state)?, i(ctot), p(tb.conv_seqs)?, p(tb.seqs)?,
             p(tb.out_loc)?, p(&kn)?, p(&vn)?, i(nkv), A::F(qk_clip), A::F(eps), A::F(inv_k), A::F(inv_k), A::I(mode), kp, vp, i(ring),
+            hp, hk,
         ],
     )?;
     Ok((kn, vn))
@@ -913,6 +945,7 @@ pub fn conv_par(
     dyn_taps: Option<&Tensor>,
     heads: usize,
     state: &Tensor,
+    hist: Option<&Tensor>,
     off: usize,
     res: Option<&Tensor>,
     nsum: usize,
@@ -949,7 +982,10 @@ pub fn conv_par(
         (c.div_ceil(128) as u32, tb.num_seqs as u32, 1),
         128,
         0,
-        &[at(x, col)?, i(ldx), p(state)?, i(ctot), i(off), p(tb.conv_seqs)?, i(c), i(nsum)],
+        &{
+            let [hp, hk] = hist_args(hist, ctot)?;
+            [at(x, col)?, i(ldx), p(state)?, i(ctot), i(off), p(tb.conv_seqs)?, i(c), i(nsum), hp, hk]
+        },
     )?;
     Ok(out)
 }

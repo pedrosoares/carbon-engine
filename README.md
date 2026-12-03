@@ -50,7 +50,7 @@ few runtime choices.
 |---|---|---|
 | GPUs per server | one (`--gpu`) | any number, in pipeline and/or tensor-parallel groups |
 | Machines | one | several, over RPC (`carbon worker`) |
-| Speculative decoding | none | MTP drafts for Qwen3.8-Flash-Next (`--mtp`), verified in one multi-token step |
+| Speculative decoding | none | MTP drafts for Qwen3.8-Flash-Next (`--mtp`), n-gram (prompt lookup) drafts for any model (`--ngram-spec`), verified in one multi-token step |
 | Models | Llama, Qwen2/3, Qwen3-MoE, Qwen3.5/3.6/3.8, DeepSeek-V4, GLM, gpt-oss, Gemma-4, MiniMax, ... | Llama/Mistral, Qwen2/2.5, Qwen3, Qwen3-MoE, Mixtral, Qwen3.5/3.6 (dense + MoE), Qwen3.8-Flash-Next, LFM2 / LFM2.5 (dense), Inkling 2 Mini (looped MoE) |
 | Image input | Qwen3.6/3.8, Qwen3-VL, Gemma-4, GLM, ... | Qwen3.5/3.6/3.8 (their vision tower); no video |
 | Fast-load weight format | FTW | the checkpoint format of `carbon checkpoint` |
@@ -401,7 +401,7 @@ pinned host memory mapped into the GPU's address space, and the expert kernels r
 place over PCIe (no copies, no host round trip, CUDA graphs unchanged). It picks layers the
 token visits once (0..5 and 18..23, not the looped core, whose experts would cross PCIe three
 times per token), largest first. For 1M that is all twelve (8.3 GiB, of which the four Q8_0
-layers are 4.3), leaving a 1,064,035-token KV pool with one running request (four running
+layers are 4.3), leaving a 1,054,499-token KV pool with one running request (1,053,288 with `--ngram-spec`; four running
 requests: 1,003,096). `CARBON_INKLING_HOST_LAYERS=20,21,22,23` names the layers instead.
 Greedy output is byte-identical to the all-resident run. The cost is about 560 MB of expert
 reads per decoded token at ~36 GB/s (this machine's host-to-device DMA copy measures 28 GB/s).
@@ -421,6 +421,49 @@ Checked against an independent f32 NumPy forward pass of the GGUF
 log-probabilities within 0.03 (bf16 KV) / 0.09 (int8 KV), the int8 activations of the GEMVs
 being most of it. Where carbon's and LM Studio's greedy text part, at near-ties, carbon's token
 is the reference's.
+
+### N-gram speculative decoding (`--ngram-spec`)
+
+```bash
+carbon serve --model ~/models/Inkling-2-Mini-UD-Q4_K_XL.gguf --devices cuda:0 --ngram-spec
+```
+
+Inkling 2 has no MTP head, so its drafts come from the request itself (prompt lookup,
+`src/ngram.rs`): the tokens that followed the latest earlier occurrence of its last 2-4 tokens
+(`--ngram-min-match` / `--ngram-max-match`), up to `--ngram-drafts` (4). One step feeds the
+last token and the drafts, every row is sampled, and the drafts are kept while each equals the
+token sampled before it, so the output is what plain decoding gives (exact for greedy and for
+sampling; each row has its own random stream). Works for any model on one local CUDA device;
+`--mtp` and `--ngram-spec` exclude each other.
+
+A verify step costs more than a decode step (Inkling, one request: 6.6 ms for one token,
+11.8 ms for five: every extra token reads its own 8 experts), so drafting only pays when drafts
+get accepted. The scheduler keeps, per request, the running acceptance of a draft given the ones
+before it, measures each step shape's time, and feeds the number of drafts with the most
+expected tokens per millisecond, or none (a plain step; the acceptance then drifts back up so
+drafting is retried). Free text costs nothing; repetitive output (editing a file, quoting,
+JSON, lists) gets much faster. Verify steps of up to 8 rows replay CUDA graphs per (sequences x
+tokens) shape. Inkling rolls a rejected draft back in place: the sliding-window rings hold 16
+positions past the window (a draft only ever overwrites keys every later token's window has
+left; bit-identical output without speculation), and each conv records its starting state and
+inputs during a verify step, about 14 MB per sequence, from which one kernel restores the state
+after the kept tokens. Other hybrid models use spare per-token state slots, as with `--mtp`.
+
+RTX 5090, one request, greedy, 700 / 400 output tokens (the same answers either way):
+
+| workload | plain | `--ngram-spec` |
+|---|---|---|
+| rewrite a 3.6 KB Rust file with a rename (prompt cached) | 137 tok/s | 232 tok/s |
+| short story (thinking on) | 147.5 tok/s | 152 tok/s |
+| `bench_openai.py` story / code / math | 151.6 tok/s | 160-161 tok/s |
+| `bench_openai.py` json | 151.6 tok/s | 188 tok/s |
+
+Checked: greedy output identical with and without speculation on a 3.6k-token prompt and on a
+copy-heavy one (log-probabilities within 0.005); on free text the per-token log-probabilities
+stay at the level eager and CUDA-graph decoding differ by anyway (mean 0.012), while skipping
+the rollback measurably shifts them (max 0.06 to 0.22). `ngram_speculation_matches_plain_decoding`
+(tests/parallel.rs) checks greedy equality on tiny llama / Qwen3.8 / Qwen3.5-MoE / LFM2 models,
+one and two requests at a time.
 
 ## Architecture
 
@@ -688,6 +731,7 @@ carbon serve      --model DIR|ORG/NAME [--model-source huggingface|modelscope] [
                   [--hf-overrides JSON] [--yarn FACTOR [--yarn-original-ctx N]] [--devices ..] [--tp-size N] [--rpc-worker HOST:PORT]... [--layer-split ..]
                   [--dtype auto|bf16|f16|f32] [--kv-tokens N] [--memory-ratio 0.9] [--max-seq-len N]
                   [--moe-strategy ..] [--moe-cache-size N] [--moe-hybrid-max-fetch N]
+                  [--mtp [--mtp-drafts N]] [--ngram-spec [--ngram-drafts 4] [--ngram-min-match 2] [--ngram-max-match 4]]
                   [--max-running-requests 16] [--max-prefill-tokens 4096] [--host] [--port 1919]
                   [--served-model-name] [--reasoning-parser auto|on|off] [--tool-call-parser auto|hermes|off]
                   [--chat-template FILE] [--rpc-token SECRET] [--enable-cache-report BOOL]

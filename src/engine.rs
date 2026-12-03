@@ -69,6 +69,8 @@ pub struct EngineConfig {
     /// With more than two drafts per step: the head keeps drafting while its last draft's
     /// probability is at least this (`--mtp-min-prob`).
     pub mtp_min_prob: f32,
+    /// Speculative decoding with n-gram (prompt lookup) drafts: `--ngram-spec`.
+    pub ngram: Option<NgramSpec>,
     /// Format of the KV pools on CUDA devices (`--kv-dtype`).
     pub kv_format: crate::kvcache::KvFormat,
     /// `--kv-dtype auto`: a model may pick the format (Inkling 2: q8).
@@ -103,6 +105,7 @@ impl EngineConfig {
             mtp_speculate: false,
             mtp_drafts: 1,
             mtp_min_prob: 0.6,
+            ngram: None,
             kv_format: Default::default(),
             kv_format_auto: false,
             max_prefill_tokens: crate::device::BASE_PREFILL_TOKENS,
@@ -113,6 +116,24 @@ impl EngineConfig {
 
 /// Most drafts per verify step (`--mtp-drafts`).
 pub const MTP_MAX_DRAFTS: usize = 7;
+
+/// N-gram speculative decoding (`--ngram-spec`): drafts copied from earlier in the request's
+/// own tokens (prompt and output) after the latest earlier occurrence of its last few tokens.
+#[derive(Clone, Copy, Debug)]
+pub struct NgramSpec {
+    /// Most drafts per verify step (1..=MTP_MAX_DRAFTS).
+    pub drafts: usize,
+    /// Longest and shortest suffix matched (tokens): the longest match wins, the most recent
+    /// occurrence among equals.
+    pub max_match: usize,
+    pub min_match: usize,
+}
+
+impl Default for NgramSpec {
+    fn default() -> Self {
+        Self { drafts: 4, max_match: 4, min_match: 2 }
+    }
+}
 
 /// Tests only: a draft from the request's tokens so far (see `Engine::mtp_oracle`).
 pub type MtpOracle = std::sync::Arc<dyn Fn(&[u32]) -> u32 + Send + Sync>;
@@ -141,6 +162,11 @@ pub struct Engine {
     mtp_speculate: bool,
     mtp_max_drafts: usize,
     mtp_min_prob: f32,
+    /// N-gram speculative decoding (`--ngram-spec`), when it runs.
+    ngram: Option<NgramSpec>,
+    /// Stages roll a verify step's recurrent state back themselves (`Stage::spec_rollback`)
+    /// rather than through spare per-token state slots.
+    rollback_in_place: bool,
     pub spare_states: usize,
     /// Tests only: replaces the MTP head's draft with `oracle(request tokens so far)`, so the
     /// accept path of speculative decoding can be exercised with a random head.
@@ -257,9 +283,25 @@ impl Engine {
         if ec.mtp_speculate && !speculation_supported {
             tracing::warn!("--mtp needs a single local CUDA device: the MTP head only drafts");
         }
+        if ec.mtp_speculate && ec.ngram.is_some() {
+            bail!("--mtp and --ngram-spec both draft: pick one");
+        }
+        let ngram = ec.ngram.filter(|_| {
+            if !speculation_supported {
+                tracing::warn!("--ngram-spec needs a single local CUDA device: decoding without it");
+            }
+            speculation_supported
+        });
+        // Inkling 2 rolls a rejected draft back in place (its state is ~170 MB per sequence)
+        let rollback_in_place = cfg.inkling.is_some();
+        let spec_drafts = match ngram {
+            Some(n) => n.drafts.clamp(1, MTP_MAX_DRAFTS),
+            None => ec.mtp_drafts.clamp(1, MTP_MAX_DRAFTS),
+        };
+        let speculating = (ec.mtp_speculate || ngram.is_some()) && speculation_supported;
         // verify steps put each draft's recurrent state in a spare slot
-        let spare_states = if ec.mtp_speculate && speculation_supported && cfg.is_hybrid() {
-            MTP_MAX_BATCH * ec.mtp_drafts.clamp(1, MTP_MAX_DRAFTS)
+        let spare_states = if speculating && cfg.is_hybrid() && !rollback_in_place {
+            MTP_MAX_BATCH * spec_drafts
         } else {
             0
         };
@@ -274,6 +316,7 @@ impl Engine {
             moe,
             max_seq_len,
             cuda_graphs: ec.cuda_graphs,
+            spec_tokens: if speculating { spec_drafts + 1 } else { 0 },
         };
 
         let head_dev = crate::device::parse_device(&ec.devices[0])?;
@@ -456,6 +499,8 @@ impl Engine {
             mtp_speculate: ec.mtp_speculate && mtp.is_some() && speculation_supported,
             mtp_max_drafts: ec.mtp_drafts.clamp(1, MTP_MAX_DRAFTS),
             mtp_min_prob: ec.mtp_min_prob,
+            ngram: ngram.map(|n| NgramSpec { drafts: spec_drafts, ..n }),
+            rollback_in_place,
             mtp,
             spare_states,
             mtp_oracle: None,
@@ -556,6 +601,25 @@ impl Engine {
     /// Decode with the MTP head's drafts (verify steps) rather than only scoring them.
     pub fn mtp_speculates(&self) -> bool {
         self.mtp_speculate
+    }
+
+    /// N-gram speculative decoding, when on.
+    pub fn ngram_spec(&self) -> Option<NgramSpec> {
+        self.ngram
+    }
+
+    /// Verify steps roll recurrent state back through `spec_rollback`, not spare state slots.
+    pub fn rollback_in_place(&self) -> bool {
+        self.rollback_in_place
+    }
+
+    /// After a verify step (`rollback_in_place`): the recurrent state of each `(state slot,
+    /// inputs kept)` sequence put back to just after its kept inputs.
+    pub fn spec_rollback(&self, items: &[(u32, u32)]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        self.stages.iter().try_for_each(|s| s.spec_rollback(items))
     }
 
     /// Greedy MTP drafts for `rows`: runs the head over every token of the step (`hidden` from

@@ -1072,6 +1072,48 @@ fn mtp_speculation_accepts_and_rejects() {
     }
 }
 
+/// N-gram speculative decoding: drafts copied from the requests' own repeating tokens, some
+/// accepted and some rejected (rolled back through spare state slots on the hybrid model).
+/// Greedy output must equal plain decoding, one request at a time and two at once (batched
+/// verify steps). On CUDA only; elsewhere it does not speculate.
+#[test]
+fn ngram_speculation_matches_plain_decoding() {
+    // repeating patterns, so the drafter finds matches from the first decode step
+    let pattern = |seed: u32, len: usize| -> Vec<u32> { (0..len as u32).map(|i| (seed + (i % 6) * 17) % 250).collect() };
+    let ps = vec![pattern(3, 40), pattern(11, 25), prompts()[0].clone(), pattern(7, 60)];
+    let cuda = std::env::var("CARBON_TEST_DEVICE").as_deref() == Ok("cuda");
+    let (mut checked_any, mut accepted_any) = (0, 0);
+    for arch in ["llama", "qwen4_exp", "qwen3_5_moe", "lfm2"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(arch);
+        let mut spec = TinySpec::new(arch);
+        spec.head_dim = 32;
+        write_tiny_model(&path, &spec).unwrap();
+        let plain = config(&path, &["cpu"], 1);
+        let mut ng = config(&path, &["cpu"], 1);
+        ng.ngram = Some(carbon_engine::engine::NgramSpec { drafts: 3, min_match: 2, max_match: 4 });
+        ng.cuda_graphs = true;
+        for concurrent in [1usize, 2] {
+            let want: Vec<Vec<u32>> = ps.chunks(concurrent).flat_map(|g| tokens(run_mtp(&plain, g, 32, concurrent).0)).collect();
+            let (mut got, mut checked, mut accepted) = (vec![], 0, 0);
+            for group in ps.chunks(concurrent) {
+                let (out, st) = run_mtp(&ng, group, 32, concurrent);
+                checked += st.mtp_drafts;
+                accepted += st.mtp_accepted;
+                got.extend(tokens(out));
+            }
+            assert_eq!(got, want, "{arch}, {concurrent} at once");
+            checked_any += checked;
+            accepted_any += accepted;
+        }
+    }
+    // random tiny models seldom repeat themselves, but some do: drafts were both accepted and
+    // rejected (a verify step needs a draft for every running request)
+    if cuda {
+        assert!(accepted_any > 0 && accepted_any < checked_any, "{accepted_any} of {checked_any} drafts accepted");
+    }
+}
+
 /// The MTP head's KV-only pass (used while it cannot speculate) writes the KV its full pass
 /// does: after a prompt filled either way, the next draft is the same.
 #[test]

@@ -501,7 +501,11 @@ impl LayerStack {
             })
             .unwrap_or(0);
         // the recurrent-state pools are allocated next to the KV pool
-        let states = self.planned_states * self.state_bytes;
+        #[cfg(feature = "cuda")]
+        let state_bytes = self.inkling.as_ref().map_or(self.state_bytes, |b| b.state_bytes());
+        #[cfg(not(feature = "cuda"))]
+        let state_bytes = self.state_bytes;
+        let states = self.planned_states * state_bytes;
         // activations need room too (CUDA; host memory is not pre-reserved)
         let workspace = if self.placement.device.is_cuda() {
             crate::device::workspace_reserve(&self.placement.device)
@@ -740,6 +744,38 @@ impl LayerStack {
     /// Capture single-device decode steps as CUDA graphs (no effect elsewhere).
     pub fn enable_cuda_graphs(&self, on: bool) {
         self.graphs.set_requested(on);
+    }
+
+    /// Recurrent state rolled back in place after a speculative verify step (`spec_rollback`)
+    /// instead of through per-token state slots.
+    pub fn rollback_in_place(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        if self.inkling.is_some() {
+            return true;
+        }
+        false
+    }
+
+    /// Speculative verify steps feed up to `tokens` per sequence (0: off); before `alloc_kv`.
+    pub fn set_spec_tokens(&self, tokens: usize) {
+        #[cfg(feature = "cuda")]
+        if let Some(b) = &self.inkling {
+            b.set_spec_tokens(tokens);
+        }
+        let _ = tokens;
+    }
+
+    /// After a verify step: `(state slot, inputs kept)` per sequence that rejected a draft (see
+    /// `rollback_in_place`).
+    pub fn spec_rollback(&self, items: &[(u32, u32)]) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if let Some(b) = &self.inkling {
+            return b.spec_rollback(items);
+        }
+        if items.is_empty() {
+            return Ok(());
+        }
+        bail!("in-place speculative rollback is not supported by this model")
     }
 
     /// The decoder layers over a prepared batch (also what a CUDA graph captures).

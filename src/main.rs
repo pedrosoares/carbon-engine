@@ -207,6 +207,20 @@ struct EngineArgs {
     /// probability is at least `--mtp-min-prob`.
     #[arg(long, default_value_t = 2)]
     mtp_drafts: usize,
+    /// Speculative decoding with n-gram (prompt lookup) drafts: the tokens that followed the
+    /// latest earlier occurrence of the request's last few tokens, from its prompt or output.
+    /// Needs no extra weights and pays on repetitive output (code edits, quoting, lists);
+    /// output is unchanged (exact for greedy and for sampling). One local CUDA device.
+    #[arg(long, conflicts_with = "mtp")]
+    ngram_spec: bool,
+    /// Most drafts per verify step with `--ngram-spec` (1-7).
+    #[arg(long, default_value_t = 4)]
+    ngram_drafts: usize,
+    /// Shortest and longest suffix `--ngram-spec` matches, in tokens (the longest match wins).
+    #[arg(long, default_value_t = 2)]
+    ngram_min_match: usize,
+    #[arg(long, default_value_t = 4)]
+    ngram_max_match: usize,
     /// KV cache format on CUDA devices: `model` (the activation dtype), `q8` (int8 with a scale
     /// per vector: half the memory and attention traffic), `turbo4` (TurboQuant: randomly
     /// rotated vectors at 4 bits per value, a quarter of the memory) or `rotor4` (RotorQuant:
@@ -304,6 +318,11 @@ impl EngineArgs {
             mtp_speculate: self.mtp,
             mtp_drafts: self.mtp_drafts,
             mtp_min_prob: self.mtp_min_prob,
+            ngram: self.ngram_spec.then_some(carbon_engine::engine::NgramSpec {
+                drafts: self.ngram_drafts,
+                min_match: self.ngram_min_match,
+                max_match: self.ngram_max_match,
+            }),
             max_prefill_tokens: self.max_prefill_tokens.max(16),
             kv_format_auto: self.kv_dtype == "auto",
             kv_format: carbon_engine::kvcache::KvFormat::parse(&self.kv_dtype)
@@ -1090,7 +1109,7 @@ fn generate(mut a: GenerateArgs) -> Result<()> {
                     if let Some(st) = handle.stats().await {
                         if st.mtp_drafts > 0 {
                             eprintln!(
-                                "[mtp] {} of {} drafts accepted ({:.1}%), {:.2} ms per draft step, {:.2} ms per verify step",
+                                "[spec] {} of {} drafts accepted ({:.1}%), {:.2} ms per draft step, {:.2} ms per verify step",
                                 st.mtp_accepted,
                                 st.mtp_drafts,
                                 100.0 * st.mtp_accepted as f64 / st.mtp_drafts as f64,

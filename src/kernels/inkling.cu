@@ -154,6 +154,13 @@ extern "C" __global__ void ink_q8_dequant(const signed char* W, const u16* S, u1
 }
 
 // ---------------------------------------------------------------------------------------------
+// Speculative verify steps also record each conv's history (hist, may be null): per state slot
+// [hk, ctot] f32 rows, the 3 state rows the step started from, then the step's inputs, so the
+// state after any accepted prefix of the step can be restored (ink_conv_commit).
+__device__ __forceinline__ float* conv_hist(float* hist, int hk, u32 slot, int ctot, int off, int c) {
+    return hist ? hist + (long)slot * hk * ctot + off + c : nullptr;
+}
+
 // Causal short convolution (kernel 4) with a residual, per sequence from its recurrent state:
 //   out[t, c] = (x[t, c] + sum_j w[c, j] x[t - 3 + j, c] + sum_lag dyn[t, head(c), lag] x[t - lag, c]) * inv
 // The state holds each channel's last 3 inputs (oldest first) at [slot, j, off + c] of a
@@ -161,7 +168,7 @@ extern "C" __global__ void ink_q8_dequant(const signed char* W, const u16* S, u1
 // [T, heads * 4]. seqs: per sequence q_start, q_len, state slot, fresh. grid (ceil(C / 128), B).
 extern "C" __global__ void ink_conv(const float* x, int ldx, float* out, int ldo, const float* w, const float* dyn,
                                     int ldd, int heads, float* state, int ctot, int off, const u32* seqs, int C,
-                                    float inv, const float* res, int ldr, int nsum) {
+                                    float inv, const float* res, int ldr, int nsum, float* hist, int hk) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const u32* si = seqs + blockIdx.y * 4;
@@ -170,6 +177,12 @@ extern "C" __global__ void ink_conv(const float* x, int ldx, float* out, int ldo
     float h0 = fresh ? 0.0f : st[0], h1 = fresh ? 0.0f : st[ctot], h2 = fresh ? 0.0f : st[2 * ctot];
     float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
     int head = dyn ? c / (C / heads) : 0;
+    float* hp = conv_hist(hist, hk, slot, ctot, off, c);
+    if (hp) {
+        hp[0] = h0;
+        hp[ctot] = h1;
+        hp[2 * ctot] = h2;
+    }
     for (u32 j = 0; j < ql; ++j) {
         long row = q0 + j;
         float xc;
@@ -185,6 +198,7 @@ extern "C" __global__ void ink_conv(const float* x, int ldx, float* out, int ldo
             o += d[0] * xc + d[1] * h2 + d[2] * h1 + d[3] * h0;
         }
         out[row * ldo + c] = (xc + o) * inv + (res ? res[row * ldr + c] : 0.0f);
+        if (hp && 3 + (int)j < hk) hp[(3 + j) * ctot] = xc;
         h0 = h1;
         h1 = h2;
         h2 = xc;
@@ -1136,7 +1150,7 @@ extern "C" __global__ void ink_kv_prep(const float* y, int ldy, int kc, int vc, 
                                        int ldd, const float* wk, const float* wv, float* state, int ctot,
                                        const u32* conv_seqs, const u32* seqs, const u32* out_loc, float* kn, float* vn,
                                        int nkv, float qk_clip, float eps, float inv_k, float inv_v, int cache,
-                                       void* kcache, void* vcache, int ring) {
+                                       void* kcache, void* vcache, int ring, float* hist, int hk) {
     __shared__ float red[4];
     const bool isv = blockIdx.x >= (unsigned)nkv;
     const int g = isv ? blockIdx.x - nkv : blockIdx.x;
@@ -1153,9 +1167,16 @@ extern "C" __global__ void ink_kv_prep(const float* y, int ldy, int kc, int vc, 
     const float inv = isv ? inv_v : inv_k;
     float* outp = isv ? vn : kn;
     void* cp = isv ? vcache : kcache;
+    float* hp = conv_hist(hist, hk, slot, ctot, isv ? C : 0, c);
+    if (hp) {
+        hp[0] = h0;
+        hp[ctot] = h1;
+        hp[2 * ctot] = h2;
+    }
     for (u32 j = 0; j < ql; ++j) {
         const long row = q0 + j;
         const float xc = y[row * ldy + (isv ? vc : kc) + c];
+        if (hp && 3 + (int)j < hk) hp[(3 + j) * ctot] = xc;
         float o = w0 * h0 + w1 * h1 + w2 * h2 + w3 * xc;
         if (dyn) {
             const float* d = dyn + row * ldd + g * 4;
@@ -1324,13 +1345,18 @@ extern "C" __global__ void ink_conv_par(const float* x, int ldx, float* out, int
 
 // Advance each sequence's conv state past its new rows. grid (ceil(C / 128), B).
 extern "C" __global__ void ink_conv_state(const float* x, int ldx, float* state, int ctot, int off, const u32* seqs,
-                                          int C, int nsum) {
+                                          int C, int nsum, float* hist, int hk) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const u32* si = seqs + blockIdx.y * 4;
     const int q0 = si[0], ql = si[1], slot = si[2], fresh = si[3];
     float* st = state + (long)slot * 3 * ctot + off + c;
     float h[3] = {fresh ? 0.0f : st[0], fresh ? 0.0f : st[ctot], fresh ? 0.0f : st[2 * ctot]};
+    float* hp = conv_hist(hist, hk, slot, ctot, off, c);
+    if (hp) {
+        for (int k = 0; k < 3; ++k) hp[k * ctot] = h[k];
+        for (int j = 0; j < ql && 3 + j < hk; ++j) hp[(3 + j) * ctot] = conv_in(x, ldx, q0 + j, c, C, nsum);
+    }
     float nw[3];
 #pragma unroll
     for (int k = 0; k < 3; ++k) {
@@ -1340,6 +1366,24 @@ extern "C" __global__ void ink_conv_state(const float* x, int ldx, float* state,
     st[0] = nw[0];
     st[ctot] = nw[1];
     st[2 * ctot] = nw[2];
+}
+
+// After a speculative verify step: the conv state of each item (state slot, inputs kept e) set
+// to the 3 history rows that end at its e-th input, in every cache slot at once. ptrs holds the
+// cache slots' state pools then their history pools (u64 [2 * nslots]); items u32 [n * 2].
+// grid (ceil(ctot / 128), n, nslots).
+extern "C" __global__ void ink_conv_commit(const unsigned long long* ptrs, int nslots, const u32* items, int ctot,
+                                           int hk) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ctot) return;
+    const u32 slot = items[blockIdx.y * 2], e = items[blockIdx.y * 2 + 1];
+    if (e + 3 > (u32)hk) return;
+    float* st = (float*)ptrs[blockIdx.z] + (long)slot * 3 * ctot + c;
+    const float* hp = (const float*)ptrs[nslots + blockIdx.z] + (long)slot * hk * ctot + c;
+    const float a = hp[e * ctot], b = hp[(e + 1) * ctot], d = hp[(e + 2) * ctot];
+    st[0] = a;
+    st[ctot] = b;
+    st[2 * ctot] = d;
 }
 
 // dst[idx[i], :] = src[i, :] * wts[i]. grid (n, ceil(H / 256)).
