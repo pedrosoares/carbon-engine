@@ -8,6 +8,7 @@ pub mod batch;
 pub mod benchbw;
 pub mod checkpoint;
 pub mod config;
+pub mod dashboard;
 pub mod daemon;
 pub mod device;
 pub mod dummy;
