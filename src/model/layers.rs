@@ -669,7 +669,8 @@ impl Mlp {
                     scale: q.scale.clone(),
                     global: q.global,
                 },
-                QLinear::Nvfp4(_) | QLinear::KQuant(_) => return None,
+                QLinear::KQuant(q) => ExpertProj::KQuant(q.clone()),
+                QLinear::Nvfp4(_) => return None,
             })
         };
         Some([one(&self.gate)?, one(&self.up)?, one(&self.down)?])

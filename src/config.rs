@@ -186,6 +186,24 @@ pub struct Qwen38Config {
     pub index_head_dim: usize,
     pub index_budget: usize,
     pub index_ratio: usize,
+    /// The n-gram hash as stored (GGUF); None derives it from `seed` as the HF checkpoint does.
+    #[serde(default)]
+    pub ple_hash: Option<PleHash>,
+}
+
+/// Explicit PLE n-gram hash constants of one PLE layer (llama.cpp's `qwen4exp.ple.*` keys).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PleHash {
+    /// The zero-based layer they belong to.
+    pub layer: usize,
+    /// One per n-gram position (`ngram_size`).
+    pub multipliers: Vec<u64>,
+    /// First table row of each head.
+    pub head_offsets: Vec<u64>,
+    /// Rows of each head (the hash is taken modulo this).
+    pub head_sizes: Vec<u64>,
+    /// Rows of the (padded) table.
+    pub rows: u64,
 }
 
 impl Qwen38Config {
@@ -509,6 +527,11 @@ fn qwen38_config(
     ple_layers.sort_unstable();
     ple_layers.dedup();
     let eos = token_ids(v.get("eos_token_id").or_else(|| root.get("eos_token_id")));
+    let ple_hash: Option<PleHash> = match v.get("ple_hash") {
+        Some(h) => Some(serde_json::from_value(h.clone()).context("qwen4_exp ple_hash")?),
+        None => None,
+    };
+    let boundary = v.get("ple_hash").and_then(|h| h.get("boundary")).and_then(|x| x.as_u64()).map(|x| x as u32);
     let q = Qwen38Config {
         hc_count: req("hc_count")?,
         hc_lowrank: req("hc_lowrank")?,
@@ -526,8 +549,8 @@ fn qwen38_config(
             .unwrap_or(128),
         split_ngram_parts: get_usize(v, "split_ngram_parts").unwrap_or(1).max(1),
         seed: v.get("seed").and_then(|x| x.as_u64()).unwrap_or(1234),
-        ngram_boundary: match (eos.first(), ple_layers.is_empty()) {
-            (Some(&e), _) => e,
+        ngram_boundary: match (boundary.or(eos.first().copied()), ple_layers.is_empty()) {
+            (Some(e), _) => e,
             (None, true) => 0,
             (None, false) => bail!("qwen4_exp with PLE layers needs eos_token_id"),
         },
@@ -536,7 +559,17 @@ fn qwen38_config(
         index_budget: req("indexer_budget")?,
         index_ratio: req("indexer_compress_ratio")?,
         ple_layers,
+        ple_hash,
     };
+    if let Some(h) = &q.ple_hash {
+        let heads = q.ngram_heads();
+        if q.ple_layers != [h.layer] || h.multipliers.len() != q.ngram_size || h.head_offsets.len() != heads || h.head_sizes.len() != heads {
+            bail!("qwen4_exp ple_hash does not match the PLE layers / n-gram heads");
+        }
+        if h.head_offsets.iter().zip(&h.head_sizes).any(|(o, s)| *s == 0 || o + s > h.rows) {
+            bail!("qwen4_exp ple_hash: a head's rows run past the table");
+        }
+    }
     if get_usize(v, "indexer_kv_heads").unwrap_or(1) != 1 {
         bail!("qwen4_exp QSA needs indexer_kv_heads = 1");
     }

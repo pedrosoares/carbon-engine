@@ -360,13 +360,25 @@ pub fn kernel_selftest(device: &Device, dtype: DType) -> Vec<(&'static str, Resu
                 Box::new(move || check_kquant_kernels(d, dtype, crate::gguf::KKind::Q4K)),
             ));
             ops.push((
+                "carbon q5_k kernels (gemv + dequant vs cpu)",
+                Box::new(move || check_kquant_kernels(d, dtype, crate::gguf::KKind::Q5K)),
+            ));
+            ops.push((
                 "carbon q6_k kernels (gemv + dequant vs cpu)",
                 Box::new(move || check_kquant_kernels(d, dtype, crate::gguf::KKind::Q6K)),
+            ));
+            ops.push(("carbon hyper-connection kernels (vs tensor ops)", Box::new(move || check_hc_kernels(d, dtype))));
+            ops.push((
+                "carbon q8_0 kernels (gemv + dequant vs cpu)",
+                Box::new(move || check_kquant_kernels(d, dtype, crate::gguf::KKind::Q8)),
             ));
             for (name, fmt) in [
                 ("carbon moe kernels, dense experts (vs cpu)", 0),
                 ("carbon moe kernels, fp8 experts (vs cpu)", 1),
                 ("carbon moe kernels, nvfp4 experts (vs cpu)", 2),
+                ("carbon moe kernels, q5_k / q6_k experts (vs cpu)", 3),
+                ("carbon moe kernels, q4_k / q5_k experts (vs cpu)", 4),
+                ("carbon moe kernels, q6_k / q8_0 experts (vs cpu)", 5),
             ] {
                 ops.push((name, Box::new(move || check_moe_kernels(d, dtype, fmt))));
             }
@@ -493,6 +505,43 @@ fn check_logit_pick(d: &Device) -> candle_core::Result<()> {
 
 /// Compare the GGUF K-quant kernels (random blocks with finite scales) with the CPU decoder.
 #[cfg(feature = "cuda")]
+/// The fused hyper-connection kernels against the tensor expressions they replace
+/// (`model::hyper`), computed in f32 on the CPU.
+#[cfg(feature = "cuda")]
+fn check_hc_kernels(d: &Device, dtype: DType) -> candle_core::Result<()> {
+    use crate::kernels::cuda as k;
+    let cpu = Device::Cpu;
+    let (t, g, h) = (3usize, 4usize, 640usize);
+    let x = Tensor::randn(0f32, 1.0, (t, g * h), &cpu)?.to_dtype(dtype)?;
+    let w = Tensor::rand(0.5f32, 1.5, g * h, &cpu)?;
+    let u = Tensor::randn(0f32, 2.0, (t, g * h), &cpu)?.to_dtype(dtype)?;
+    let y = Tensor::randn(0f32, 1.0, (t, h), &cpu)?.to_dtype(dtype)?;
+    let inj = Tensor::rand(0f32, 2.0, (t, g), &cpu)?.to_dtype(dtype)?;
+    let f = |a: &Tensor| a.to_dtype(DType::F32);
+    // references
+    let xf = f(&x)?.reshape((t, g, h))?;
+    let inv = (xf.sqr()?.mean_keepdim(candle_core::D::Minus1)? + 1e-6)?.sqrt()?.recip()?;
+    let norm_ref = xf.broadcast_mul(&inv)?.broadcast_mul(&w.reshape((g, h))?)?.reshape((t, g * h))?;
+    let sig = (f(&u)?.neg()?.exp()? + 1.0)?.recip()?;
+    let mix_ref = (sig * f(&x)?)?.reshape((t, g, h))?.sum(1)?.affine(1.0 / g as f64, 0.0)?;
+    let comb_ref = (f(&x)?.reshape((t, g, h))? + f(&y)?.unsqueeze(1)?.broadcast_mul(&f(&inj)?.unsqueeze(2)?)?)?.reshape((t, g * h))?;
+    let on = |a: &Tensor| a.to_device(d);
+    let got_norm = k::hc_norm(&on(&x)?, &on(&w)?, h, 1e-6)?;
+    let got_mix = k::hc_mix(&on(&u)?, &on(&x)?, g)?;
+    let got_comb = k::hc_combine(&on(&x)?, &on(&y)?, &on(&inj)?, g)?;
+    let rel = |a: &Tensor, b: &Tensor| -> candle_core::Result<f32> {
+        let a = a.to_device(&cpu)?.to_dtype(DType::F32)?;
+        let diff = (&a - b)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        Ok(diff / (b.abs()?.max_all()?.to_scalar::<f32>()? + 1e-6))
+    };
+    let tol = if dtype == DType::F32 { 1e-5 } else { 1e-2 };
+    let (en, em, ec) = (rel(&got_norm, &norm_ref)?, rel(&got_mix, &mix_ref)?, rel(&got_comb, &comb_ref)?);
+    if en > tol || em > tol || ec > tol {
+        candle_core::bail!("mismatch: norm {en:.2e}, mix {em:.2e}, combine {ec:.2e}");
+    }
+    Ok(())
+}
+
 fn check_kquant_kernels(d: &Device, dtype: DType, kind: crate::gguf::KKind) -> candle_core::Result<()> {
     use crate::gguf::{dequant_kquant, KKind, KQuant};
     use crate::kernels::cuda as k;
@@ -505,11 +554,16 @@ fn check_kquant_kernels(d: &Device, dtype: DType, kind: crate::gguf::KKind) -> c
     for (i, b) in bytes.chunks_exact_mut(block).enumerate() {
         let d16 = half::f16::from_f32(0.001 + 0.0001 * (i % 13) as f32).to_le_bytes();
         match kind {
-            KKind::Q4K => {
+            KKind::Q4K | KKind::Q5K => {
                 b[0..2].copy_from_slice(&d16);
                 b[2..4].copy_from_slice(&half::f16::from_f32(0.002).to_le_bytes());
             }
             KKind::Q6K => b[208..210].copy_from_slice(&d16),
+            KKind::Q8 => {
+                for g in 0..8 {
+                    b[2 * g..2 * g + 2].copy_from_slice(&half::f16::from_f32(0.001 + 0.0002 * g as f32).to_le_bytes());
+                }
+            }
         }
     }
     let w_ref = Tensor::from_vec(dequant_kquant(kind, &bytes, n, kk), (n, kk), &cpu)?;
@@ -565,10 +619,42 @@ fn check_moe_kernels(d: &Device, dtype: DType, fmt: u8) -> candle_core::Result<(
     use crate::kernels::cuda::{moe_experts, ExpertProj, MoeTable};
     let cpu = Device::Cpu;
     let err = |e: anyhow::Error| candle_core::Error::Msg(format!("{e:#}"));
-    let (e_n, k, t, h, i) = (8usize, 3usize, 3usize, 128usize, 64usize);
+    // K-quant rows are whole 256-weight super-blocks
+    let (e_n, k, t, h, i) = if fmt >= 3 { (8usize, 3usize, 3usize, 512usize, 256usize) } else { (8, 3, 3, 128, 64) };
+    // K-quant experts (fmt 3, 4): gate / up and down in different block formats, as GGUF mixes them
+    let kq = |n: usize, kk: usize, kind: crate::gguf::KKind| -> candle_core::Result<(ExpertProj, Tensor)> {
+        use crate::gguf::KKind;
+        let block = kind.block_bytes();
+        let row_bytes = kk / 256 * block;
+        let mut bytes = Tensor::rand(0f32, 255.99, n * row_bytes, &cpu)?.to_dtype(DType::U8)?.to_vec1::<u8>()?;
+        for (bi, b) in bytes.chunks_exact_mut(block).enumerate() {
+            let d16 = half::f16::from_f32(0.001 + 0.0001 * (bi % 7) as f32).to_le_bytes();
+            match kind {
+                KKind::Q4K | KKind::Q5K => {
+                    b[0..2].copy_from_slice(&d16);
+                    b[2..4].copy_from_slice(&half::f16::from_f32(0.002).to_le_bytes());
+                }
+                // Q6_K scales are random i8 up to 127: a smaller d keeps f16 outputs finite
+                KKind::Q6K => b[208..210].copy_from_slice(&half::f16::from_f32(0.0002).to_le_bytes()),
+                KKind::Q8 => {
+                    for g in 0..8 {
+                        b[2 * g..2 * g + 2].copy_from_slice(&d16);
+                    }
+                }
+            }
+        }
+        let r = Tensor::from_vec(crate::gguf::dequant_kquant(kind, &bytes, n, kk), (n, kk), &cpu)?;
+        let data = Tensor::from_vec(bytes, (n, row_bytes), &cpu)?.to_device(d)?;
+        Ok((ExpertProj::KQuant(crate::gguf::KQuant { kind, data, rows: n, cols: kk }), r))
+    };
     // returns (device projection, f32 reference weight on the cpu)
     let proj = |n: usize, kk: usize| -> candle_core::Result<(ExpertProj, Tensor)> {
+        use crate::gguf::KKind;
+        let down = n == h;
         Ok(match fmt {
+            3 => kq(n, kk, if down { KKind::Q6K } else { KKind::Q5K })?,
+            4 => kq(n, kk, if down { KKind::Q5K } else { KKind::Q4K })?,
+            5 => kq(n, kk, if down { KKind::Q8 } else { KKind::Q6K })?,
             0 => {
                 let w = (Tensor::rand(-1f32, 1.0, (n, kk), &cpu)? * 0.2)?.to_dtype(dtype)?;
                 (ExpertProj::Dense(w.to_device(d)?), w.to_dtype(DType::F32)?)
@@ -619,6 +705,37 @@ fn check_moe_kernels(d: &Device, dtype: DType, fmt: u8) -> candle_core::Result<(
     let got = moe_experts(&table, &x.to_device(d)?, &logits.to_device(d)?, k, true)?
         .to_device(&cpu)?
         .to_dtype(DType::F32)?;
+    // K-quant experts in bf16: the grouped tensor-core prefill kernels too (expert 5 is absent:
+    // its pairs are left out, as zero rows)
+    let grouped = if fmt >= 3 && crate::kernels::cuda::moe_grouped_supported(&table, dtype, d) {
+        use crate::kernels::cuda as kc;
+        let pairs = t * k;
+        let rt: Vec<u32> = kc::moe_route(&logits.to_device(d)?, k, true)?.to_vec1()?;
+        let mut order: Vec<u32> = (0..pairs as u32).collect();
+        order.sort_by_key(|&p| rt[p as usize]);
+        let mut inverse = vec![0u32; pairs];
+        for (pos, &p) in order.iter().enumerate() {
+            inverse[p as usize] = pos as u32;
+        }
+        let tokens: Vec<u32> = order.iter().map(|&p| p / k as u32).collect();
+        let weights: Vec<f32> = order.iter().map(|&p| f32::from_bits(rt[pairs + p as usize])).collect();
+        let mut tl = Vec::new();
+        for (r0, &p) in order.iter().enumerate() {
+            let e = rt[p as usize];
+            if e != 5 {
+                tl.extend([e, r0 as u32, 1]);
+            }
+        }
+        let xs = x.to_device(d)?.index_select(&Tensor::from_vec(tokens, pairs, d)?, 0)?.contiguous()?;
+        let act = Tensor::zeros((pairs, i), DType::BF16, d)?;
+        let ys = Tensor::zeros((pairs, h), DType::BF16, d)?;
+        let n = tl.len() / 3;
+        kc::moe_grouped(&table, &xs, &Tensor::from_vec(weights, pairs, d)?, &Tensor::from_vec(tl, 3 * n, d)?, n, &act, &ys)?;
+        let out = kc::gather_sum(&ys, &Tensor::from_vec(inverse, pairs, d)?, k)?;
+        Some(out.to_device(&cpu)?.to_dtype(DType::F32)?)
+    } else {
+        None
+    };
     let x = x.to_dtype(DType::F32)?;
     let lg = logits.to_vec2::<f32>()?;
     let mut worst = 0f32;
@@ -644,7 +761,11 @@ fn check_moe_kernels(d: &Device, dtype: DType, fmt: u8) -> candle_core::Result<(
             .abs()?
             .max_all()?
             .to_scalar::<f32>()?;
-        let rel = diff / scale;
+        let mut rel = diff / scale;
+        if let Some(g) = &grouped {
+            let dg = (g.get(ti)? - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+            rel = rel.max(dg / scale);
+        }
         worst = if rel.is_nan() {
             f32::INFINITY
         } else {
@@ -839,7 +960,13 @@ fn check_flash_prefill_geometry(d: &Device, dtype: DType, hd: usize, q8: crate::
             }
         }
     }
-    let tol = if dtype == DType::F32 { 1e-4 } else { 3e-2 };
+    // the int8 pool runs both products on the integer multiply (queries quantized to int8 per
+    // row, probabilities to u8): a few 1e-2 off by design, where a real fault is off by ~1
+    let tol = match (dtype, q8) {
+        (DType::F32, _) => 1e-4,
+        (_, crate::kvcache::KvFormat::Q8) => 8e-2,
+        _ => 3e-2,
+    };
     if worst > tol {
         candle_core::bail!("mismatch vs cpu (head dim {hd}, kv {q8:?}): max abs err {worst:.2e}");
     }
