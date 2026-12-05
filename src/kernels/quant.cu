@@ -149,6 +149,15 @@ __device__ void fp8_gemv(const u8* w, const float* scale, const typename D::T* x
 
 #define Q4K_BLOCK 144
 #define Q6K_BLOCK 224
+// Q5_K (kind 2): Q4_K's d, dmin and scales, then qh[32] (bit 2p / 2p+1 of byte l is the fifth
+// bit of code l of sub-block 2p / 2p+1), then the 128 low-nibble bytes:
+//   w = d * scale * (nibble | fifth bit << 4) - dmin * min
+#define Q5K_BLOCK 176
+// Q8 (kind 3): GGUF Q8_0 repacked per 256 weights as 8 f16 scales (one per 32) then 256 i8
+// codes, 272 bytes, so the codes are aligned words.
+#define Q8B_BLOCK 272
+#define KQ_BLOCK(kind) ((kind) == 1 ? Q6K_BLOCK : (kind) == 2 ? Q5K_BLOCK : (kind) == 3 ? Q8B_BLOCK : Q4K_BLOCK)
+#define KQ_QS(kind) ((kind) == 2 ? 48 : 16)
 
 __device__ __forceinline__ float kq_half(const u8* p) { return f16_to_f32((u16)(p[0] | (p[1] << 8))); }
 
@@ -182,21 +191,32 @@ __device__ __forceinline__ float q6k_weight(const u8* b, int j, int l, float d) 
 template <class D>
 __device__ void kq_dequant(const u8* data, typename D::T* out, int n, int k, int kind) {
     long units = (long)n * (k / 64);
-    long row_bytes = (long)(k / 256) * (kind ? Q6K_BLOCK : Q4K_BLOCK);
+    long row_bytes = (long)(k / 256) * KQ_BLOCK(kind);
     long warps = (long)gridDim.x * (blockDim.x / 32);
     int lane = threadIdx.x % 32;
     for (long u = (long)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; u < units; u += warps) {
         long row = u / (k / 64);
         int s = (int)(u % (k / 64)), blk = s >> 2, pair = s & 3;
         long o = row * k + (long)s * 64 + lane;
-        if (kind == 0) {
-            const u8* b = data + row * row_bytes + (long)blk * Q4K_BLOCK;
+        if (kind == 3) {
+            const u8* b = data + row * row_bytes + (long)blk * Q8B_BLOCK;
+            const signed char* q = (const signed char*)(b + 16) + 64 * pair;
+            D::store(out, o, kq_half(b + 4 * pair) * (float)q[lane]);
+            D::store(out, o + 32, kq_half(b + 4 * pair + 2) * (float)q[32 + lane]);
+        } else if (kind != 1) {
+            const u8* b = data + row * row_bytes + (long)blk * KQ_BLOCK(kind);
             float d = kq_half(b), dmin = kq_half(b + 2), s1, m1, s2, m2;
             q4k_scale_min(2 * pair, b + 4, d, dmin, &s1, &m1);
             q4k_scale_min(2 * pair + 1, b + 4, d, dmin, &s2, &m2);
-            u8 c = b[16 + 32 * pair + lane];
-            D::store(out, o, s1 * (float)(c & 15) - m1);
-            D::store(out, o + 32, s2 * (float)(c >> 4) - m2);
+            u8 c = b[KQ_QS(kind) + 32 * pair + lane];
+            unsigned h1 = 0, h2 = 0;
+            if (kind == 2) {
+                u8 h = b[16 + lane];
+                h1 = ((h >> (2 * pair)) & 1u) << 4;
+                h2 = ((h >> (2 * pair + 1)) & 1u) << 4;
+            }
+            D::store(out, o, s1 * (float)((c & 15) | h1) - m1);
+            D::store(out, o + 32, s2 * (float)((c >> 4) | h2) - m2);
         } else {
             const u8* b = data + row * row_bytes + (long)blk * Q6K_BLOCK;
             float d = kq_half(b + 208);
@@ -215,19 +235,40 @@ __device__ void kq_gemv(const u8* data, const typename D::T* x, typename D::T* y
     if (row >= n) return;
     float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     int units = k / 64;
-    if (kind == 0) {
-        const u8* rp = data + row * (long)(k / 256) * Q4K_BLOCK;
+    if (kind == 3) {
+        const u8* rp = data + row * (long)(k / 256) * Q8B_BLOCK;
+        for (int u = lane; u < units; u += 32) {
+            int blk = u >> 2, pair = u & 3, col = u * 64;
+            const u8* b = rp + (long)blk * Q8B_BLOCK;
+            float d1 = kq_half(b + 4 * pair), d2 = kq_half(b + 4 * pair + 2);
+            const signed char* q = (const signed char*)(b + 16) + 64 * pair;
+            for (int l = 0; l < 32; ++l) {
+                float lo = d1 * (float)q[l], hi = d2 * (float)q[32 + l];
+                for (int ti = 0; ti < t; ++ti) {
+                    acc[ti] += lo * D::load(x, (long)ti * k + col + l) + hi * D::load(x, (long)ti * k + col + 32 + l);
+                }
+            }
+        }
+    } else if (kind != 1) {
+        const int bb = KQ_BLOCK(kind);
+        const u8* rp = data + row * (long)(k / 256) * bb;
         for (int u = lane; u < units; u += 32) {
             int blk = u >> 2, pair = u & 3;
-            const u8* b = rp + (long)blk * Q4K_BLOCK;
+            const u8* b = rp + (long)blk * bb;
             float d = kq_half(b), dmin = kq_half(b + 2), s1, m1, s2, m2;
             q4k_scale_min(2 * pair, b + 4, d, dmin, &s1, &m1);
             q4k_scale_min(2 * pair + 1, b + 4, d, dmin, &s2, &m2);
-            const u8* q = b + 16 + 32 * pair;
+            const u8* q = b + KQ_QS(kind) + 32 * pair;
             int col = u * 64;
             for (int l = 0; l < 32; ++l) {
                 u8 c = q[l];
-                float lo = s1 * (float)(c & 15) - m1, hi = s2 * (float)(c >> 4) - m2;
+                unsigned h1 = 0, h2 = 0;
+                if (kind == 2) {
+                    u8 h = b[16 + l];
+                    h1 = ((h >> (2 * pair)) & 1u) << 4;
+                    h2 = ((h >> (2 * pair + 1)) & 1u) << 4;
+                }
+                float lo = s1 * (float)((c & 15) | h1) - m1, hi = s2 * (float)((c >> 4) | h2) - m2;
                 for (int ti = 0; ti < t; ++ti) {
                     acc[ti] += lo * D::load(x, (long)ti * k + col + l) + hi * D::load(x, (long)ti * k + col + 32 + l);
                 }
@@ -271,7 +312,18 @@ __device__ __forceinline__ int kq_dp4a(unsigned w, int x, int acc) {
     asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(w), "r"(x), "r"(acc));
     return r;
 }
+// signed weights (Q8)
+__device__ __forceinline__ int kq_dp4a_s(unsigned w, int x, int acc) {
+    int r;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(w), "r"(x), "r"(acc));
+    return r;
+}
 #else
+__device__ __forceinline__ int kq_dp4a_s(unsigned w, int x, int acc) {
+    for (int i = 0; i < 4; ++i)
+        acc += (int)(signed char)((w >> (8 * i)) & 0xff) * (int)(signed char)((x >> (8 * i)) & 0xff);
+    return acc;
+}
 __device__ __forceinline__ int kq_dp4a(unsigned w, int x, int acc) {
     for (int i = 0; i < 4; ++i) acc += (int)((w >> (8 * i)) & 0xff) * (int)(signed char)((x >> (8 * i)) & 0xff);
     return acc;
@@ -289,6 +341,7 @@ __device__ __forceinline__ float kq_term_q4k(float s, float m, float xs, float x
 __device__ __forceinline__ float kq_term_q6k(float f, float xs, float xsum, int isum) {
     return (f * xs) * (float)isum - f * (32.0f * xsum);
 }
+__device__ __forceinline__ float kq_term_q8(float d, float xs, int isum) { return (d * xs) * (float)isum; }
 
 // One group of 32 inputs by one warp whose lanes hold the values (coalesced loads, the
 // reductions through shuffles).
@@ -340,22 +393,56 @@ __device__ __forceinline__ void kq_gemv_i8_row(const u8* data, const float* prep
     int lane = threadIdx.x % 32;
     float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     const int units = k / 64, stride = KQ_PREP_STRIDE(k);
-    if (kind == 0) {
-        const unsigned* rp = (const unsigned*)(data + row * (long)(k / 256) * Q4K_BLOCK);
+    if (kind == 3) {
+        const unsigned* rp = (const unsigned*)(data + row * (long)(k / 256) * Q8B_BLOCK);
         for (int u = lane; u < units; u += 32) {
             int blk = u >> 2, pair = u & 3;
-            const unsigned* b = rp + blk * (Q4K_BLOCK / 4);
+            const unsigned* b = rp + blk * (Q8B_BLOCK / 4);
+            const unsigned sw = b[pair];  // the scales of groups 2 * pair and 2 * pair + 1
+            const float d1 = f16_to_f32((u16)(sw & 0xffff)), d2 = f16_to_f32((u16)(sw >> 16));
+            const unsigned* q = b + 4 + 16 * pair;
+            unsigned w[16];
+#pragma unroll
+            for (int i = 0; i < 16; ++i) w[i] = q[i];
+            for (int ti = 0; ti < t; ++ti) {
+                const float* base = prep + (long)ti * stride;
+                const int* xq = (const int*)base + u * 16;
+                int ia = 0, ib = 0;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    ia = kq_dp4a_s(w[i], xq[i], ia);
+                    ib = kq_dp4a_s(w[8 + i], xq[8 + i], ib);
+                }
+                const float* xs = base + k / 4 + 2 * u;
+                acc[ti] += kq_term_q8(d1, xs[0], ia) + kq_term_q8(d2, xs[1], ib);
+            }
+        }
+    } else if (kind != 1) {
+        const int bw = KQ_BLOCK(kind) / 4;
+        const unsigned* rp = (const unsigned*)(data + row * (long)(k / 256) * KQ_BLOCK(kind));
+        for (int u = lane; u < units; u += 32) {
+            int blk = u >> 2, pair = u & 3;
+            const unsigned* b = rp + blk * bw;
             unsigned h0 = b[0];
             float d = f16_to_f32((u16)(h0 & 0xffff)), dmin = f16_to_f32((u16)(h0 >> 16)), s1, m1, s2, m2;
             q4k_scale_min(2 * pair, (const u8*)(b + 1), d, dmin, &s1, &m1);
             q4k_scale_min(2 * pair + 1, (const u8*)(b + 1), d, dmin, &s2, &m2);
-            const unsigned* q = b + 4 + 8 * pair;
+            const unsigned* q = b + KQ_QS(kind) / 4 + 8 * pair;
             unsigned lo[8], hi[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 unsigned w = q[i];
                 lo[i] = w & 0x0F0F0F0Fu;
                 hi[i] = (w >> 4) & 0x0F0F0F0Fu;
+            }
+            if (kind == 2) {
+                // the fifth bits: byte l of qh word i holds them for codes 4i..4i+3
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    unsigned h = b[4 + i];
+                    lo[i] |= ((h >> (2 * pair)) & 0x01010101u) << 4;
+                    hi[i] |= ((h >> (2 * pair + 1)) & 0x01010101u) << 4;
+                }
             }
             for (int ti = 0; ti < t; ++ti) {
                 const float* base = prep + (long)ti * stride;

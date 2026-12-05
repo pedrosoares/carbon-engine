@@ -428,6 +428,20 @@ pub(crate) fn fused_moe_enabled() -> bool {
 pub fn expert_quant_bytes(src: &dyn WeightSource, cfg: &ModelConfig, layer: usize) -> Option<f64> {
     let (prefix, names, _) = expert_names(cfg, layer);
     let w = format!("{prefix}.experts.0.{}", names[0]);
+    if src.is_kquant(&format!("{w}.weight")) {
+        // GGUF K-quants: the types vary by projection and layer, so average over all of them
+        let (mut sum, mut n) = (0.0, 0usize);
+        for l in (0..cfg.num_layers).filter(|&l| cfg.layer_is_moe(l)) {
+            let (prefix, names, _) = expert_names(cfg, l);
+            for proj in names {
+                if let Some(b) = src.kquant_bytes_per_weight(&format!("{prefix}.experts.0.{proj}.weight")) {
+                    sum += b;
+                    n += 1;
+                }
+            }
+        }
+        return (n > 0).then(|| sum / n as f64);
+    }
     if src.contains(&format!("{w}.weight_scale_inv")) {
         Some(1.0)
     } else if src.contains(&format!("{w}.weight_scale_2"))
@@ -469,8 +483,34 @@ impl MoeBlock {
         fetch: FetchPolicy,
         keep_fp8: bool,
     ) -> Result<Self> {
+        let named = expert_names(cfg, layer);
+        Self::load_named(src, cfg, layer, named, p, strategy, cache, bank, fetch, keep_fp8)
+    }
+
+    /// The MoE block under `prefix` (`{prefix}.experts.{e}.*`, `{prefix}.gate`, ...), resident
+    /// on `p.device`: the MTP head's, outside the main layer numbering.
+    pub fn load_resident(src: &dyn WeightSource, cfg: &ModelConfig, prefix: &str, p: &Placement, keep_fp8: bool) -> Result<Self> {
+        let names = expert_names(cfg, 0).1;
+        let named = (prefix.to_string(), names, format!("{prefix}.gate"));
+        // packed experts stay packed (GGUF K-quants: a third of bf16), as in the main layers
+        let p = Placement { device: p.device.clone(), dtype: p.dtype, rank: 0, world: 1, keep_quantized: true };
+        Self::load_named(src, cfg, usize::MAX, named, &p, MoeStrategy::Fused, None, None, FetchPolicy::Max(0), keep_fp8)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_named(
+        src: &dyn WeightSource,
+        cfg: &ModelConfig,
+        layer: usize,
+        (prefix, names, gate_name): (String, [&'static str; 3], String),
+        p: &Placement,
+        strategy: MoeStrategy,
+        cache: Option<Arc<ExpertCache>>,
+        bank: Option<Bank>,
+        fetch: FetchPolicy,
+        keep_fp8: bool,
+    ) -> Result<Self> {
         let moe = cfg.moe.as_ref().expect("moe config");
-        let (prefix, names, gate_name) = expert_names(cfg, layer);
         let gate = load_linear(src, &gate_name, p)?;
         let single = |dev: &Device, dtype: DType| Placement {
             device: dev.clone(),
@@ -683,6 +723,12 @@ impl MoeBlock {
         if let Experts::Banked { bank, row, table } = &self.experts {
             return self.forward_banked(x, bank, *row, table);
         }
+        #[cfg(feature = "cuda")]
+        if let (Experts::Resident(list), Some(table)) = (&self.experts, &self.kernel_table) {
+            if list.iter().all(Option::is_some) && crate::kernels::cuda::moe_grouped_supported(table, x.dtype(), &self.device) {
+                return self.forward_grouped_resident(x, table);
+            }
+        }
         let (t, h) = x.dims2()?;
         let logits = self
             .gate
@@ -702,6 +748,9 @@ impl MoeBlock {
 
         let mut idx_parts = Vec::with_capacity(work.len());
         let mut out_parts = Vec::with_capacity(work.len());
+        // per token, its rows in the concatenated expert outputs (the CUDA combine)
+        let mut rows_of: Vec<Vec<u32>> = vec![Vec::new(); t];
+        let mut next_row = 0u32;
         let mut fetched = 0usize;
         // hybrid: this step's upload budget, from its number of cache misses
         let max_fetch = match &self.experts {
@@ -719,6 +768,10 @@ impl MoeBlock {
         };
         for (e, r) in work {
             let tokens: Vec<u32> = r.iter().map(|(t, _)| *t).collect();
+            for &tok in &tokens {
+                rows_of[tok as usize].push(next_row);
+                next_row += 1;
+            }
             let weights: Vec<f32> = r.iter().map(|(_, w)| *w).collect();
             let n = tokens.len();
             let idx = Tensor::from_vec(tokens, n, &self.device)?;
@@ -782,8 +835,20 @@ impl MoeBlock {
         }
         let mut out = Tensor::zeros((t, h), self.dtype, &self.device)?;
         if !idx_parts.is_empty() {
-            let idx = Tensor::cat(&idx_parts, 0)?;
             let ys = Tensor::cat(&out_parts, 0)?;
+            #[cfg(feature = "cuda")]
+            if self.device.is_cuda() && crate::kernels::cuda::hc_fused_enabled() {
+                // a gather per token instead of candle's index_add (a serial loop over the rows)
+                let k = rows_of.iter().map(Vec::len).max().unwrap_or(0).max(1);
+                let mut pos = vec![u32::MAX; t * k];
+                for (tok, rows) in rows_of.iter().enumerate() {
+                    pos[tok * k..tok * k + rows.len()].copy_from_slice(rows);
+                }
+                let pos = Tensor::from_vec(pos, t * k, &self.device)?;
+                let out = crate::kernels::cuda::gather_sum(&ys.to_dtype(self.dtype)?, &pos, k)?;
+                return self.add_shared(x, out);
+            }
+            let idx = Tensor::cat(&idx_parts, 0)?;
             out = out.index_add(&idx, &ys, 0)?;
         }
         self.add_shared(x, out)
@@ -827,6 +892,50 @@ impl MoeBlock {
             #[cfg(feature = "cuda")]
             Experts::Banked { .. } => true,
         }
+    }
+
+    /// A multi-token step (prefill chunk) over resident experts on the grouped tensor-core
+    /// kernels: route on the GPU, read the route back once, sort the pairs by expert into tiles,
+    /// two launches for all experts, then each token's K weighted rows summed.
+    #[cfg(feature = "cuda")]
+    fn forward_grouped_resident(&self, x: &Tensor, table: &crate::kernels::cuda::MoeTable) -> Result<Tensor> {
+        use crate::kernels::cuda as k;
+        let (t, kk, dev) = (x.dim(0)?, self.top_k, &self.device);
+        let pairs = t * kk;
+        let route = k::moe_route(&self.gate.forward(x)?, kk, self.norm_topk)?;
+        let rt: Vec<u32> = route.to_vec1()?;
+        // pairs grouped by expert (stable: token order within an expert)
+        let mut order: Vec<u32> = (0..pairs as u32).collect();
+        order.sort_by_key(|&p| rt[p as usize]);
+        let mut inverse = vec![0u32; pairs];
+        for (pos, &p) in order.iter().enumerate() {
+            inverse[p as usize] = pos as u32;
+        }
+        let tokens: Vec<u32> = order.iter().map(|&p| p / kk as u32).collect();
+        let weights: Vec<f32> = order.iter().map(|&p| f32::from_bits(rt[pairs + p as usize])).collect();
+        let mut tl = Vec::new();
+        let mut a = 0;
+        while a < pairs {
+            let e = rt[order[a] as usize];
+            let mut b = a + 1;
+            while b < pairs && rt[order[b] as usize] == e {
+                b += 1;
+            }
+            for r0 in (a..b).step_by(k::MOE_TILE) {
+                tl.extend([e, r0 as u32, k::MOE_TILE.min(b - r0) as u32]);
+            }
+            a = b;
+        }
+        let xs = x.index_select(&Tensor::from_vec(tokens, pairs, dev)?, 0)?.contiguous()?;
+        let (h, inter) = table.dims();
+        let act = Tensor::zeros((pairs, inter), DType::BF16, dev)?;
+        let ys = Tensor::zeros((pairs, h), DType::BF16, dev)?;
+        let wts = Tensor::from_vec(weights, pairs, dev)?;
+        let n = tl.len() / 3;
+        k::moe_grouped(table, &xs, &wts, &Tensor::from_vec(tl, 3 * n, dev)?, n, &act, &ys)?;
+        // pair p = token * K + r sits at sorted row inverse[p]: [T, K] row positions
+        let out = k::gather_sum(&ys, &Tensor::from_vec(inverse, pairs, dev)?, kk)?;
+        self.add_shared(x, out)
     }
 
     /// A multi-token step (prefill chunk) over banked experts: route and cache on the GPU, read

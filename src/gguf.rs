@@ -43,6 +43,17 @@ const Q8_0_BLOCK: usize = 34;
 /// Bytes of a Q6_K super-block in memory: the file's block padded to a multiple of 16, so the
 /// kernels read aligned words.
 pub const Q6K_BLOCK: usize = 224;
+/// Bytes of a Q5_K super-block: f16 `d`, f16 `dmin`, 12 bytes of 6-bit scales / mins (as Q4_K),
+/// 32 bytes holding each weight's fifth bit, 128 bytes of low nibbles.
+pub const Q5K_BLOCK: usize = 176;
+/// Bytes of a repacked Q8_0 super-block (kind Q8): 8 f16 scales, then 256 i8 codes.
+pub const Q8B_BLOCK: usize = 272;
+/// Weights per IQ4_NL block.
+const QK4_NL: usize = 32;
+/// Bytes of an IQ4_NL block: f16 `d`, 16 bytes of 4-bit indices.
+const IQ4_NL_BLOCK: usize = 18;
+/// IQ4_NL's code book (llama.cpp `kvalues_iq4nl`).
+const IQ4_NL_VALUES: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GgmlType {
@@ -51,7 +62,10 @@ pub enum GgmlType {
     Bf16,
     Q8_0,
     Q4K,
+    Q5K,
     Q6K,
+    /// IQ4_NL blocks of 32: f16 `d`, 16 bytes of 4-bit indices into a fixed non-linear table.
+    Iq4Nl,
     /// NVFP4 blocks of 64: four UE4M3 scales (one per 16 values) then 32 bytes of E2M1 codes
     /// (byte `j` of a 16-value group holds values `j` and `j + 8`).
     Nvfp4,
@@ -63,10 +77,10 @@ pub const QK_NVFP4: usize = 64;
 pub const NVFP4_BLOCK: usize = 36;
 
 /// GGUF architectures this loader serves.
-const ARCHS: &str = "qwen35, lfm2, inkling2, inkling2_loop";
+const ARCHS: &str = "qwen35, qwen4exp, lfm2, inkling2, inkling2_loop";
 
 fn check_arch(arch: &str) -> Result<()> {
-    if !matches!(arch, "qwen35" | "lfm2" | "inkling2" | "inkling2_loop") {
+    if !matches!(arch, "qwen35" | "qwen4exp" | "lfm2" | "inkling2" | "inkling2_loop") {
         bail!("GGUF architecture '{arch}' is not supported (supported: {ARCHS})");
     }
     Ok(())
@@ -80,38 +94,52 @@ impl GgmlType {
             30 => Self::Bf16,
             8 => Self::Q8_0,
             12 => Self::Q4K,
+            13 => Self::Q5K,
             14 => Self::Q6K,
+            20 => Self::Iq4Nl,
             40 => Self::Nvfp4,
             _ => return None,
         })
     }
 
     /// Bytes of `n` elements (`n` a multiple of 256 for the K-quants).
-    fn bytes(self, n: usize) -> usize {
+    pub fn bytes(self, n: usize) -> usize {
         match self {
             Self::F32 => 4 * n,
             Self::F16 | Self::Bf16 => 2 * n,
             Self::Q8_0 => n / QK8_0 * Q8_0_BLOCK,
             Self::Q4K => n / QK_K * Q4K_BLOCK,
+            Self::Q5K => n / QK_K * Q5K_BLOCK,
             Self::Q6K => n / QK_K * Q6K_FILE_BLOCK,
+            Self::Iq4Nl => n / QK4_NL * IQ4_NL_BLOCK,
             Self::Nvfp4 => n / QK_NVFP4 * NVFP4_BLOCK,
         }
     }
 }
 
-/// The packed format of a K-quant projection.
+/// The packed format of a K-quant projection; the discriminant is the kernels' `kind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KKind {
-    Q4K,
-    Q6K,
+    Q4K = 0,
+    Q6K = 1,
+    Q5K = 2,
+    /// GGUF Q8_0, repacked per 256 weights (see [`Q8B_BLOCK`]).
+    Q8 = 3,
 }
 
 impl KKind {
     pub fn block_bytes(self) -> usize {
         match self {
             Self::Q4K => Q4K_BLOCK,
+            Self::Q5K => Q5K_BLOCK,
             Self::Q6K => Q6K_BLOCK,
+            Self::Q8 => Q8B_BLOCK,
         }
+    }
+
+    /// Stored bytes per weight.
+    pub fn bytes_per_weight(self) -> f64 {
+        self.block_bytes() as f64 / QK_K as f64
     }
 }
 
@@ -170,8 +198,10 @@ pub struct TensorInfo {
     /// Dimensions in torch order (GGUF stores them reversed).
     pub shape: Vec<usize>,
     pub ty: GgmlType,
-    /// Absolute offset of the data in the file.
+    /// Absolute offset of the data in its file.
     pub offset: usize,
+    /// The file of a split checkpoint that holds the data (0 = the first).
+    pub file: usize,
 }
 
 impl TensorInfo {
@@ -183,7 +213,8 @@ impl TensorInfo {
 /// A parsed GGUF file, memory mapped.
 pub struct Gguf {
     pub path: PathBuf,
-    map: Arc<memmap2::Mmap>,
+    /// One mapping per file of a split checkpoint (`-00001-of-0000N.gguf`), in order.
+    maps: Vec<Arc<memmap2::Mmap>>,
     pub meta: HashMap<String, Meta>,
     pub tensors: HashMap<String, TensorInfo>,
 }
@@ -258,7 +289,34 @@ pub fn find(model: &Path) -> Option<PathBuf> {
         .filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("mmproj")))
         .collect();
     files.sort();
+    // a split checkpoint is one model: its first file names it
+    if files.len() > 1 {
+        let first = files.iter().find(|p| split_part(p).is_some_and(|(i, _)| i == 1))?;
+        let (_, n) = split_part(first)?;
+        let all = files.iter().all(|p| split_siblings(first, n).contains(p));
+        return (all && files.len() == n).then(|| first.clone());
+    }
     (files.len() == 1).then(|| files.remove(0))
+}
+
+/// `(part, count)` of a split file named `<stem>-0000P-of-0000N.gguf`.
+fn split_part(path: &Path) -> Option<(usize, usize)> {
+    let stem = path.file_stem()?.to_str()?;
+    let (head, count) = stem.rsplit_once("-of-")?;
+    let (_, part) = head.rsplit_once('-')?;
+    if part.len() != 5 || count.len() != 5 {
+        return None;
+    }
+    Some((part.parse().ok()?, count.parse().ok()?))
+}
+
+/// The `n` files of the split checkpoint whose first file is `first`, in order.
+fn split_siblings(first: &Path, n: usize) -> Vec<PathBuf> {
+    let name = first.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+    let marker = format!("-00001-of-{n:05}");
+    (1..=n)
+        .map(|i| first.with_file_name(name.replacen(&marker, &format!("-{i:05}-of-{n:05}"), 1)))
+        .collect()
 }
 
 /// The projector file (`mmproj*.gguf`: the vision tower and its merger) that goes with model
@@ -461,7 +519,35 @@ impl Gguf {
             .unwrap_or_default()
     }
 
+    /// Open a GGUF file; the first file of a split checkpoint brings in the others.
     pub fn open(path: &Path) -> Result<Self> {
+        let (map, meta, tensors) = Self::parse(path, 0)?;
+        let mut g = Self { path: path.to_path_buf(), maps: vec![map], meta, tensors };
+        let count = g.meta.get("split.count").and_then(Meta::as_u64).unwrap_or(1) as usize;
+        if count > 1 {
+            if g.meta.get("split.no").and_then(Meta::as_u64).unwrap_or(0) != 0 {
+                bail!("{} is not the first file of its split checkpoint", path.display());
+            }
+            if split_part(path) != Some((1, count)) {
+                bail!("{}: a split checkpoint's files must be named <name>-00001-of-{count:05}.gguf", path.display());
+            }
+            for (i, sib) in split_siblings(path, count).iter().enumerate().skip(1) {
+                let (map, _, tensors) = Self::parse(sib, i).with_context(|| format!("split file {}", sib.display()))?;
+                g.maps.push(map);
+                g.tensors.extend(tensors);
+            }
+            if let Some(n) = g.meta.get("split.tensors.count").and_then(Meta::as_u64) {
+                if g.tensors.len() != n as usize {
+                    bail!("split checkpoint {}: {} tensors found, {n} expected", path.display(), g.tensors.len());
+                }
+            }
+        }
+        Ok(g)
+    }
+
+    /// One file's mapping, metadata and tensors (`file`: its index in a split checkpoint).
+    #[allow(clippy::type_complexity)]
+    fn parse(path: &Path, file_index: usize) -> Result<(Arc<memmap2::Mmap>, HashMap<String, Meta>, HashMap<String, TensorInfo>)> {
         let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
         // SAFETY: mapped read-only; the checkpoint is not modified while serving
         let map = unsafe { memmap2::Mmap::map(&file)? };
@@ -499,15 +585,15 @@ impl Gguf {
         let mut tensors = HashMap::with_capacity(nt);
         for (name, shape, ty, off) in infos {
             let ty = GgmlType::from_id(ty).with_context(|| {
-                format!("tensor '{name}' has GGML type {ty}: only F32, F16, BF16, Q8_0, Q4_K, Q6_K and NVFP4 are supported")
+                format!("tensor '{name}' has GGML type {ty}: only F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL and NVFP4 are supported")
             })?;
-            let info = TensorInfo { shape, ty, offset: base + off };
+            let info = TensorInfo { shape, ty, offset: base + off, file: file_index };
             if info.offset + ty.bytes(info.elems()) > map.len() {
                 bail!("tensor '{name}' lies outside {}", path.display());
             }
             tensors.insert(name, info);
         }
-        Ok(Self { path: path.to_path_buf(), map: Arc::new(map), meta, tensors })
+        Ok((Arc::new(map), meta, tensors))
     }
 
     pub fn arch(&self) -> &str {
@@ -526,7 +612,12 @@ impl Gguf {
     }
 
     pub fn bytes(&self, info: &TensorInfo) -> &[u8] {
-        &self.map[info.offset..info.offset + info.ty.bytes(info.elems())]
+        &self.maps[info.file][info.offset..info.offset + info.ty.bytes(info.elems())]
+    }
+
+    /// The mapping of file `i` of the checkpoint (row access to large tables).
+    pub fn mapping(&self, i: usize) -> Arc<memmap2::Mmap> {
+        self.maps[i].clone()
     }
 
     /// MTP (NextN) blocks stored after the decoder layers.
@@ -580,10 +671,11 @@ impl Gguf {
         if let Some(Value::Object(scaling)) = rope_scaling(|k| self.key(k)) {
             rope.as_object_mut().unwrap().extend(scaling);
         }
-        Ok(json!({
+        let q4 = self.arch() == "qwen4exp";
+        let mut cfg = json!({
             "model_type": "qwen3_5_text",
             "hidden_size": hidden,
-            "intermediate_size": self.usize_key("feed_forward_length")?,
+            "intermediate_size": if q4 { 0 } else { self.usize_key("feed_forward_length")? },
             "num_hidden_layers": layers,
             "num_attention_heads": heads,
             "num_key_value_heads": self.usize_key("attention.head_count_kv").unwrap_or(heads),
@@ -603,7 +695,102 @@ impl Gguf {
             "tie_word_embeddings": !self.tensors.contains_key("output.weight"),
             "eos_token_id": eos,
             "bos_token_id": tok("bos_token_id"),
-        }))
+        });
+        if q4 {
+            self.qwen4exp_config(&mut cfg, layers)?;
+        }
+        Ok(cfg)
+    }
+
+    /// Qwen3.8-Flash-Next / Qwen4 (`qwen4exp`): the Qwen3.5 fields plus routed experts,
+    /// hyper-connections, the QSA indexer and the PLE n-gram table, whose hash constants the
+    /// file stores (the HF checkpoint derives them from a seed).
+    fn qwen4exp_config(&self, cfg: &mut Value, layers: usize) -> Result<()> {
+        let arr = |k: &str| -> Vec<u64> {
+            self.key(k).and_then(Meta::as_array).map(|a| a.iter().filter_map(Meta::as_u64).collect()).unwrap_or_default()
+        };
+        let recurrent: Vec<bool> = match self.key("attention.recurrent_layers") {
+            Some(Meta::A(a)) => a.iter().map(|m| matches!(m, Meta::B(true)) || m.as_u64() == Some(1)).collect(),
+            _ => {
+                let every = self.usize_key("full_attention_interval").unwrap_or(4).max(1);
+                (0..layers).map(|i| (i + 1) % every != 0).collect()
+            }
+        };
+        if recurrent.len() < layers {
+            bail!("qwen4exp: {} recurrent-layer flags for {layers} layers", recurrent.len());
+        }
+        let ratios = arr("attention.compress_ratios");
+        let ratio = ratios.iter().copied().find(|&r| r > 0).unwrap_or(0) as usize;
+        if ratios.iter().any(|&r| r != 0 && r as usize != ratio) {
+            bail!("qwen4exp: QSA layers with different compress ratios are not supported");
+        }
+        let layer_types: Vec<&str> = recurrent[..layers]
+            .iter()
+            .enumerate()
+            .map(|(l, &r)| match (r, ratios.get(l).copied().unwrap_or(0)) {
+                (true, _) => "linear_attention",
+                (false, 0) => "full_attention",
+                (false, _) => "indexed_attention",
+            })
+            .collect();
+        if layer_types.contains(&"full_attention") {
+            bail!("qwen4exp: dense (ratio 0) attention layers next to QSA layers are not supported");
+        }
+        let o = cfg.as_object_mut().unwrap();
+        o.insert("model_type".into(), json!("qwen4_exp_text"));
+        o.insert("layer_types".into(), json!(layer_types));
+        o.insert("output_gate_type".into(), json!("sigmoid"));
+        o.insert("num_experts".into(), json!(self.usize_key("expert_count")?));
+        o.insert("num_experts_per_tok".into(), json!(self.usize_key("expert_used_count")?));
+        o.insert("moe_intermediate_size".into(), json!(self.usize_key("expert_feed_forward_length")?));
+        o.insert(
+            "shared_expert_intermediate_size".into(),
+            json!(self.usize_key("expert_shared_feed_forward_length").unwrap_or(0)),
+        );
+        o.insert("norm_topk_prob".into(), json!(true));
+        o.insert("hc_count".into(), json!(self.usize_key("hyper_connection.count")?));
+        o.insert("hc_lowrank".into(), json!(self.usize_key("hyper_connection.low_rank")?));
+        o.insert("indexer_n_heads".into(), json!(self.usize_key("attention.indexer.head_count")?));
+        o.insert("indexer_head_dim".into(), json!(self.usize_key("attention.indexer.key_length")?));
+        o.insert("indexer_budget".into(), json!(self.usize_key("attention.indexer.top_k")?));
+        o.insert("indexer_compress_ratio".into(), json!(ratio.max(1)));
+        o.insert("indexer_kv_heads".into(), json!(1));
+        let ple = arr("ple.layers");
+        if ple.len() > 1 {
+            bail!("qwen4exp: {} PLE layers, only one is supported", ple.len());
+        }
+        o.insert("ple_layer_ids".into(), json!(ple.iter().map(|l| l + 1).collect::<Vec<_>>()));
+        if let Some(&layer) = ple.first() {
+            let ngram = self.usize_key("ple.ngram_size")?;
+            let per = self.usize_key("ple.heads_per_ngram")?;
+            let heads = (ngram - 1) * per;
+            let dim = self.usize_key("embedding_length_per_layer_input")?;
+            let (mult, offsets, sizes) = (arr("ple.layer_multipliers"), arr("ple.head_offsets"), arr("ple.head_vocab_sizes"));
+            if mult.len() < ngram || offsets.len() < heads || sizes.len() < heads {
+                bail!("qwen4exp: PLE hash constants are incomplete");
+            }
+            let table = self.tensors.get("per_layer_token_embd.weight").context("qwen4exp: per_layer_token_embd is missing")?;
+            if table.shape.get(1) != Some(&dim) {
+                bail!("qwen4exp: per_layer_token_embd has shape {:?}, rows of {dim} expected", table.shape);
+            }
+            o.insert("ple_embed_dim".into(), json!(heads * dim));
+            o.insert("ple_conv_kernel_size".into(), json!(self.usize_key("ple.conv_kernel")?));
+            o.insert("ngram_size".into(), json!(ngram));
+            o.insert("heads_per_ngram".into(), json!(per));
+            o.insert("split_ngram_parts".into(), json!(1));
+            o.insert(
+                "ple_hash".into(),
+                json!({
+                    "layer": layer,
+                    "multipliers": &mult[..ngram],
+                    "head_offsets": &offsets[..heads],
+                    "head_sizes": &sizes[..heads],
+                    "rows": table.shape[0],
+                    "boundary": self.usize_key("ple.eos_token_id")?,
+                }),
+            );
+        }
+        Ok(())
     }
 
     /// LFM2: the attention layers are the ones with KV heads (`head_count_kv` per layer).
@@ -795,7 +982,7 @@ impl Gguf {
         // llama.cpp's LLAMA_VOCAB_PRE_TYPE_QWEN35 / QWEN2 / LLAMA3, as in the checkpoints'
         // tokenizer.json (LFM2's has no normalizer)
         let (regex, nfc) = match pre {
-            "qwen35" => (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+", true),
+            "qwen35" | "qwen4" => (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+", true),
             "qwen2" => (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+", true),
             "lfm2" => (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+", false),
             // llama.cpp LLAMA_VOCAB_PRE_TYPE_GPT4O (o200k), the regex of the HF tokenizer.json
@@ -955,6 +1142,207 @@ fn hf_name(name: &str, layers: usize) -> Option<String> {
     })
 }
 
+/// An HF tensor that is a piece of, or is assembled from, GGUF tensors (`qwen4exp`, whose
+/// converter merges projections that read the same input and stacks the experts).
+#[derive(Clone, Debug)]
+enum Derived {
+    /// Rows `start..start + len` of a GGUF tensor viewed as `[rows, last dim]` (leading dims
+    /// flattened): one expert of a stack, one projection of a merged weight.
+    Rows { g: String, start: usize, len: usize },
+    /// GGUF tensors joined along the rows (the indexer's q and k projections).
+    Concat(Vec<String>),
+    /// A GGUF tensor with another shape (the PLE conv taps, the shared-expert gate).
+    Reshape { g: String, shape: Vec<usize> },
+    /// Columns `start..start + len` of a 2-D GGUF tensor (the MTP head's `eh_proj`, which
+    /// joins `fc_embedding` and `fc_hidden` along the input dimension).
+    Cols { g: String, start: usize, len: usize },
+}
+
+/// The model geometry `qwen4exp` names need: merged-weight split points.
+#[derive(Clone)]
+struct Q4Geo {
+    layers: usize,
+    hidden: usize,
+    conv_dim: usize,
+    v_dim: usize,
+    v_heads: usize,
+    hc: usize,
+    hc_lowrank: usize,
+    experts: usize,
+    ple_layer: Option<usize>,
+}
+
+impl Q4Geo {
+    fn new(g: &Gguf) -> Result<Self> {
+        let state = g.usize_key("ssm.state_size")?;
+        let k_heads = g.usize_key("ssm.group_count")?;
+        let v_heads = g.usize_key("ssm.time_step_rank")?;
+        let v_dim = g.usize_key("ssm.inner_size")?;
+        if v_dim != state * v_heads {
+            bail!("qwen4exp: ssm.inner_size {v_dim} is not state_size x time_step_rank");
+        }
+        Ok(Self {
+            layers: g.usize_key("block_count")? - g.nextn_layers(),
+            hidden: g.usize_key("embedding_length")?,
+            conv_dim: 2 * state * k_heads + v_dim,
+            v_dim,
+            v_heads,
+            hc: g.usize_key("hyper_connection.count")?,
+            hc_lowrank: g.usize_key("hyper_connection.low_rank")?,
+            experts: g.usize_key("expert_count")?,
+            ple_layer: g
+                .key("ple.layers")
+                .and_then(Meta::as_array)
+                .and_then(|a| a.first())
+                .and_then(Meta::as_u64)
+                .map(|x| x as usize),
+        })
+    }
+}
+
+/// The HF names `qwen4exp` tensor `name` (shape `shape`) serves: whole (`Ok`) or derived.
+fn hf_names_qwen4exp(name: &str, shape: &[usize], geo: &Q4Geo) -> Vec<(String, Option<Derived>)> {
+    let whole = |hf: String| vec![(hf, None)];
+    let rows = |hf: String, start: usize, len: usize| (hf, Some(Derived::Rows { g: name.to_string(), start, len }));
+    match name {
+        "token_embd.weight" => return whole("model.embed_tokens.weight".into()),
+        "output.weight" => return whole("lm_head.weight".into()),
+        "output_hc_norm.weight" => return whole("model.hyper_connection_mixer.hc_norm.weight".into()),
+        "output_hc_down.weight" => return whole("model.hyper_connection_mixer.input_mix_weight_down.weight".into()),
+        "output_hc_up.weight" => return whole("model.hyper_connection_mixer.input_mix_weight_up.weight".into()),
+        "per_layer_token_embd.weight" => {
+            return match geo.ple_layer {
+                Some(l) => whole(format!("model.layers.{l}.ple.ple_embedding.ngram_embedding.weight")),
+                None => vec![],
+            }
+        }
+        _ => {}
+    }
+    let Some((idx, tail)) = name.strip_prefix("blk.").and_then(|r| r.split_once('.')) else {
+        return vec![];
+    };
+    let Ok(idx) = idx.parse::<usize>() else {
+        return vec![];
+    };
+    if idx >= geo.layers {
+        // the MTP head (NextN block): HF `mtp.*`, its decoder layer `mtp.layers.0`
+        if idx > geo.layers {
+            return vec![];
+        }
+        let cols = |hf: &str, start: usize| (hf.to_string(), Some(Derived::Cols { g: name.to_string(), start, len: geo.hidden }));
+        let mixer = |part: &str| whole(format!("mtp.hyper_connection_mixer.{part}.weight"));
+        return match tail {
+            "nextn.eh_proj.weight" => vec![cols("mtp.fc_embedding.weight", 0), cols("mtp.fc_hidden.weight", geo.hidden)],
+            "nextn.enorm.weight" => whole("mtp.pre_fc_norm_embedding.weight".into()),
+            "nextn.hnorm.weight" => whole("mtp.pre_fc_norm_hidden.weight".into()),
+            "nextn.hc_head_norm.weight" => mixer("hc_norm"),
+            "nextn.hc_head_down.weight" => mixer("input_mix_weight_down"),
+            "nextn.hc_head_up.weight" => mixer("input_mix_weight_up"),
+            t if t.starts_with("nextn.") => vec![],
+            _ => {
+                // the decoder layer: the main layers' mapping under the head's prefix
+                let main = Q4Geo { layers: geo.layers + 1, ..geo.clone() };
+                let from = format!("model.layers.{idx}.");
+                hf_names_qwen4exp(name, shape, &main)
+                    .into_iter()
+                    .filter_map(|(hf, d)| Some((format!("mtp.layers.0.{}", hf.strip_prefix(&from)?), d)))
+                    .collect()
+            }
+        };
+    }
+    let p = format!("model.layers.{idx}");
+    let hc = |which: &str, part: &str| format!("{p}.{which}_hyper_connection.{part}.weight");
+    let lr = geo.hc_lowrank;
+    let rows_per = |n: usize| shape.iter().rev().skip(1).product::<usize>() / n.max(1);
+    let sub = match tail {
+        "hc_attn_norm.weight" => hc("attn", "hc_norm"),
+        "hc_ffn_norm.weight" => hc("mlp", "hc_norm"),
+        "hc_attn_up.weight" => hc("attn", "input_mix_weight_up"),
+        "hc_ffn_up.weight" => hc("mlp", "input_mix_weight_up"),
+        "hc_attn_down.weight" => hc("attn", "input_mix_weight_down"),
+        "hc_ffn_down.weight" => hc("mlp", "input_mix_weight_down"),
+        "hc_attn_inject.weight" => hc("attn", "block_inject_weight"),
+        "hc_ffn_inject.weight" => hc("mlp", "block_inject_weight"),
+        "hc_attn_down_inject.weight" | "hc_ffn_down_inject.weight" => {
+            let which = if tail.starts_with("hc_attn") { "attn" } else { "mlp" };
+            return vec![
+                rows(hc(which, "input_mix_weight_down"), 0, lr),
+                rows(hc(which, "block_inject_weight"), lr, geo.hc),
+            ];
+        }
+        "attn_qkv_gate.weight" => {
+            return vec![
+                rows(format!("{p}.linear_attn.in_proj_qkv.weight"), 0, geo.conv_dim),
+                rows(format!("{p}.linear_attn.in_proj_z.weight"), geo.conv_dim, geo.v_dim),
+            ];
+        }
+        "ssm_beta_alpha.weight" => {
+            return vec![
+                rows(format!("{p}.linear_attn.in_proj_b.weight"), 0, geo.v_heads),
+                rows(format!("{p}.linear_attn.in_proj_a.weight"), geo.v_heads, geo.v_heads),
+            ];
+        }
+        "indexer.q_proj.weight" => {
+            let k = format!("blk.{idx}.indexer.k_proj.weight");
+            return vec![(
+                format!("{p}.self_attn.indexer.index_qk_proj.weight"),
+                Some(Derived::Concat(vec![name.to_string(), k])),
+            )];
+        }
+        "indexer.k_proj.weight" => return vec![],
+        "indexer.q_norm.weight" => format!("{p}.self_attn.indexer.q_layernorm.weight"),
+        "indexer.k_norm.weight" => format!("{p}.self_attn.indexer.k_layernorm.weight"),
+        "ple_key.weight" => format!("{p}.ple.key_proj.weight"),
+        "ple_value.weight" => format!("{p}.ple.value_proj.weight"),
+        "ple_norm_key.weight" => format!("{p}.ple.norm_key.weight"),
+        "ple_norm_query.weight" => format!("{p}.ple.norm_query.weight"),
+        "ple_norm_conv.weight" => format!("{p}.ple.norm_conv.weight"),
+        "ple_conv1d.weight" => {
+            let (&k, lead) = shape.split_last().unwrap_or((&0, &[]));
+            return vec![(
+                format!("{p}.ple.conv1d.weight"),
+                Some(Derived::Reshape { g: name.into(), shape: vec![lead.iter().product(), 1, k] }),
+            )];
+        }
+        "ffn_gate_inp.weight" => format!("{p}.mlp.gate.weight"),
+        "ffn_gate_inp_shexp.weight" => {
+            return vec![(
+                format!("{p}.mlp.shared_expert_gate.weight"),
+                Some(Derived::Reshape { g: name.into(), shape: vec![1, shape.iter().product()] }),
+            )];
+        }
+        "ffn_gate_shexp.weight" => format!("{p}.mlp.shared_expert.gate_proj.weight"),
+        "ffn_up_shexp.weight" => format!("{p}.mlp.shared_expert.up_proj.weight"),
+        "ffn_down_shexp.weight" => format!("{p}.mlp.shared_expert.down_proj.weight"),
+        "ffn_gate_exps.weight" | "ffn_up_exps.weight" | "ffn_down_exps.weight" => {
+            let proj = &tail[4..tail.len() - "_exps.weight".len()];
+            let n = rows_per(geo.experts);
+            return (0..geo.experts)
+                .map(|e| rows(format!("{p}.mlp.experts.{e}.{proj}_proj.weight"), e * n, n))
+                .collect();
+        }
+        "ffn_gate_up_exps.weight" => {
+            let n = rows_per(geo.experts) / 2;
+            return (0..geo.experts)
+                .flat_map(|e| {
+                    [
+                        rows(format!("{p}.mlp.experts.{e}.gate_proj.weight"), 2 * e * n, n),
+                        rows(format!("{p}.mlp.experts.{e}.up_proj.weight"), (2 * e + 1) * n, n),
+                    ]
+                })
+                .collect();
+        }
+        _ => return hf_name(name, geo.layers).map(whole).unwrap_or_default(),
+    };
+    whole(sub)
+}
+
+/// `qwen4exp` stores these RMSNorm weights as `1 + w` (llama.cpp's converter folds the
+/// zero-centred gammas; the Gated DeltaNet norm is stored as is).
+fn qwen4exp_offset_norm(gguf_name: &str) -> bool {
+    (gguf_name.ends_with("norm.weight") && !gguf_name.ends_with("ssm_norm.weight")) || gguf_name.contains(".ple_norm_")
+}
+
 #[inline]
 fn f16_at(b: &[u8], i: usize) -> f32 {
     half::f16::from_le_bytes([b[i], b[i + 1]]).to_f32()
@@ -990,6 +1378,66 @@ pub fn dequant_q4k(src: &[u8], dst: &mut [f32]) {
     }
 }
 
+/// Decode Q5_K blocks (`src.len() / 176` of them) into `dst`: Q4_K's scales, plus bit `2p`
+/// (low nibble) or `2p + 1` (high nibble) of `qh[l]` as each code's fifth bit.
+pub fn dequant_q5k(src: &[u8], dst: &mut [f32]) {
+    for (blk, out) in src.chunks_exact(Q5K_BLOCK).zip(dst.chunks_exact_mut(QK_K)) {
+        let (d, dmin) = (f16_at(blk, 0), f16_at(blk, 2));
+        let (scales, qh, qs) = (&blk[4..16], &blk[16..48], &blk[48..]);
+        for pair in 0..4 {
+            let (s1, m1) = q4k_scale_min(2 * pair, scales);
+            let (s2, m2) = q4k_scale_min(2 * pair + 1, scales);
+            let (d1, mm1) = (d * s1 as f32, dmin * m1 as f32);
+            let (d2, mm2) = (d * s2 as f32, dmin * m2 as f32);
+            let q = &qs[32 * pair..32 * pair + 32];
+            let o = &mut out[64 * pair..64 * pair + 64];
+            for l in 0..32 {
+                let h1 = ((qh[l] >> (2 * pair)) & 1) << 4;
+                let h2 = ((qh[l] >> (2 * pair + 1)) & 1) << 4;
+                o[l] = d1 * ((q[l] & 0xF) | h1) as f32 - mm1;
+                o[l + 32] = d2 * ((q[l] >> 4) | h2) as f32 - mm2;
+            }
+        }
+    }
+}
+
+/// Decode IQ4_NL blocks (`src.len() / 18` of them) into `dst`.
+pub fn dequant_iq4nl(src: &[u8], dst: &mut [f32]) {
+    for (blk, out) in src.chunks_exact(IQ4_NL_BLOCK).zip(dst.chunks_exact_mut(QK4_NL)) {
+        let d = f16_at(blk, 0);
+        for (j, &q) in blk[2..].iter().enumerate() {
+            out[j] = d * IQ4_NL_VALUES[(q & 0xF) as usize] as f32;
+            out[j + 16] = d * IQ4_NL_VALUES[(q >> 4) as usize] as f32;
+        }
+    }
+}
+
+/// Decode `n` values of type `ty` stored in `bytes` (one row or a whole tensor) into `dst`.
+pub fn decode_into(ty: GgmlType, bytes: &[u8], dst: &mut [f32]) -> Result<()> {
+    let n = dst.len();
+    let block = match ty {
+        GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => QK_K,
+        GgmlType::Q8_0 | GgmlType::Iq4Nl => 32,
+        GgmlType::Nvfp4 => QK_NVFP4,
+        _ => 1,
+    };
+    if n % block != 0 || bytes.len() != ty.bytes(n) {
+        bail!("{ty:?}: {} bytes for {n} values", bytes.len());
+    }
+    match ty {
+        GgmlType::F32 => dst.iter_mut().zip(bytes.chunks_exact(4)).for_each(|(d, c)| *d = f32::from_le_bytes(c.try_into().unwrap())),
+        GgmlType::F16 => dst.iter_mut().zip(bytes.chunks_exact(2)).for_each(|(d, c)| *d = half::f16::from_le_bytes([c[0], c[1]]).to_f32()),
+        GgmlType::Bf16 => dst.iter_mut().zip(bytes.chunks_exact(2)).for_each(|(d, c)| *d = half::bf16::from_le_bytes([c[0], c[1]]).to_f32()),
+        GgmlType::Q8_0 => dequant_q8_0(bytes, dst),
+        GgmlType::Q4K => dequant_q4k(bytes, dst),
+        GgmlType::Q5K => dequant_q5k(bytes, dst),
+        GgmlType::Q6K => dequant_q6k(bytes, dst, Q6K_FILE_BLOCK),
+        GgmlType::Iq4Nl => dequant_iq4nl(bytes, dst),
+        GgmlType::Nvfp4 => dequant_nvfp4(bytes, dst),
+    }
+    Ok(())
+}
+
 /// Decode Q6_K blocks of `stride` bytes each (210 in a file, 224 in memory) into `dst`.
 pub fn dequant_q6k(src: &[u8], dst: &mut [f32], stride: usize) {
     for (blk, out) in src.chunks_exact(stride).zip(dst.chunks_exact_mut(QK_K)) {
@@ -1015,6 +1463,11 @@ pub fn dequant_q6k(src: &[u8], dst: &mut [f32], stride: usize) {
 }
 
 /// Decode packed K-quant rows (the in-memory layout) to f32 `[rows * cols]`.
+fn q8_dense() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("CARBON_GGUF_Q8_DENSE").is_ok_and(|v| v == "1"))
+}
+
 pub fn dequant_kquant(kind: KKind, data: &[u8], rows: usize, cols: usize) -> Vec<f32> {
     dequant_rows(kind, data, rows, cols, kind.block_bytes())
 }
@@ -1024,7 +1477,36 @@ fn dequant_rows(kind: KKind, data: &[u8], rows: usize, cols: usize, stride: usiz
     let row_bytes = cols / QK_K * stride;
     out.par_chunks_mut(cols).zip(data.par_chunks(row_bytes)).for_each(|(o, s)| match kind {
         KKind::Q4K => dequant_q4k(s, o),
+        KKind::Q5K => dequant_q5k(s, o),
         KKind::Q6K => dequant_q6k(s, o, stride),
+        KKind::Q8 => dequant_q8b(s, o),
+    });
+    out
+}
+
+/// Repacked Q8 super-blocks -> f32.
+fn dequant_q8b(src: &[u8], dst: &mut [f32]) {
+    for (b, o) in src.chunks_exact(Q8B_BLOCK).zip(dst.chunks_exact_mut(QK_K)) {
+        for (g, og) in o.chunks_exact_mut(QK8_0).enumerate() {
+            let d = half::f16::from_le_bytes([b[2 * g], b[2 * g + 1]]).to_f32();
+            for (i, v) in og.iter_mut().enumerate() {
+                *v = d * b[16 + g * QK8_0 + i] as i8 as f32;
+            }
+        }
+    }
+}
+
+/// GGUF Q8_0 rows (34-byte blocks: f16 scale, 32 i8) -> repacked Q8 super-blocks.
+fn repack_q8_0(src: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+    let (file_rb, rb) = (cols / QK8_0 * Q8_0_BLOCK, cols / QK_K * Q8B_BLOCK);
+    let mut out = vec![0u8; rows * rb];
+    out.par_chunks_mut(rb).zip(src.par_chunks(file_rb)).for_each(|(o, s)| {
+        for (ob, sb) in o.chunks_exact_mut(Q8B_BLOCK).zip(s.chunks_exact(8 * Q8_0_BLOCK)) {
+            for (g, blk) in sb.chunks_exact(Q8_0_BLOCK).enumerate() {
+                ob[2 * g..2 * g + 2].copy_from_slice(&blk[..2]);
+                ob[16 + g * QK8_0..16 + (g + 1) * QK8_0].copy_from_slice(&blk[2..]);
+            }
+        }
     });
     out
 }
@@ -1081,8 +1563,12 @@ pub struct GgufSource {
     gguf: Gguf,
     /// `qwen35`: the converter's norm / A_log rewrites are undone on load.
     qwen35: bool,
+    /// `qwen4exp`: as `qwen35`, with derived tensors and its own set of offset norms.
+    qwen4exp: bool,
     /// HF name -> GGUF name
     names: HashMap<String, String>,
+    /// HF names cut out of or assembled from GGUF tensors.
+    derived: HashMap<String, Derived>,
     /// The projector file and its HF name -> GGUF name map (`model.visual.*`).
     vision: Option<(Gguf, HashMap<String, String>)>,
 }
@@ -1092,9 +1578,41 @@ impl GgufSource {
         let gguf = Gguf::open(path)?;
         check_arch(gguf.arch())?;
         let qwen35 = gguf.arch() == "qwen35";
+        let qwen4exp = gguf.arch() == "qwen4exp";
         let layers = gguf.usize_key("block_count")? - gguf.nextn_layers();
         let mut names = HashMap::with_capacity(gguf.tensors.len());
-        for name in gguf.tensors.keys() {
+        let mut derived = HashMap::new();
+        if qwen4exp {
+            let geo = Q4Geo::new(&gguf)?;
+            let mut skipped_mtp = false;
+            for (name, info) in &gguf.tensors {
+                let served = hf_names_qwen4exp(name, &info.shape, &geo);
+                if served.is_empty() {
+                    let mtp = name.strip_prefix("blk.").and_then(|r| r.split_once('.')).and_then(|(i, _)| i.parse::<usize>().ok()).is_some_and(|i| i >= layers);
+                    if name.ends_with("indexer.k_proj.weight") {
+                        // served joined with its q projection
+                    } else if mtp {
+                        skipped_mtp = true;
+                    } else if !name.starts_with("indexer.") {
+                        tracing::warn!("GGUF tensor '{name}' has no known role, ignored");
+                    }
+                }
+                for (hf, d) in served {
+                    match d {
+                        Some(d) => {
+                            derived.insert(hf, d);
+                        }
+                        None => {
+                            names.insert(hf, name.clone());
+                        }
+                    }
+                }
+            }
+            if skipped_mtp {
+                tracing::info!("the GGUF has more NextN blocks than the one MTP head served");
+            }
+        }
+        for name in gguf.tensors.keys().filter(|_| !qwen4exp) {
             // inkling2: the model loads its tensors under their GGUF names
             let hf = if qwen35 {
                 hf_name(name, layers)
@@ -1131,7 +1649,107 @@ impl GgufSource {
             }
             None => None,
         };
-        Ok(Self { gguf, qwen35, names, vision })
+        Ok(Self { gguf, qwen35, qwen4exp, names, derived, vision })
+    }
+
+    /// f32 values of rows `start..start + len` of GGUF tensor `g` (leading dims flattened).
+    fn decode_rows(&self, g: &str, start: usize, len: usize) -> Result<(Vec<f32>, usize)> {
+        let info = self.gguf.tensors.get(g).with_context(|| format!("GGUF tensor '{g}' is missing"))?;
+        let cols = *info.shape.last().context("scalar tensor")?;
+        let rows = info.elems() / cols.max(1);
+        if start + len > rows {
+            bail!("rows {start}..{} of '{g}' ({rows} rows)", start + len);
+        }
+        let rb = info.ty.bytes(cols);
+        let bytes = &self.gguf.bytes(info)[start * rb..(start + len) * rb];
+        let mut out = vec![0f32; len * cols];
+        out.par_chunks_mut(cols).zip(bytes.par_chunks(rb)).try_for_each(|(o, b)| decode_into(info.ty, b, o))?;
+        Ok((out, cols))
+    }
+
+    fn load_derived(&self, name: &str, d: &Derived) -> Result<Tensor> {
+        Ok(match d {
+            Derived::Rows { g, start, len } => {
+                let (data, cols) = self.decode_rows(g, *start, *len)?;
+                Tensor::from_vec(data, (*len, cols), &Device::Cpu)?
+            }
+            Derived::Concat(parts) => {
+                let mut all = Vec::new();
+                let mut cols = None;
+                let mut rows = 0;
+                for g in parts {
+                    let info = self.gguf.tensors.get(g).with_context(|| format!("'{name}': GGUF tensor '{g}' is missing"))?;
+                    let c = *info.shape.last().context("scalar tensor")?;
+                    let n = info.elems() / c;
+                    if cols.is_some_and(|x| x != c) {
+                        bail!("'{name}': joined tensors differ in width");
+                    }
+                    cols = Some(c);
+                    all.extend(self.decode_rows(g, 0, n)?.0);
+                    rows += n;
+                }
+                Tensor::from_vec(all, (rows, cols.unwrap_or(0)), &Device::Cpu)?
+            }
+            Derived::Cols { g, start, len } => {
+                let info = self.gguf.tensors.get(g).with_context(|| format!("'{name}': GGUF tensor '{g}' is missing"))?;
+                let cols = *info.shape.last().context("scalar tensor")?;
+                let rows = info.elems() / cols;
+                let all = Tensor::from_vec(self.decode_rows(g, 0, rows)?.0, (rows, cols), &Device::Cpu)?;
+                all.narrow(1, *start, *len)?.contiguous()?
+            }
+            Derived::Reshape { g, shape } => {
+                let info = &self.gguf.tensors[g];
+                let cols = *info.shape.last().context("scalar tensor")?;
+                let mut data = self.decode_rows(g, 0, info.elems() / cols)?.0;
+                self.fix_values(g, name, &mut data);
+                Tensor::from_vec(data, shape.as_slice(), &Device::Cpu)?
+            }
+        })
+    }
+
+    /// Undo the converter's value rewrites (see the module docs) of GGUF tensor `g`, served as
+    /// HF tensor `name`.
+    fn fix_values(&self, g: &str, name: &str, data: &mut [f32]) {
+        let norm = if self.qwen4exp {
+            qwen4exp_offset_norm(g)
+        } else {
+            self.qwen35 && name.ends_with("norm.weight") && !name.ends_with("linear_attn.norm.weight")
+        };
+        if norm {
+            data.iter_mut().for_each(|x| *x -= 1.0);
+        } else if (self.qwen35 || self.qwen4exp) && name.ends_with(".A_log") {
+            data.iter_mut().for_each(|x| *x = (-*x).ln());
+        }
+    }
+
+    /// `(tensor, first row, rows)` of HF tensor `name` when it is a packed K-quant matrix the
+    /// kernels read (whole 2-D tensors and row ranges of stacks / merged weights).
+    fn kquant_span(&self, name: &str) -> Option<(&TensorInfo, usize, usize)> {
+        let (info, start, rows) = match self.derived.get(name) {
+            Some(Derived::Rows { g, start, len }) => (&self.gguf.tensors[g], *start, *len),
+            Some(_) => return None,
+            None => {
+                let info = &self.gguf.tensors[self.names.get(name)?];
+                if info.shape.len() != 2 {
+                    return None;
+                }
+                (info, 0, info.shape[0])
+            }
+        };
+        let cols = *info.shape.last()?;
+        (Self::kkind(info.ty).is_some() && cols % QK_K == 0).then_some((info, start, rows))
+    }
+
+    /// The packed K-quant format of GGUF type `ty`, if the kernels read it.
+    fn kkind(ty: GgmlType) -> Option<KKind> {
+        match ty {
+            GgmlType::Q4K => Some(KKind::Q4K),
+            GgmlType::Q5K => Some(KKind::Q5K),
+            GgmlType::Q6K => Some(KKind::Q6K),
+            // CARBON_GGUF_Q8_DENSE=1: serve Q8_0 projections as dense (bf16) weights
+            GgmlType::Q8_0 if !q8_dense() => Some(KKind::Q8),
+            _ => None,
+        }
     }
 
     /// A projector tensor (`model.visual.*`) as stored; the patch embedding's temporal slices
@@ -1174,7 +1792,9 @@ fn plain_f32(bytes: &[u8], ty: GgmlType) -> Result<Vec<f32>> {
         GgmlType::F32 => bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
         GgmlType::F16 => bytes.chunks_exact(2).map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32()).collect(),
         GgmlType::Bf16 => bytes.chunks_exact(2).map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect(),
-        GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q6K | GgmlType::Nvfp4 => bail!("quantized projector tensors are not supported"),
+        GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Iq4Nl | GgmlType::Nvfp4 => {
+            bail!("quantized projector tensors are not supported")
+        }
     })
 }
 
@@ -1198,10 +1818,20 @@ impl WeightSource for GgufSource {
         if name.starts_with("model.visual.") {
             return self.load_vision(name);
         }
+        if let Some(d) = self.derived.get(name) {
+            return self.load_derived(name, d);
+        }
         let info = self.info(name)?;
         let bytes = self.gguf.bytes(info);
         let n = info.elems();
         let mut data: Vec<f32> = match info.ty {
+            GgmlType::Q5K | GgmlType::Iq4Nl => {
+                let g = &self.names[name];
+                let cols = *info.shape.last().context("scalar tensor")?;
+                let mut v = self.decode_rows(g, 0, n / cols)?.0;
+                self.fix_values(g, name, &mut v);
+                return Ok(Tensor::from_vec(v, info.shape.as_slice(), &Device::Cpu)?);
+            }
             GgmlType::F32 => bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
             GgmlType::F16 => bytes.chunks_exact(2).map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32()).collect(),
             GgmlType::Bf16 => bytes.chunks_exact(2).map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect(),
@@ -1233,51 +1863,59 @@ impl WeightSource for GgufSource {
             }
         };
         // undo the converter's rewrites (see the module docs)
-        if self.qwen35 && name.ends_with("norm.weight") && !name.ends_with("linear_attn.norm.weight") {
-            data.iter_mut().for_each(|x| *x -= 1.0);
-        } else if self.qwen35 && name.ends_with(".A_log") {
-            data.iter_mut().for_each(|x| *x = (-*x).ln());
-        }
+        let g = self.names[name].clone();
+        self.fix_values(&g, name, &mut data);
         Ok(Tensor::from_vec(data, info.shape.as_slice(), &Device::Cpu)?)
     }
 
     fn load_kquant(&self, name: &str) -> Result<Option<KQuant>> {
-        let Some(g) = self.names.get(name) else {
+        let Some((info, start, rows)) = self.kquant_span(name) else {
             return Ok(None);
         };
-        let info = &self.gguf.tensors[g];
-        let kind = match info.ty {
-            GgmlType::Q4K => KKind::Q4K,
-            GgmlType::Q6K => KKind::Q6K,
-            _ => return Ok(None),
-        };
-        let &[rows, cols] = info.shape.as_slice() else {
-            return Ok(None);
-        };
-        if cols % QK_K != 0 {
-            return Ok(None);
-        }
+        let kind = Self::kkind(info.ty).expect("kquant_span checks the type");
+        let cols = *info.shape.last().unwrap();
+        let file_rb = info.ty.bytes(cols);
+        let bytes = &self.gguf.bytes(info)[start * file_rb..(start + rows) * file_rb];
         let row_bytes = cols / QK_K * kind.block_bytes();
         let data = match kind {
-            KKind::Q4K => Tensor::from_slice(self.gguf.bytes(info), (rows, row_bytes), &Device::Cpu)?,
-            KKind::Q6K => Tensor::from_vec(pad_q6k(self.gguf.bytes(info)), (rows, row_bytes), &Device::Cpu)?,
+            KKind::Q6K => Tensor::from_vec(pad_q6k(bytes), (rows, row_bytes), &Device::Cpu)?,
+            KKind::Q8 => Tensor::from_vec(repack_q8_0(bytes, rows, cols), (rows, row_bytes), &Device::Cpu)?,
+            _ => Tensor::from_slice(bytes, (rows, row_bytes), &Device::Cpu)?,
         };
         Ok(Some(KQuant { kind, data, rows, cols }))
     }
 
     fn is_kquant(&self, name: &str) -> bool {
-        self.names.get(name).is_some_and(|g| {
-            let t = &self.gguf.tensors[g];
-            matches!(t.ty, GgmlType::Q4K | GgmlType::Q6K) && t.shape.len() == 2 && t.shape[1] % QK_K == 0
-        })
+        self.kquant_span(name).is_some()
+    }
+
+    fn kquant_bytes_per_weight(&self, name: &str) -> Option<f64> {
+        let (info, _, _) = self.kquant_span(name)?;
+        Some(Self::kkind(info.ty)?.bytes_per_weight())
     }
 
     fn contains(&self, name: &str) -> bool {
-        self.names.contains_key(name) || self.vision.as_ref().is_some_and(|(_, m)| m.contains_key(name))
+        self.names.contains_key(name)
+            || self.derived.contains_key(name)
+            || self.vision.as_ref().is_some_and(|(_, m)| m.contains_key(name))
     }
 
     fn names(&self) -> Vec<String> {
-        self.names.keys().chain(self.vision.iter().flat_map(|(_, m)| m.keys())).cloned().collect()
+        self.names
+            .keys()
+            .chain(self.derived.keys())
+            .chain(self.vision.iter().flat_map(|(_, m)| m.keys()))
+            .cloned()
+            .collect()
+    }
+
+    fn row_reader(&self, name: &str) -> Option<Result<crate::weights::RowReader>> {
+        let g = self.names.get(name)?;
+        let info = &self.gguf.tensors[g];
+        if info.shape.len() < 2 {
+            return None;
+        }
+        Some(crate::weights::RowReader::ggml(self.gguf.mapping(info.file), info.offset, info.shape.clone(), info.ty))
     }
 }
 
@@ -1371,6 +2009,46 @@ pub fn quantize_q6k(w: &[f32]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dumps HF tensors of a real `qwen4exp` file decoded by this loader (raw little-endian f32
+    /// per tensor, named in `index.txt`) for comparison with llama.cpp's gguf-py:
+    /// `CARBON_TEST_GGUF=<first file> CARBON_TEST_OUT=<dir> cargo test dump_qwen4exp -- --ignored`.
+    #[test]
+    #[ignore]
+    fn dump_qwen4exp() {
+        let (Ok(file), Ok(out)) = (std::env::var("CARBON_TEST_GGUF"), std::env::var("CARBON_TEST_OUT")) else {
+            return;
+        };
+        let out = PathBuf::from(out);
+        std::fs::create_dir_all(&out).unwrap();
+        let src = GgufSource::open(Path::new(&file)).unwrap();
+        let mut index = String::new();
+        let names = std::env::var("CARBON_TEST_NAMES").unwrap();
+        for name in names.split(',') {
+            let t = src.load_raw(name).unwrap().to_dtype(candle_core::DType::F32).unwrap();
+            let v = t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let fname = name.replace('/', "_");
+            std::fs::write(out.join(&fname), bytes).unwrap();
+            index += &format!("{name} {:?} kquant={}\n", t.dims(), src.is_kquant(name));
+        }
+        // a PLE table row through the row reader
+        let ple = src.names.keys().find(|n| n.contains("ngram_embedding")).unwrap().clone();
+        let r = src.row_reader(&ple).unwrap().unwrap();
+        let mut row = vec![0f32; r.shape[1]];
+        r.row_into(123_456, &mut row).unwrap();
+        std::fs::write(out.join("ple_row_123456"), row.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        index += &format!("ple_row_123456 {:?}\n", r.shape);
+        // a packed expert slice against its own decode
+        let q = src.load_kquant("model.layers.30.mlp.experts.7.down_proj.weight").unwrap().unwrap();
+        let bytes = q.data.flatten_all().unwrap().to_vec1::<u8>().unwrap();
+        let w = dequant_kquant(q.kind, &bytes, q.rows, q.cols);
+        std::fs::write(out.join("kq_l30_e7_down"), w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        index += &format!("kq_l30_e7_down [{}, {}] {:?}\n", q.rows, q.cols, q.kind);
+        let cfg = model_config(Path::new(&file)).unwrap();
+        std::fs::write(out.join("config.json"), serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+        std::fs::write(out.join("index.txt"), index).unwrap();
+    }
 
     #[test]
     fn rope_scaling_from_gguf_keys() {

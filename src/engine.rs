@@ -438,8 +438,9 @@ impl Engine {
             std::env::var("CARBON_MTP_BANK").is_ok_and(|v| v == "0"),
         ) {
             // the head's experts join the stage's slot cache (NVFP4, like the main layers)
-            m.attach_bank(bank, moe, &cfg.hidden_act)?;
-            tracing::info!("mtp experts in the expert slot cache");
+            if m.attach_bank(bank, moe, &cfg.hidden_act)? {
+                tracing::info!("mtp experts in the expert slot cache");
+            }
         }
         if let Some(m) = &mtp {
             m.alloc_kv(num_slots)?;

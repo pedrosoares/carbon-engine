@@ -22,6 +22,21 @@ use candle_nn::Linear;
 use std::sync::Arc;
 
 /// RMSNorm over groups of `group` channels with zero-centred weights (`x * (1 + w)`), in f32.
+/// The fused CUDA hyper-connection kernels apply (`CARBON_HC_FUSED=0` turns them off).
+fn fused(x: &Tensor) -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        x.device().is_cuda()
+            && matches!(x.dtype(), DType::F32 | DType::BF16 | DType::F16)
+            && crate::kernels::cuda::hc_fused_enabled()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = x;
+        false
+    }
+}
+
 pub struct GroupedNorm {
     /// `1 + w`, f32, `[groups, group]`.
     weight: Tensor,
@@ -45,6 +60,10 @@ impl GroupedNorm {
 
     /// `[T, groups * group]` -> same shape and dtype.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        if fused(x) {
+            #[cfg(feature = "cuda")]
+            return Ok(crate::kernels::cuda::hc_norm(x, &self.weight, self.group, self.eps as f32)?);
+        }
         let (t, c) = x.dims2()?;
         let g = c / self.group;
         let xf = x.to_dtype(DType::F32)?.reshape((t, g, self.group))?;
@@ -91,7 +110,16 @@ impl GatedResidual {
         let hc = self.hc as f64;
         let n = self.norm.forward(x)?;
         let w = candle_nn::ops::silu(&(self.down.forward(&n)? / hc)?)?;
-        let w = candle_nn::ops::sigmoid(&self.up.forward(&w)?)?;
+        let u = self.up.forward(&w)?;
+        let inj = match &self.inject {
+            Some(l) => Some((candle_nn::ops::sigmoid(&(l.forward(&n)? / hc)?)? * 2.0)?),
+            None => None,
+        };
+        if fused(&u) && u.dtype() == n.dtype() {
+            #[cfg(feature = "cuda")]
+            return Ok((crate::kernels::cuda::hc_mix(&u, &n, self.hc)?, inj));
+        }
+        let w = candle_nn::ops::sigmoid(&u)?;
         // mean over the hc streams as hc - 1 slice additions in f32: a reduction over the
         // middle axis is a slow strided kernel in candle
         let wn = (w * &n)?.reshape((t, self.hc, self.hidden))?;
@@ -100,15 +128,15 @@ impl GatedResidual {
             acc = (acc + wn.narrow(1, i, 1)?.to_dtype(DType::F32)?)?;
         }
         let mixed = (acc.squeeze(1)? / hc)?.to_dtype(n.dtype())?;
-        let inj = match &self.inject {
-            Some(l) => Some((candle_nn::ops::sigmoid(&(l.forward(&n)? / hc)?)? * 2.0)?),
-            None => None,
-        };
         Ok((mixed, inj))
     }
 
     /// `x + y` injected into every stream: `x [T, hc*hidden]`, `y [T, hidden]`, `inj [T, hc]`.
     pub fn combine(&self, x: &Tensor, y: &Tensor, inj: &Tensor) -> Result<Tensor> {
+        if fused(x) {
+            #[cfg(feature = "cuda")]
+            return Ok(crate::kernels::cuda::hc_combine(x, &y.to_dtype(x.dtype())?, &inj.to_dtype(x.dtype())?, self.hc)?);
+        }
         let t = x.dim(0)?;
         let y = y.to_dtype(x.dtype())?.unsqueeze(1)?;
         let add = y
@@ -161,6 +189,18 @@ pub struct NgramHasher {
 
 impl NgramHasher {
     pub fn new(q: &Qwen38Config, vocab: usize, ple_index: usize) -> Self {
+        if let Some(h) = &q.ple_hash {
+            // stored constants (GGUF): one PLE layer, validated with the config
+            return Self {
+                ngram: q.ngram_size,
+                heads_per_ngram: q.heads_per_ngram,
+                multipliers: h.multipliers.clone(),
+                head_sizes: h.head_sizes.clone(),
+                head_offsets: h.head_offsets.clone(),
+                total_rows: h.rows,
+                boundary: q.ngram_boundary,
+            };
+        }
         let heads = q.ngram_heads();
         // head g of this layer gets the (global + 1)-th prime >= base
         let mut p = q.ngram_vocab_size_base.saturating_sub(1);
@@ -222,7 +262,7 @@ impl NgramHasher {
                 let mixed = shifted[..order]
                     .iter()
                     .zip(&self.multipliers)
-                    .map(|(t, m)| t * m)
+                    .map(|(t, m)| t.wrapping_mul(*m))
                     .fold(0, |a, x| a ^ x);
                 let h0 = (order - 2) * self.heads_per_ngram;
                 for h in h0..h0 + self.heads_per_ngram {
@@ -556,6 +596,7 @@ mod tests {
             index_head_dim: 16,
             index_budget: 16,
             index_ratio: 4,
+            ple_hash: None,
         }
     }
 

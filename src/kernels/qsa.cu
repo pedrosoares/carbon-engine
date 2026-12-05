@@ -53,37 +53,14 @@ __device__ int qsa_scan(int v, int* buf, int* total) {
     return incl - v;
 }
 
+// score of block j (one warp): mean of its R raw keys, RMS-normed, roped at j*R, then
+// sum over heads of relu(q_h . key) / sqrt(D), into sc[j]. `sq` = the queries in f32, `k` a
+// D-float scratch of this warp.
 template <class D>
-__device__ void qsa_select(const typename D::T* q, const typename D::T* pool, const typename D::T* knorm,
-                           const typename D::T* cosv, const typename D::T* sinv, const unsigned* slots,
-                           const unsigned* starts, float* scores, unsigned* out_slots, unsigned* out_starts,
-                           int NH, int Dm, int HALF, int K, int R, int MAXNB, float eps) {
-    __shared__ float sq[QSA_MAX_NH * QSA_MAX_D];
-    __shared__ float sk[QSA_WARPS][QSA_MAX_D];
-    __shared__ unsigned hist[256];
-    __shared__ int scan[QSA_THREADS];
-    __shared__ int misc[4];
-    const int b = blockIdx.x, t = threadIdx.x, warp = t / 32, lane = t % 32;
-    const unsigned s0 = starts[b], len = starts[b + 1] - s0;
-    const unsigned* sl = slots + s0;
-    const int nb = (int)(len / R);
-    unsigned off = 0;
-    for (int i = 0; i < b; ++i) off += qsa_count(starts[i + 1] - starts[i], K, R);
-    if (t == 0) {
-        if (b == 0) out_starts[0] = 0;
-        out_starts[b + 1] = off + qsa_count(len, K, R);
-    }
-    unsigned* out = out_slots + off;
-    if (nb <= K) {  // dense: the whole history
-        for (unsigned i = t; i < len; i += QSA_THREADS) out[i] = sl[i];
-        return;
-    }
-    for (int i = t; i < NH * Dm; i += QSA_THREADS) sq[i] = D::load(q, (long)b * NH * Dm + i);
-    __syncthreads();
-    float* sc = scores + (long)b * MAXNB;
-    const float inv_sqrt_d = rsqrtf((float)Dm);
-    float* k = sk[warp];
-    for (int j = warp; j < nb; j += QSA_WARPS) {
+__device__ __forceinline__ void qsa_block_score(const float* sq, float* k, const typename D::T* pool,
+                                                const typename D::T* knorm, const typename D::T* cosv,
+                                                const typename D::T* sinv, const unsigned* sl, float* sc, int j,
+                                                int Dm, int HALF, int NH, int R, float eps, int lane) {
         // mean of the block's raw keys, rounded to the model dtype as the host path does
         float ss = 0.0f;
         for (int i = lane; i < Dm; i += 32) {
@@ -126,10 +103,62 @@ __device__ void qsa_select(const typename D::T* q, const typename D::T* pool, co
             for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffff, d, o);
             total += fmaxf(d, 0.0f);
         }
-        if (lane == 0) sc[j] = total * inv_sqrt_d;
+        if (lane == 0) sc[j] = total * rsqrtf((float)Dm);
         __syncwarp();
+}
+
+// grid (ceil(MAXNB / QSA_WARPS), B), QSA_THREADS threads: every complete block's score of
+// sequence b over the whole GPU (the select kernel then only ranks them). Sequences with no
+// more than K complete blocks attend densely and need none.
+template <class D>
+__device__ void qsa_score(const typename D::T* q, const typename D::T* pool, const typename D::T* knorm,
+                          const typename D::T* cosv, const typename D::T* sinv, const unsigned* slots,
+                          const unsigned* starts, float* scores, int NH, int Dm, int HALF, int K, int R, int MAXNB,
+                          float eps) {
+    __shared__ float sq[QSA_MAX_NH * QSA_MAX_D];
+    __shared__ float sk[QSA_WARPS][QSA_MAX_D];
+    const int b = blockIdx.y, t = threadIdx.x, warp = t / 32, lane = t % 32;
+    const unsigned s0 = starts[b], len = starts[b + 1] - s0;
+    const int nb = (int)(len / R);
+    const int j = blockIdx.x * QSA_WARPS + warp;
+    if (nb <= K || (int)blockIdx.x * QSA_WARPS >= nb) return;
+    for (int i = t; i < NH * Dm; i += QSA_THREADS) sq[i] = D::load(q, (long)b * NH * Dm + i);
+    __syncthreads();
+    if (j < nb) qsa_block_score<D>(sq, sk[warp], pool, knorm, cosv, sinv, slots + s0, scores + (long)b * MAXNB, j, Dm, HALF, NH, R, eps, lane);
+}
+
+template <class D>
+__device__ void qsa_select(const typename D::T* q, const typename D::T* pool, const typename D::T* knorm,
+                           const typename D::T* cosv, const typename D::T* sinv, const unsigned* slots,
+                           const unsigned* starts, float* scores, unsigned* out_slots, unsigned* out_starts,
+                           int NH, int Dm, int HALF, int K, int R, int MAXNB, float eps, int scored) {
+    __shared__ float sq[QSA_MAX_NH * QSA_MAX_D];
+    __shared__ float sk[QSA_WARPS][QSA_MAX_D];
+    __shared__ unsigned hist[256];
+    __shared__ int scan[QSA_THREADS];
+    __shared__ int misc[4];
+    const int b = blockIdx.x, t = threadIdx.x, warp = t / 32, lane = t % 32;
+    const unsigned s0 = starts[b], len = starts[b + 1] - s0;
+    const unsigned* sl = slots + s0;
+    const int nb = (int)(len / R);
+    unsigned off = 0;
+    for (int i = 0; i < b; ++i) off += qsa_count(starts[i + 1] - starts[i], K, R);
+    if (t == 0) {
+        if (b == 0) out_starts[0] = 0;
+        out_starts[b + 1] = off + qsa_count(len, K, R);
+    }
+    unsigned* out = out_slots + off;
+    if (nb <= K) {  // dense: the whole history
+        for (unsigned i = t; i < len; i += QSA_THREADS) out[i] = sl[i];
+        return;
+    }
+    if (!scored) {
+        for (int i = t; i < NH * Dm; i += QSA_THREADS) sq[i] = D::load(q, (long)b * NH * Dm + i);
+        __syncthreads();
+        for (int j = warp; j < nb; j += QSA_WARPS) qsa_block_score<D>(sq, sk[warp], pool, knorm, cosv, sinv, sl, scores + (long)b * MAXNB, j, Dm, HALF, NH, R, eps, lane);
     }
     __syncthreads();
+    const float* sc = scores + (long)b * MAXNB;
 
     // key of the K-th largest score (8-bit radix select), and how many of its ties to take
     unsigned prefix = 0, mask = 0;
@@ -183,9 +212,15 @@ __device__ void qsa_select(const typename D::T* q, const typename D::T* pool, co
     extern "C" __global__ void qsa_select_##SUFFIX(                                                            \
         const D::T* q, const D::T* pool, const D::T* knorm, const D::T* cosv, const D::T* sinv,               \
         const unsigned* slots, const unsigned* starts, float* scores, unsigned* out_slots, unsigned* out_starts, \
-        int NH, int Dm, int HALF, int K, int R, int MAXNB, float eps) {                                        \
+        int NH, int Dm, int HALF, int K, int R, int MAXNB, float eps, int scored) {                            \
         qsa_select<D>(q, pool, knorm, cosv, sinv, slots, starts, scores, out_slots, out_starts, NH, Dm, HALF, K, \
-                      R, MAXNB, eps);                                                                          \
+                      R, MAXNB, eps, scored);                                                                  \
+    }                                                                                                          \
+    extern "C" __global__ void qsa_score_##SUFFIX(const D::T* q, const D::T* pool, const D::T* knorm,          \
+                                                  const D::T* cosv, const D::T* sinv, const unsigned* slots,   \
+                                                  const unsigned* starts, float* scores, int NH, int Dm,       \
+                                                  int HALF, int K, int R, int MAXNB, float eps) {              \
+        qsa_score<D>(q, pool, knorm, cosv, sinv, slots, starts, scores, NH, Dm, HALF, K, R, MAXNB, eps);       \
     }
 
 DEFINE_QSA(f32, F32)

@@ -44,6 +44,8 @@ impl Component {
 struct Schema {
     fmt: &'static str,
     comps: [Option<Component>; COMPONENTS],
+    /// K-quant experts: each projection's block format.
+    kinds: [Option<crate::gguf::KKind>; 3],
 }
 
 impl Schema {
@@ -71,6 +73,7 @@ fn components(p: &[ExpertProj; 3]) -> Result<([Option<Tensor>; COMPONENTS], [f32
                 glob[j] = *global;
                 (packed.clone(), Some(scale.clone()))
             }
+            ExpertProj::KQuant(q) => (q.data.clone(), None),
         };
         out[2 * j] = Some(w.contiguous()?);
         out[2 * j + 1] = s.map(|s| s.contiguous()).transpose()?;
@@ -83,6 +86,7 @@ fn fmt_name(p: &ExpertProj) -> &'static str {
         ExpertProj::Dense(_) => "dense",
         ExpertProj::Fp8 { .. } => "fp8",
         ExpertProj::Nvfp4 { .. } => "nvfp4",
+        ExpertProj::KQuant(_) => "kq",
     }
 }
 
@@ -227,10 +231,18 @@ impl ExpertBank {
                 })
             })
         };
+        let kind = |p: &ExpertProj| match p {
+            ExpertProj::KQuant(q) => Some(q.kind),
+            _ => None,
+        };
         let schema = Schema {
             fmt: fmt_name(&projs[0][0]),
             comps: shape_of(&comps[0]),
+            kinds: [kind(&projs[0][0]), kind(&projs[0][1]), kind(&projs[0][2])],
         };
+        if projs.iter().any(|p| [kind(&p[0]), kind(&p[1]), kind(&p[2])] != schema.kinds) {
+            bail!("experts of a layer differ in k-quant type");
+        }
         if comps.iter().any(|c| shape_of(c) != schema.comps) {
             bail!("experts of a layer differ in shape or type");
         }
@@ -438,6 +450,11 @@ impl ExpertBank {
                     w,
                     scale: view(2 * j + 1)?.context("missing fp8 scale")?,
                 },
+                "kq" => {
+                    let kind = schema.kinds[j].context("missing k-quant type")?;
+                    let (rows, row_bytes) = w.dims2()?;
+                    QLinear::KQuant(crate::gguf::KQuant { kind, data: w, rows, cols: row_bytes / kind.block_bytes() * 256 })
+                }
                 _ => QLinear::Dense(Linear::new(w, None)),
             })
         };

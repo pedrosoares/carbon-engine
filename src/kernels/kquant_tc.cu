@@ -22,29 +22,40 @@
 // memory touches 16 lines per load and halves the throughput once the weights exceed the cache.
 
 #define KQ_TC_WARPS 4
-#define KQ_STAGE_WORDS (Q6K_BLOCK / 4)  // the larger block
+#define KQ_STAGE_WORDS (Q8B_BLOCK / 4)  // the largest block
 
 // Copy block `blk` (W words) of 16 consecutive rows into st; rows past the end repeat row n-1.
 __device__ __forceinline__ void kq_stage(unsigned (*st)[KQ_STAGE_WORDS], const unsigned* data, long r0, long n,
                                          long row_words, int blk, int W, int lane) {
-    unsigned t0[16], t1[16];
+    unsigned t0[16], t1[16], t2[16];
 #pragma unroll
     for (int r = 0; r < 16; ++r) {
         long row = r0 + r < n ? r0 + r : n - 1;
         const unsigned* b = data + row * row_words + (long)blk * W;
         t0[r] = b[lane];
         t1[r] = lane + 32 < W ? b[lane + 32] : 0u;
+        t2[r] = lane + 64 < W ? b[lane + 64] : 0u;
     }
 #pragma unroll
     for (int r = 0; r < 16; ++r) {
         st[r][lane] = t0[r];
         if (lane + 32 < W) st[r][lane + 32] = t1[r];
+        if (lane + 64 < W) st[r][lane + 64] = t2[r];
     }
 }
 
 __device__ __forceinline__ void kq_mma32(int* c, const unsigned* a, const unsigned* b) {
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+        "{%0,%1,%2,%3};"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+// signed codes (Q8)
+__device__ __forceinline__ void kq_mma32s(int* c, const unsigned* a, const unsigned* b) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
         "{%0,%1,%2,%3};"
         : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
@@ -85,10 +96,44 @@ __device__ __forceinline__ void kq_gemm_tc_tile(const u8* data, const float* pre
     const float* pa = prep + (long)ta * stride + k / 4;
     const float* pb = prep + (long)tb * stride + k / 4;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    if (kind == 0) {
-        const long row_words = (long)(k / 256) * (Q4K_BLOCK / 4);
+    if (kind == 3) {
+        // Q8: per 64 columns two k32 products, the codes as stored (words 4 + 16 * pair ...)
+        const int bw = Q8B_BLOCK / 4;
+        const long row_words = (long)(k / 256) * bw;
         for (int blk = blk0; blk < blk1; ++blk) {
-            kq_stage(st, (const unsigned*)data, r0, n, row_words, blk, Q4K_BLOCK / 4, lane);
+            kq_stage(st, (const unsigned*)data, r0, n, row_words, blk, bw, lane);
+            __syncwarp();
+            const unsigned* ba = st[g];
+            const unsigned* bb = st[g + 8];
+#pragma unroll
+            for (int pair = 0; pair < 4; ++pair) {
+                const int u = blk * 4 + pair;
+                const unsigned* qa = ba + 4 + 16 * pair;
+                const unsigned* qb = bb + 4 + 16 * pair;
+                unsigned lo[4] = {qa[tg], qb[tg], qa[4 + tg], qb[4 + tg]};
+                unsigned hi[4] = {qa[8 + tg], qb[8 + tg], qa[12 + tg], qb[12 + tg]};
+                unsigned xl[2] = {xq[u * 16 + tg] & live, xq[u * 16 + 4 + tg] & live};
+                unsigned xh[2] = {xq[u * 16 + 8 + tg] & live, xq[u * 16 + 12 + tg] & live};
+                int cl[4] = {0, 0, 0, 0}, ch[4] = {0, 0, 0, 0};
+                kq_mma32s(cl, lo, xl);
+                kq_mma32s(ch, hi, xh);
+                const unsigned sa = ba[pair], sb = bb[pair];
+                float d1a = f16_to_f32((u16)(sa & 0xffff)), d2a = f16_to_f32((u16)(sa >> 16));
+                float d1b = f16_to_f32((u16)(sb & 0xffff)), d2b = f16_to_f32((u16)(sb >> 16));
+                float xa0 = pa[2 * u], xa1 = pa[2 * u + 1], xb0 = pb[2 * u], xb1 = pb[2 * u + 1];
+                acc[0] += kq_term_q8(d1a, xa0, cl[0]) + kq_term_q8(d2a, xa1, ch[0]);
+                acc[1] += kq_term_q8(d1a, xb0, cl[1]) + kq_term_q8(d2a, xb1, ch[1]);
+                acc[2] += kq_term_q8(d1b, xa0, cl[2]) + kq_term_q8(d2b, xa1, ch[2]);
+                acc[3] += kq_term_q8(d1b, xb0, cl[3]) + kq_term_q8(d2b, xb1, ch[3]);
+            }
+            __syncwarp();
+        }
+    } else if (kind != 1) {
+        // Q4_K, or Q5_K (kind 2: the codes' fifth bits sit in words 4..11, the nibbles after)
+        const int bw = KQ_BLOCK(kind) / 4, qs = KQ_QS(kind) / 4;
+        const long row_words = (long)(k / 256) * bw;
+        for (int blk = blk0; blk < blk1; ++blk) {
+            kq_stage(st, (const unsigned*)data, r0, n, row_words, blk, bw, lane);
             __syncwarp();
             const unsigned* ba = st[g];
             const unsigned* bb = st[g + 8];
@@ -98,14 +143,22 @@ __device__ __forceinline__ void kq_gemm_tc_tile(const u8* data, const float* pre
 #pragma unroll
             for (int pair = 0; pair < 4; ++pair) {
                 const int u = blk * 4 + pair;
-                const unsigned* qa = ba + 4 + 8 * pair;
-                const unsigned* qb = bb + 4 + 8 * pair;
+                const unsigned* qa = ba + qs + 8 * pair;
+                const unsigned* qb = bb + qs + 8 * pair;
                 unsigned w[4] = {qa[tg], qb[tg], qa[4 + tg], qb[4 + tg]};
                 unsigned lo[4], hi[4];
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     lo[i] = w[i] & 0x0F0F0F0Fu;
                     hi[i] = (w[i] >> 4) & 0x0F0F0F0Fu;
+                }
+                if (kind == 2) {
+                    unsigned h[4] = {ba[4 + tg], bb[4 + tg], ba[8 + tg], bb[8 + tg]};
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        lo[i] |= ((h[i] >> (2 * pair)) & 0x01010101u) << 4;
+                        hi[i] |= ((h[i] >> (2 * pair + 1)) & 0x01010101u) << 4;
+                    }
                 }
                 unsigned xl[2] = {xq[u * 16 + tg] & live, xq[u * 16 + 4 + tg] & live};
                 unsigned xh[2] = {xq[u * 16 + 8 + tg] & live, xq[u * 16 + 12 + tg] & live};

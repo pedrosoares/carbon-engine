@@ -122,6 +122,11 @@ pub trait WeightSource: Send + Sync {
         false
     }
 
+    /// Stored bytes per weight of a K-quant `name` (cheap: no data is read).
+    fn kquant_bytes_per_weight(&self, _name: &str) -> Option<f64> {
+        None
+    }
+
     /// Load, cast and move a tensor.
     fn get(&self, name: &str, device: &Device, dtype: DType) -> Result<Tensor> {
         let t = self.load_cpu(name)?;
@@ -286,6 +291,8 @@ pub struct RowReader {
     offset: usize,
     pub shape: Vec<usize>,
     pub dtype: DType,
+    /// GGUF rows stored as GGML blocks (`dtype` is then only nominal): decoded per row.
+    codec: Option<crate::gguf::GgmlType>,
 }
 
 impl RowReader {
@@ -299,7 +306,28 @@ impl RowReader {
         if end > map.len() {
             bail!("tensor data runs past the end of the file");
         }
-        Ok(Self { map, offset, shape, dtype })
+        Ok(Self { map, offset, shape, dtype, codec: None })
+    }
+
+    /// Rows of a GGUF tensor stored as GGML type `ty` (quantized blocks are decoded per row).
+    pub fn ggml(map: std::sync::Arc<memmap2::Mmap>, offset: usize, shape: Vec<usize>, ty: crate::gguf::GgmlType) -> Result<Self> {
+        let shape = match shape.as_slice() {
+            [] | [_] => bail!("row access needs at least a 2-D tensor, got {shape:?}"),
+            [lead @ .., last] => vec![lead.iter().product(), *last],
+        };
+        let end = offset + shape[0] * ty.bytes(shape[1]);
+        if end > map.len() {
+            bail!("tensor data runs past the end of the file");
+        }
+        Ok(Self { map, offset, shape, dtype: DType::F32, codec: Some(ty) })
+    }
+
+    /// Bytes of one stored row.
+    fn row_bytes(&self) -> usize {
+        match self.codec {
+            Some(ty) => ty.bytes(self.shape[1]),
+            None => self.shape[1] * self.dtype.size_in_bytes(),
+        }
     }
 
     /// Rows `start..start + n` as a host tensor in the stored dtype `[n, cols]` (one copy out of
@@ -308,6 +336,13 @@ impl RowReader {
         let (rows, cols) = (self.shape[0], self.shape[1]);
         if start + n > rows {
             bail!("rows {start}..{} out of {rows}", start + n);
+        }
+        if self.codec.is_some() {
+            let mut out = vec![0f32; n * cols];
+            for (i, dst) in out.chunks_mut(cols).enumerate() {
+                self.row_into(start + i, dst)?;
+            }
+            return Ok(Tensor::from_vec(out, (n, cols), &Device::Cpu)?);
         }
         let es = self.dtype.size_in_bytes();
         let a = self.offset + start * cols * es;
@@ -319,14 +354,13 @@ impl RowReader {
     /// Ask the kernel to read row `r` in (asynchronous: many outstanding requests keep the disk's
     /// queue deep, where faulting rows one by one waits for each).
     pub fn prefetch_row(&self, r: usize) {
-        let (rows, cols) = (self.shape[0], self.shape[1]);
-        if r >= rows {
+        if r >= self.shape[0] {
             return;
         }
-        let es = self.dtype.size_in_bytes();
-        let start = self.offset + r * cols * es;
+        let rb = self.row_bytes();
+        let start = self.offset + r * rb;
         let a = start & !4095;
-        let _ = self.map.advise_range(memmap2::Advice::WillNeed, a, start + cols * es - a);
+        let _ = self.map.advise_range(memmap2::Advice::WillNeed, a, start + rb - a);
     }
 
     /// Append row `r` as f32 to `out`.
@@ -341,6 +375,11 @@ impl RowReader {
         let (rows, cols) = (self.shape[0], self.shape[1]);
         if r >= rows || dst.len() != cols {
             bail!("row {r} out of {rows} (or a {}-wide destination for {cols} columns)", dst.len());
+        }
+        if let Some(ty) = self.codec {
+            let rb = self.row_bytes();
+            let start = self.offset + r * rb;
+            return crate::gguf::decode_into(ty, &self.map[start..start + rb], dst);
         }
         let es = self.dtype.size_in_bytes();
         let start = self.offset + r * cols * es;
