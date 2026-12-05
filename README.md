@@ -630,6 +630,48 @@ offering to install a missing CLI with its official installer.
 process (`carbon shell --model ... [serve flags]`): reasoning streams dimmed, Ctrl-C cancels a
 turn, `/think on|off|<effort>`, `/cache [kv N | moe N]`, `/reset`, `/exit`.
 
+## Dashboard
+
+`carbon dashboard` is a web dashboard for a running server. It attaches over the server's HTTP
+API (`/health`, `/v1/stats`, `/v1/requests`, `/v1/models`, `/v1/chat/completions`), so it can be
+started, stopped and upgraded without touching an engine that is already serving.
+
+```bash
+carbon dashboard                                  # engine at $CARBON_HOST or http://127.0.0.1:1919
+carbon dashboard --engine http://gpu-box:1919 --listen 0.0.0.0:8190 --token "$SECRET"
+# open http://127.0.0.1:8190 (or http://host:8190/?token=SECRET)
+```
+
+- **Overview**: decode and prefill throughput (engine-reported and measured from token counters),
+  running/waiting queue, completed requests per minute, KV cache use against capacity, host gap
+  per step, TTFT and latency, GPU utilization, power, temperature, memory and processes
+  (`nvidia-smi`), host RAM, and teacher-dataset counters. One sampler polls the engine every
+  `--interval-ms` (2 s) whatever the number of open browsers and keeps two hours of history.
+  CUDA graphs that fell back and dropped teacher samples are flagged.
+- **Requests**: the engine's request log, kept longer than the engine's 512-entry ring, with
+  TTFT / duration / per-request decode percentiles.
+- **Caches**: KV slots held by requests vs. reusable prefix cache vs. free, prefix reuse,
+  recurrent-state slots and snapshots, per-stage KV/state slots, expert-cache residency and hit
+  rate, CUDA graphs, MTP acceptance.
+- **Chat** with the served model: streamed answers and reasoning, thinking on/off/effort,
+  sampling settings, conversations saved per user. **Images** are attached, pasted or dropped
+  (downscaled in the browser); **videos** are sampled into evenly spaced frames in the browser
+  and sent as a sequence of images with their timestamps (the engine has no video input).
+- **Memory**: per-user long-term memory. Entries go into the system prompt; the model saves,
+  updates and deletes them with `memory_save` / `memory_update` / `memory_delete` tool calls,
+  and they can be edited in the dashboard.
+- **MCP**: stdio servers (started by the dashboard) and streamable-HTTP servers, configured in
+  the UI or imported from a Claude Desktop / Claude Code `{"mcpServers": ...}` block (`${VAR}`
+  expands from the dashboard's environment). Their tools are offered to the model as
+  `<server>__<tool>`; the dashboard runs the calls and feeds the results (text and images) back
+  until the model answers.
+
+State lives in `--data-dir` (default `~/.carbon/dashboard`, files mode 0600): `mcp.json`,
+`users/<user>/memory.json`, `users/<user>/chats/*.json`. The dashboard listens on loopback by
+default; any other address needs `--token`, because MCP servers run commands on the host.
+Chat requests carry `"metadata": {"source": "carbon-dashboard", "teacher_capture": false}`,
+so they can be told apart from (or kept out of) a teacher dataset.
+
 ## Supervisor and checkpoints
 
 `carbon daemon` owns one `carbon serve` child behind a loopback control plane (`/engine/start`,
@@ -741,6 +783,7 @@ carbon generate   --model DIR --prompt TEXT [--chat] [--max-tokens N] [engine fl
 carbon ctl        [--base-url URL] health | stats | requests [--since N] | cache [--kv N] [--moe N]
                   | generate PROMPT | bench
 carbon shell      [--server URL] | [--model DIR|ORG/NAME serve-flags...]   # terminal chat
+carbon dashboard  [--engine URL] [--listen 127.0.0.1:8190] [--data-dir DIR] [--token S] [--interval-ms 2000]
 carbon launch     claude|codex|opencode|openclaw|hermes|dsh [--server URL] [--dry-run] [-y]
                   [--config] [--install-only] [--force-reinstall] [-- agent args]
 carbon bench bw   [--device cuda:0] [--dtype all|bf16,fp8,nvfp4] [--model DIR] [--threshold 2]

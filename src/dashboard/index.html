@@ -1,0 +1,945 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>carbon dashboard</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f9; --surface: #ffffff; --surface-2: #f2f2f2; --ink: #191919; --ink-2: #666666;
+  --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11,11,11,0.10);
+  --s1: #257de0; --s2: #f47230; --s3: #00b894;
+  --good: #0aac23; --warning: #fbb315; --serious: #f18a59; --critical: #dc3c3d;
+  --good-text: #006c10; --accent: #257de0; --user-bubble: #e8f1fc; --code-bg: #f2f2f2;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface: #191919; --surface-2: #232323; --ink: #efefef; --ink-2: #9c9c9c;
+    --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+    --s1: #338ced; --s2: #e76624; --s3: #00a888;
+    --good-text: #53c556; --accent: #338ced; --user-bubble: #1d2a3a; --code-bg: #111111;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0b0b0b; --surface: #191919; --surface-2: #232323; --ink: #efefef; --ink-2: #9c9c9c;
+  --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+  --s1: #338ced; --s2: #e76624; --s3: #00a888;
+  --good-text: #53c556; --accent: #338ced; --user-bubble: #1d2a3a; --code-bg: #111111;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body { background: var(--page); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; display: flex; flex-direction: column; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; padding: 5px 11px; cursor: pointer; }
+button:hover { border-color: var(--ink-2); }
+button.primary { background: var(--accent); color: #fff; border-color: transparent; }
+button.danger { color: var(--critical); }
+button:disabled { opacity: .5; cursor: default; }
+input, select, textarea { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; }
+textarea { resize: vertical; }
+a { color: var(--accent); }
+code, pre, .mono { font-family: ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace; font-size: 12.5px; }
+header { display: flex; align-items: center; gap: 14px; padding: 8px 16px; background: var(--surface); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+header h1 { font-size: 15px; margin: 0; font-weight: 650; letter-spacing: .2px; }
+header .model { color: var(--ink-2); }
+header .spacer { flex: 1; }
+nav { display: flex; gap: 2px; }
+nav button { background: none; border: none; border-radius: 6px; padding: 6px 12px; color: var(--ink-2); }
+nav button.active { background: var(--surface-2); color: var(--ink); font-weight: 600; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: 999px; border: 1px solid var(--border); font-size: 12.5px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+main { flex: 1; overflow: auto; min-height: 0; }
+.view { display: none; padding: 16px; max-width: 1500px; margin: 0 auto; }
+.view.active { display: block; }
+#view-chat.active { display: flex; max-width: none; padding: 0; height: 100%; }
+.banner { padding: 8px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); margin-bottom: 12px; display: flex; gap: 8px; align-items: flex-start; }
+.banner .icon { font-weight: 700; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(165px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.tile { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+.tile .label { color: var(--ink-2); font-size: 12px; }
+.tile .value { font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; margin-top: 2px; }
+.tile .sub { color: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nums; }
+.meter { height: 6px; background: var(--surface-2); border-radius: 3px; margin-top: 6px; overflow: hidden; display: flex; gap: 2px; }
+.meter > span { display: block; height: 100%; border-radius: 3px; }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fill, minmax(440px, 1fr)); gap: 12px; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; min-width: 0; }
+.card h3 { margin: 0 0 2px; font-size: 13.5px; font-weight: 600; }
+.card .desc { color: var(--ink-2); font-size: 12px; margin-bottom: 6px; }
+.chart { position: relative; height: 170px; }
+.chart canvas { width: 100%; height: 100%; display: block; }
+.legend { display: flex; gap: 14px; font-size: 12px; color: var(--ink-2); margin-bottom: 4px; flex-wrap: wrap; }
+.legend i { display: inline-block; width: 12px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 5px; }
+.tip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; font-size: 12px; box-shadow: 0 2px 10px rgba(0,0,0,.25); white-space: nowrap; display: none; z-index: 5; font-variant-numeric: tabular-nums; }
+.toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
+.seg button { border: none; border-radius: 0; background: var(--surface); }
+.seg button.active { background: var(--surface-2); font-weight: 600; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+th { color: var(--ink-2); font-weight: 500; font-size: 12px; position: sticky; top: 0; background: var(--surface); }
+td.num, th.num { text-align: right; }
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: 3px 14px; font-size: 13px; }
+.kv > div:nth-child(odd) { color: var(--ink-2); }
+.muted { color: var(--ink-2); }
+.small { font-size: 12px; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.status-good { color: var(--good-text); }
+/* chat */
+#chat-side { width: 250px; border-right: 1px solid var(--border); background: var(--surface); display: flex; flex-direction: column; }
+#chat-side .top { padding: 10px; display: flex; gap: 6px; }
+#chat-list { flex: 1; overflow: auto; padding: 0 6px 10px; }
+.conv { padding: 7px 9px; border-radius: 6px; cursor: pointer; display: flex; gap: 6px; align-items: center; }
+.conv:hover { background: var(--surface-2); }
+.conv.active { background: var(--surface-2); font-weight: 600; }
+.conv .t { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conv .x { visibility: hidden; border: none; background: none; padding: 0 4px; color: var(--ink-2); }
+.conv:hover .x { visibility: visible; }
+#chat-main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+#messages { flex: 1; overflow: auto; padding: 18px 0; }
+.msg { max-width: 860px; margin: 0 auto 14px; padding: 0 18px; }
+.msg.user .bubble { background: var(--user-bubble); border-radius: 12px; padding: 9px 13px; margin-left: auto; width: fit-content; max-width: 85%; white-space: pre-wrap; word-wrap: break-word; }
+.msg.user .atts { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; margin-bottom: 6px; }
+.atts img { height: 72px; border-radius: 6px; border: 1px solid var(--border); }
+.atts .vid { display: flex; gap: 2px; padding: 3px; border: 1px solid var(--border); border-radius: 6px; align-items: center; }
+.atts .vid img { height: 48px; border-radius: 3px; border: none; }
+.atts .vid span { font-size: 11px; color: var(--ink-2); padding: 0 4px; }
+.assistant .content { word-wrap: break-word; }
+.assistant .content p { margin: 0 0 .6em; }
+.assistant .content pre { background: var(--code-bg); padding: 10px 12px; border-radius: 8px; overflow: auto; border: 1px solid var(--border); }
+.assistant .content code { background: var(--code-bg); padding: 1px 4px; border-radius: 4px; }
+.assistant .content pre code { background: none; padding: 0; }
+.assistant .content table { width: auto; margin: 6px 0; }
+.assistant .content td, .assistant .content th { white-space: normal; border: 1px solid var(--border); }
+.assistant .content blockquote { border-left: 3px solid var(--axis); margin: 0 0 .6em; padding-left: 10px; color: var(--ink-2); }
+details.think, details.tool { border: 1px solid var(--border); border-radius: 8px; margin: 6px 0; background: var(--surface); }
+details.think summary, details.tool summary { cursor: pointer; padding: 5px 10px; color: var(--ink-2); font-size: 12.5px; user-select: none; }
+details.think .body { padding: 2px 12px 10px; white-space: pre-wrap; color: var(--ink-2); font-size: 13px; max-height: 360px; overflow: auto; }
+details.tool .body { padding: 2px 12px 10px; }
+details.tool pre { white-space: pre-wrap; word-break: break-word; margin: 4px 0; max-height: 300px; overflow: auto; background: var(--code-bg); padding: 6px 8px; border-radius: 6px; }
+.meta { color: var(--ink-2); font-size: 11.5px; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.err { color: var(--critical); }
+#composer { border-top: 1px solid var(--border); background: var(--surface); padding: 10px 18px 12px; }
+#composer .inner { max-width: 860px; margin: 0 auto; }
+#composer textarea { width: 100%; min-height: 52px; max-height: 260px; border-radius: 10px; padding: 9px 12px; }
+#pending-atts { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+#pending-atts .att { position: relative; }
+#pending-atts .att button { position: absolute; top: -6px; right: -6px; padding: 0 6px; border-radius: 50%; font-size: 11px; }
+#chat-settings { width: 300px; border-left: 1px solid var(--border); background: var(--surface); padding: 12px; overflow: auto; display: none; }
+#chat-settings.open { display: block; }
+#chat-settings label { display: block; font-size: 12px; color: var(--ink-2); margin: 10px 0 3px; }
+#chat-settings input, #chat-settings select, #chat-settings textarea { width: 100%; }
+#chat-settings label.check { display: flex; gap: 6px; align-items: center; color: var(--ink); font-size: 13px; }
+#chat-settings label.check input { width: auto; }
+.drop { outline: 2px dashed var(--accent); outline-offset: -8px; }
+.empty { color: var(--ink-2); text-align: center; margin-top: 18vh; }
+.memory-item { display: flex; gap: 10px; align-items: flex-start; padding: 8px 0; border-bottom: 1px solid var(--border); }
+.memory-item .id { color: var(--ink-2); width: 40px; }
+.memory-item .text { flex: 1; white-space: pre-wrap; }
+.memory-item textarea { flex: 1; }
+.tag { font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--ink-2); white-space: nowrap; }
+.mcp-card { margin-bottom: 10px; }
+.tools-list { margin-top: 6px; font-size: 12.5px; }
+.tools-list > div { padding: 3px 0; border-top: 1px solid var(--border); }
+</style>
+</head>
+<body>
+<header>
+  <h1>carbon</h1>
+  <span id="engine-pill" class="pill"><span class="dot"></span><span>connecting…</span></span>
+  <span class="model" id="hdr-model"></span>
+  <nav id="nav">
+    <button data-view="overview" class="active">Overview</button>
+    <button data-view="requests">Requests</button>
+    <button data-view="cache">Caches</button>
+    <button data-view="chat">Chat</button>
+    <button data-view="memory">Memory</button>
+    <button data-view="mcp">MCP</button>
+  </nav>
+  <span class="spacer"></span>
+  <label class="row small muted">user <input id="user" size="10" list="users-dl"><datalist id="users-dl"></datalist></label>
+  <button id="theme" title="Toggle light/dark">Theme</button>
+</header>
+<main>
+<!-- ============================================================ overview -->
+<section class="view active" id="view-overview">
+  <div id="ov-banners"></div>
+  <div class="tiles" id="ov-tiles"></div>
+  <div class="toolbar">
+    <span class="muted small">Range</span>
+    <div class="seg" id="range">
+      <button data-r="300">5m</button><button data-r="900" class="active">15m</button><button data-r="3600">1h</button><button data-r="7200">2h</button>
+    </div>
+    <span class="muted small" id="ov-sampled"></span>
+  </div>
+  <div class="grid2" id="charts"></div>
+  <div class="grid2" style="margin-top:12px">
+    <div class="card"><h3>Engine</h3><div class="desc">From <span class="mono" id="eng-url"></span></div><div class="kv" id="eng-kv"></div></div>
+    <div class="card"><h3>GPUs</h3><div class="desc">nvidia-smi on the dashboard host</div><div id="gpu-box"></div></div>
+  </div>
+</section>
+<!-- ============================================================ requests -->
+<section class="view" id="view-requests">
+  <div class="tiles" id="rq-tiles"></div>
+  <div class="card">
+    <div class="row" style="justify-content:space-between"><h3>Recent requests</h3><span class="muted small" id="rq-count"></span></div>
+    <div style="max-height:70vh;overflow:auto">
+      <table><thead><tr><th>time (UTC)</th><th>endpoint</th><th>status</th><th class="num">prompt</th><th class="num">cached</th><th class="num">output</th><th class="num">TTFT</th><th class="num">duration</th><th class="num">tok/s</th><th>stream</th><th>error</th></tr></thead><tbody id="rq-body"></tbody></table>
+    </div>
+  </div>
+</section>
+<!-- ============================================================ caches -->
+<section class="view" id="view-cache">
+  <div class="tiles" id="cache-tiles"></div>
+  <div class="grid2">
+    <div class="card"><h3>KV cache</h3><div class="desc">Token slots held by running requests, by the prefix cache (reusable, evictable), and free</div><div id="kv-break"></div></div>
+    <div class="card"><h3>Prefix reuse</h3><div class="desc">Prompt tokens served from the radix cache</div><div id="prefix-box"></div></div>
+  </div>
+  <div class="card" style="margin-top:12px"><h3>Pipeline stages</h3><div class="desc">Layers, devices, KV / recurrent-state slots, expert cache and CUDA graphs per stage</div><div style="overflow:auto"><table id="stages"></table></div></div>
+  <div class="grid2" style="margin-top:12px" id="cache-charts"></div>
+</section>
+<!-- ============================================================ chat -->
+<section class="view" id="view-chat">
+  <aside id="chat-side">
+    <div class="top"><button class="primary" id="new-chat" style="flex:1">+ New chat</button></div>
+    <div id="chat-list"></div>
+  </aside>
+  <div id="chat-main">
+    <div id="messages"><div class="empty" id="chat-empty"><div style="font-size:18px;font-weight:600;color:var(--ink)">Chat with the served model</div><div>Images, videos (sampled into frames), long-term memory and MCP tools.<br>Drop or paste files into the window.</div></div></div>
+    <div id="composer"><div class="inner">
+      <div id="teacher-note" class="banner small" style="display:none"></div>
+      <div id="pending-atts"></div>
+      <textarea id="input" placeholder="Message the model… (Enter to send, Shift+Enter for a new line)"></textarea>
+      <div class="row" style="margin-top:6px">
+        <button id="attach" title="Attach images or videos">📎 Attach</button>
+        <input type="file" id="file" accept="image/*,video/*" multiple hidden>
+        <span class="muted small" id="chat-status"></span>
+        <span style="flex:1"></span>
+        <button id="toggle-settings">⚙ Settings</button>
+        <button id="stop" style="display:none">■ Stop</button>
+        <button id="send" class="primary">Send</button>
+      </div>
+    </div></div>
+  </div>
+  <aside id="chat-settings">
+    <h3 style="margin:0">Chat settings</h3>
+    <label>System prompt</label><textarea id="set-system" rows="5" placeholder="You are a helpful assistant."></textarea>
+    <label>Thinking</label><select id="set-thinking"><option value="default">model default</option></select>
+    <label>Max output tokens</label><input id="set-max" type="number" min="1" placeholder="engine default">
+    <label>Temperature</label><input id="set-temp" type="number" step="0.05" min="0" placeholder="model default">
+    <label>Top-p</label><input id="set-topp" type="number" step="0.01" min="0" max="1" placeholder="model default">
+    <label>Top-k</label><input id="set-topk" type="number" min="0" placeholder="model default">
+    <label class="check"><input type="checkbox" id="set-memory" checked> Long-term memory</label>
+    <label class="check"><input type="checkbox" id="set-mcp" checked> MCP tools</label>
+    <label>Max model calls per turn</label><input id="set-steps" type="number" min="1" max="50" value="10">
+    <label>Tool output kept (characters)</label><input id="set-toolchars" type="number" min="500" value="12000">
+    <label>Video: frames per video</label><input id="set-frames" type="number" min="1" max="64" value="8">
+    <label>Video: frame width (px)</label><input id="set-framew" type="number" min="128" max="1920" value="512">
+    <label>Image: longest side (px)</label><input id="set-imgmax" type="number" min="128" max="4096" value="1280">
+    <p class="muted small" id="ctx-note"></p>
+  </aside>
+</section>
+<!-- ============================================================ memory -->
+<section class="view" id="view-memory">
+  <div class="card" style="max-width:900px">
+    <div class="row" style="justify-content:space-between"><h3>Long-term memory for <span id="mem-user"></span></h3><span class="muted small" id="mem-count"></span></div>
+    <div class="desc">Added to the system prompt of every chat for this user. The model saves and edits entries with its memory tools; you can too.</div>
+    <div class="row" style="margin:8px 0 4px"><input id="mem-new" style="flex:1" placeholder="Something the model should always know about you…"><button class="primary" id="mem-add">Add</button></div>
+    <div id="mem-list"></div>
+  </div>
+</section>
+<!-- ============================================================ mcp -->
+<section class="view" id="view-mcp">
+  <div class="grid2" style="align-items:start">
+    <div><div class="row" style="justify-content:space-between;margin-bottom:8px"><h3 style="margin:0">MCP servers</h3><span class="muted small mono" id="mcp-path"></span></div><div id="mcp-list"></div></div>
+    <div class="card">
+      <h3>Add a server</h3>
+      <div class="desc">Stdio (a command the dashboard starts) or streamable HTTP. <span class="mono">${VAR}</span> expands from the dashboard's environment.</div>
+      <div class="row" style="margin:6px 0"><input id="mcp-name" placeholder="name (e.g. filesystem)" style="flex:1"><div class="seg" id="mcp-kind"><button data-k="stdio" class="active">stdio</button><button data-k="http">HTTP</button></div></div>
+      <div id="mcp-stdio">
+        <input id="mcp-cmd" placeholder="command (e.g. npx)" style="width:100%;margin-bottom:6px">
+        <input id="mcp-args" placeholder='arguments, space separated or a JSON array (e.g. -y @modelcontextprotocol/server-filesystem /home)' style="width:100%;margin-bottom:6px">
+        <textarea id="mcp-env" rows="2" placeholder='environment as JSON, e.g. {"API_KEY": "${MY_KEY}"}' style="width:100%"></textarea>
+      </div>
+      <div id="mcp-http" style="display:none">
+        <input id="mcp-url" placeholder="https://example.com/mcp" style="width:100%;margin-bottom:6px">
+        <textarea id="mcp-headers" rows="2" placeholder='headers as JSON, e.g. {"Authorization": "Bearer ${TOKEN}"}' style="width:100%"></textarea>
+      </div>
+      <div class="row" style="margin-top:8px"><button class="primary" id="mcp-add">Add and connect</button><span class="small muted" id="mcp-add-status"></span></div>
+      <h3 style="margin-top:16px">Import JSON</h3>
+      <div class="desc">Paste a <span class="mono">{"mcpServers": {...}}</span> block from Claude Desktop, Claude Code or Cursor.</div>
+      <textarea id="mcp-json" rows="5" style="width:100%" placeholder='{"mcpServers": {"fetch": {"command": "uvx", "args": ["mcp-server-fetch"]}}}'></textarea>
+      <div class="row" style="margin-top:6px"><button id="mcp-import">Import</button></div>
+    </div>
+  </div>
+</section>
+</main>
+
+<script>
+"use strict";
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const fmt = (n, d = 0) => n == null || isNaN(n) ? "–" : Number(n).toLocaleString(undefined, {maximumFractionDigits: d, minimumFractionDigits: d});
+const fmtBytes = b => { if (b == null) return "–"; const u = ["B", "KiB", "MiB", "GiB", "TiB"]; let i = 0; while (b >= 1024 && i < 4) { b /= 1024; i++; } return b.toFixed(i ? 1 : 0) + " " + u[i]; };
+const fmtMs = ms => ms == null ? "–" : ms < 1000 ? fmt(ms) + " ms" : ms < 60000 ? fmt(ms / 1000, 1) + " s" : fmt(ms / 60000, 1) + " min";
+const fmtDur = s => { s = Math.floor(s || 0); const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60); return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m ${s % 60}s`; };
+const fmtAxis = v => v >= 1e9 ? fmt(v / 1e9, 1) + "G" : v >= 1e6 ? fmt(v / 1e6, 1) + "M" : v >= 1e4 ? fmt(v / 1e3, 0) + "k" : v >= 1000 ? fmt(v / 1e3, 1) + "k" : fmt(v, v < 10 && v % 1 ? 1 : 0);
+async function api(path, opts = {}) {
+  const r = await fetch(path, {headers: {"Content-Type": "application/json"}, ...opts, body: opts.body && typeof opts.body !== "string" ? JSON.stringify(opts.body) : opts.body});
+  const t = await r.text(); let v; try { v = JSON.parse(t); } catch { v = t; }
+  if (!r.ok) throw new Error(v?.error?.message || t || r.statusText);
+  return v;
+}
+const U = () => encodeURIComponent(S.user);
+
+// ------------------------------------------------------------------ state
+const S = {
+  ov: null, history: [], lastT: 0, range: 900,
+  requests: [], reqCursor: 0,
+  user: localStorage.getItem("carbon.user") || "default",
+  view: location.hash.slice(1).split("/")[0] || localStorage.getItem("carbon.view") || "overview",
+};
+$("#user").value = S.user;
+$("#user").addEventListener("change", () => {
+  const u = $("#user").value.trim();
+  if (!/^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$/.test(u)) { alert("User names use letters, digits, '-', '_' and '.'"); $("#user").value = S.user; return; }
+  if (Chat.busy) { alert("Wait for the current answer to finish."); $("#user").value = S.user; return; }
+  S.user = u; localStorage.setItem("carbon.user", u); Chat.current = null; Chat.loadList(); Chat.render(); Mem.load();
+});
+{ const t = localStorage.getItem("carbon.theme"); if (t) document.documentElement.dataset.theme = t; }
+$("#theme").onclick = () => {
+  const dark = matchMedia("(prefers-color-scheme: dark)").matches;
+  const cur = document.documentElement.dataset.theme || (dark ? "dark" : "light");
+  const next = cur === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = next; localStorage.setItem("carbon.theme", next); redrawCharts();
+};
+function show(view) {
+  if (!$("#view-" + view)) view = "overview";
+  S.view = view; localStorage.setItem("carbon.view", view);
+  if (location.hash.slice(1).split("/")[0] !== view) history.replaceState(null, "", "#" + view);
+  $$("#nav button").forEach(b => b.classList.toggle("active", b.dataset.view === view));
+  $$(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + view));
+  if (view === "memory") Mem.load();
+  if (view === "mcp") Mcp.load();
+  if (view === "requests") renderRequests();
+  if (view === "chat") { Chat.loadList(); setTimeout(() => $("#input").focus(), 0); }
+  redrawCharts();
+}
+$$("#nav button").forEach(b => b.onclick = () => show(b.dataset.view));
+window.addEventListener("hashchange", () => { const [v, id] = location.hash.slice(1).split("/"); if (v && v !== S.view) show(v); if (v === "chat" && id && Chat.current?.id !== id) Chat.open(id); });
+
+// ------------------------------------------------------------------ charts
+// Canvas line charts: one y-axis per chart, 2px lines, recessive grid, crosshair + tooltip.
+const charts = [];
+function makeChart(container, {title, desc, series, unit = "", digits = 0, yMax = null, refKey = null, refLabel = null, pct = false, bytes = false}) {
+  const card = document.createElement("div"); card.className = "card";
+  card.innerHTML = `<h3>${esc(title)}</h3><div class="desc">${esc(desc || "")}</div>` +
+    (series.length > 1 ? `<div class="legend">${series.map(s => `<span><i style="background:var(${s.color})"></i>${esc(s.name)}</span>`).join("")}</div>` : "") +
+    `<div class="chart"><canvas role="img" aria-label="${esc(title)}"></canvas><div class="tip"></div></div>`;
+  container.appendChild(card);
+  const c = {card, canvas: $("canvas", card), tip: $(".tip", card), series, unit, digits, yMax, refKey, refLabel, pct, bytes, hover: null};
+  c.canvas.addEventListener("mousemove", e => { const r = c.canvas.getBoundingClientRect(); c.hover = e.clientX - r.left; drawChart(c); });
+  c.canvas.addEventListener("mouseleave", () => { c.hover = null; c.tip.style.display = "none"; drawChart(c); });
+  charts.push(c);
+  return c;
+}
+function niceMax(v) { if (!(v > 0)) return 1; const p = Math.pow(10, Math.floor(Math.log10(v))); for (const m of [1, 2, 4, 8, 10]) if (m * p >= v * 0.999) return m * p; return 10 * p; }
+function fmtVal(c, v) { if (v == null || !isFinite(v)) return "–"; if (c.pct) return fmt(v * 100, 1) + "%"; if (c.bytes) return fmtBytes(v); return fmt(v, c.digits) + (c.unit ? " " + c.unit : ""); }
+function drawChart(c) {
+  if (!c.card.offsetParent) return;
+  const cv = c.canvas, dpr = window.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  if (!W || !H) return;
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+  const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
+  const now = Date.now() / 1000, t0 = now - S.range;
+  const pts = S.history.filter(p => p.t >= t0);
+  const L = 50, R = 8, T = 8, B = 20, pw = W - L - R, ph = H - T - B;
+  let max = 0;
+  for (const p of pts) for (const s of c.series) { const v = s.get(p); if (v != null && isFinite(v)) max = Math.max(max, v); }
+  let ref = null;
+  if (c.refKey) for (const p of pts) if (p[c.refKey] != null) ref = p[c.refKey];
+  if (ref) max = Math.max(max, ref);
+  max = c.yMax ?? niceMax(max * 1.08);
+  const X = t => L + (t - t0) / S.range * pw, Y = v => T + ph - v / max * ph;
+  g.font = "11px system-ui, sans-serif"; g.fillStyle = css("--ink-2"); g.strokeStyle = css("--grid"); g.lineWidth = 1;
+  g.textAlign = "right"; g.textBaseline = "middle";
+  for (let i = 0; i <= 4; i++) {
+    const v = max * i / 4, y = Math.round(Y(v)) + .5;
+    if (i) { g.beginPath(); g.moveTo(L, y); g.lineTo(W - R, y); g.stroke(); }
+    g.fillText(c.pct ? fmt(v * 100) + "%" : c.bytes ? fmtBytes(v).replace(".0 ", " ") : fmtAxis(v), L - 6, y);
+  }
+  g.strokeStyle = css("--axis"); g.beginPath(); g.moveTo(L, T + ph + .5); g.lineTo(W - R, T + ph + .5); g.stroke();
+  g.textAlign = "center"; g.textBaseline = "top";
+  const step = S.range <= 300 ? 60 : S.range <= 900 ? 180 : S.range <= 3600 ? 600 : 1200;
+  for (let t = Math.ceil(t0 / step) * step; t <= now; t += step) {
+    const x = X(t); if (x < L + 16 || x > W - R - 16) continue;
+    g.fillText(new Date(t * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}), x, T + ph + 5);
+  }
+  if (ref) {
+    g.setLineDash([4, 4]); g.strokeStyle = css("--axis"); const y = Math.round(Y(ref)) + .5;
+    g.beginPath(); g.moveTo(L, y); g.lineTo(W - R, y); g.stroke(); g.setLineDash([]);
+    g.textAlign = "left"; g.textBaseline = "top"; g.fillStyle = css("--ink-2"); g.fillText(`${c.refLabel || "capacity"} ${fmtAxis(ref)}`, L + 4, y + 3);
+  }
+  const gapS = 3 * (S.ov?.interval_ms || 2000) / 1000;
+  g.lineWidth = 2; g.lineJoin = "round"; g.lineCap = "round";
+  for (const s of c.series) {
+    g.strokeStyle = css(s.color); g.beginPath(); let pen = false, lastT = null;
+    for (const p of pts) {
+      const v = s.get(p);
+      if (v == null || !isFinite(v)) { pen = false; continue; }
+      if (lastT != null && p.t - lastT > gapS) pen = false; // a hole in the samples
+      const x = X(p.t), y = Y(Math.min(v, max));
+      pen ? g.lineTo(x, y) : g.moveTo(x, y); pen = true; lastT = p.t;
+    }
+    g.stroke();
+  }
+  if (c.hover != null && pts.length) {
+    const th = t0 + (c.hover - L) / pw * S.range;
+    let best = null; for (const p of pts) if (!best || Math.abs(p.t - th) < Math.abs(best.t - th)) best = p;
+    const x = X(best.t);
+    g.strokeStyle = css("--axis"); g.lineWidth = 1; g.beginPath(); g.moveTo(Math.round(x) + .5, T); g.lineTo(Math.round(x) + .5, T + ph); g.stroke();
+    for (const s of c.series) { const v = s.get(best); if (v == null || !isFinite(v)) continue;
+      g.fillStyle = css(s.color); g.strokeStyle = css("--surface"); g.lineWidth = 2; g.beginPath(); g.arc(x, Y(Math.min(v, max)), 4, 0, 7); g.fill(); g.stroke(); }
+    c.tip.innerHTML = `<div class="muted">${new Date(best.t * 1000).toLocaleTimeString()}</div>` + c.series.map(s =>
+      `<div><i style="display:inline-block;width:8px;height:8px;border-radius:50%;background:var(${s.color});margin-right:5px"></i>${esc(s.name)}: <b>${fmtVal(c, s.get(best))}</b></div>`).join("");
+    c.tip.style.display = "block";
+    const tw = c.tip.offsetWidth; c.tip.style.left = (x + 12 + tw > W ? x - tw - 12 : x + 12) + "px"; c.tip.style.top = "4px";
+  }
+  if (!pts.length) { g.fillStyle = css("--ink-2"); g.textAlign = "center"; g.textBaseline = "middle"; g.fillText("waiting for samples…", L + pw / 2, T + ph / 2); }
+  else if (!pts.some(p => c.series.some(s => s.get(p) != null))) { g.fillStyle = css("--ink-2"); g.textAlign = "center"; g.textBaseline = "middle"; g.fillText("no data from this engine yet", L + pw / 2, T + ph / 2); }
+}
+function redrawCharts() { requestAnimationFrame(() => charts.forEach(drawChart)); }
+window.addEventListener("resize", redrawCharts);
+$$("#range button").forEach(b => b.onclick = () => { S.range = +b.dataset.r; $$("#range button").forEach(x => x.classList.toggle("active", x === b)); redrawCharts(); });
+
+const C = $("#charts");
+makeChart(C, {title: "Decode throughput", desc: "Tokens per second across all running requests", unit: "tok/s", digits: 1,
+  series: [{name: "engine decode rate", color: "--s1", get: p => p.decode_tps}, {name: "tokens generated (measured)", color: "--s2", get: p => p.gen_tps}]});
+makeChart(C, {title: "Scheduler queue", desc: "Requests in the running batch and waiting for admission",
+  series: [{name: "running", color: "--s1", get: p => p.running}, {name: "waiting", color: "--s2", get: p => p.waiting}]});
+makeChart(C, {title: "Prefill throughput", desc: "Prompt tokens processed per second", unit: "tok/s", digits: 1,
+  series: [{name: "engine prefill rate", color: "--s1", get: p => p.prefill_tps}, {name: "prompt tokens (measured)", color: "--s2", get: p => p.prompt_tps}]});
+makeChart(C, {title: "KV cache in use", desc: "Token slots taken (running requests + prefix cache); dashed line is capacity", unit: "tokens", refKey: "kv_capacity",
+  series: [{name: "used", color: "--s1", get: p => p.kv_used}]});
+makeChart(C, {title: "GPU utilization", desc: "GPU 0, from nvidia-smi", unit: "%", yMax: 100, series: [{name: "utilization", color: "--s1", get: p => p.gpu_util}]});
+makeChart(C, {title: "GPU power", desc: "GPU 0 board power draw", unit: "W", series: [{name: "power", color: "--s1", get: p => p.gpu_power}]});
+makeChart(C, {title: "Completed requests", desc: "Finished per minute (trailing 60 s)", unit: "req/min", digits: 1, series: [{name: "completed", color: "--s1", get: p => p.req_per_min}]});
+makeChart(C, {title: "Host gap per step", desc: "CPU time between GPU decode steps (lower is better)", unit: "µs", digits: 1, series: [{name: "host gap", color: "--s1", get: p => p.host_gap_us}]});
+const CC = $("#cache-charts");
+makeChart(CC, {title: "Prefix-cached tokens", desc: "Tokens kept in the radix tree for reuse", unit: "tokens", series: [{name: "cached", color: "--s1", get: p => p.prefix_cached}]});
+makeChart(CC, {title: "Recurrent-state slots in use", desc: "Hybrid models: per-request state plus prefix snapshots", series: [{name: "slots", color: "--s1", get: p => p.state_used}]});
+makeChart(CC, {title: "MTP draft acceptance", desc: "Share of drafted tokens accepted (with --mtp)", pct: true, yMax: 1, series: [{name: "accepted", color: "--s1", get: p => p.mtp_accept}]});
+makeChart(CC, {title: "Expert cache hit rate", desc: "Offloaded MoE experts found on the GPU", pct: true, yMax: 1, series: [{name: "hit rate", color: "--s1", get: p => p.expert_hit}]});
+makeChart(CC, {title: "GPU memory", desc: "GPU 0 memory in use", unit: "MiB", series: [{name: "used", color: "--s1", get: p => p.gpu_mem}]});
+makeChart(CC, {title: "Host memory available", desc: "MemAvailable on the dashboard host", bytes: true, series: [{name: "available", color: "--s1", get: p => p.host_avail}]});
+
+// ------------------------------------------------------------------ overview
+function tile(label, value, sub = "", meter = null) {
+  const m = meter ? `<div class="meter">${meter.map(([f, col]) => `<span style="width:${Math.max(0, Math.min(100, f * 100))}%;background:var(${col})"></span>`).join("")}</div>` : "";
+  return `<div class="tile"><div class="label">${esc(label)}</div><div class="value">${value}</div><div class="sub">${sub}</div>${m}</div>`;
+}
+// fill level -> meter color; status colors only past the warning thresholds
+const level = f => f >= .95 ? "--critical" : f >= .85 ? "--serious" : "--s1";
+function renderOverview() {
+  const o = S.ov; if (!o) return;
+  const st = o.stats || {}, sc = st.scheduler || {}, h = o.health || {}, eng = st.engine || h.engine || {};
+  const state = !o.ok ? ["--critical", "✕ unreachable"] : h.maintenance && h.maintenance !== "serving" ? ["--warning", "! " + h.maintenance] : ["--good", "✓ serving"];
+  $("#engine-pill").innerHTML = `<span class="dot" style="background:var(${state[0]})"></span><span>${esc(state[1])}</span>`;
+  $("#hdr-model").textContent = st.model?.id ? `${st.model.id} · up ${fmtDur(st.uptime_s)}` : "";
+  const ban = [];
+  if (!o.ok) ban.push(`<div class="banner"><span class="icon err">✕</span><div><b>Engine unreachable.</b> ${esc(o.error || "")}</div></div>`);
+  for (const s of sc.stages || []) if (s.cuda_graphs_disabled) ban.push(`<div class="banner"><span class="icon" style="color:var(--serious)">!</span><div><b>CUDA graphs disabled</b> on stage ${esc(s.name)}: ${esc(s.cuda_graphs_disabled)}. Decode runs on the slow path.</div></div>`);
+  if (sc.teacher_dropped) ban.push(`<div class="banner"><span class="icon" style="color:var(--warning)">!</span><div><b>${fmt(sc.teacher_dropped)} teacher samples dropped</b>: the dataset writer fell behind the disk.</div></div>`);
+  $("#ov-banners").innerHTML = ban.join("");
+  const kvCap = sc.kv_capacity || 0, kvUsed = kvCap - (sc.kv_free || 0), kvF = kvCap ? kvUsed / kvCap : 0;
+  const kvEvict = Math.min(kvUsed, sc.prefix_evictable_tokens || 0), kvHeld = kvUsed - kvEvict;
+  const g = (o.gpus || [])[0], rq = st.requests || {};
+  const tiles = [
+    tile("Decode", fmt(st.throughput?.decode_tps, 1), "tok/s, all requests"),
+    tile("Prefill", fmt(st.throughput?.prefill_tps, 1), "tok/s"),
+    tile("Running / waiting", `${fmt(sc.running)} <span class="muted" style="font-size:16px">/ ${fmt(sc.waiting)}</span>`, `${fmt(rq.active)} in flight over HTTP`),
+    tile("Completed", fmt(rq.completed), `${fmt(sc.total_requests)} admitted`),
+    tile("TTFT (mean)", fmtMs(rq.ttft_mean_ms), `p95 latency ${fmtMs(rq.p95_ms)}`),
+    tile("Tokens generated", fmtAxis(sc.total_generated_tokens || 0), `${fmtAxis(sc.total_prompt_tokens || 0)} prompt tokens`),
+    tile("KV cache", fmt(kvF * 100, 1) + "%", `${fmt(kvHeld)} held by requests · ${fmt(kvEvict)} reusable prefix · ${fmt(kvCap)} total`, [[kvHeld / Math.max(1, kvCap), level(kvHeld / Math.max(1, kvCap))], [kvEvict / Math.max(1, kvCap), "--s3"]]),
+  ];
+  if (st.mamba) { const f = st.mamba.used_slots / Math.max(1, st.mamba.total_slots); tiles.push(tile("State slots", `${st.mamba.used_slots} / ${st.mamba.total_slots}`, "recurrent state + snapshots", [[f, level(f)]])); }
+  if (sc.mtp_drafts) tiles.push(tile("MTP acceptance", fmt(100 * sc.mtp_accepted / sc.mtp_drafts, 1) + "%", `${fmtAxis(sc.mtp_accepted)} / ${fmtAxis(sc.mtp_drafts)} drafts`));
+  if (g) {
+    const mf = g.memory_used / g.memory_total;
+    tiles.push(tile("GPU", fmt(g.utilization_gpu) + "%", `${fmt(g.temperature_gpu)} °C · ${fmt(g.power_draw)} / ${fmt(g.power_limit)} W`, [[g.utilization_gpu / 100, "--s1"]]));
+    tiles.push(tile("VRAM", fmt(g.memory_used / 1024, 1) + " GiB", `of ${fmt(g.memory_total / 1024, 1)} GiB`, [[mf, level(mf)]]));
+  }
+  const hm = o.host?.mem;
+  if (hm?.MemTotal) { const f = 1 - hm.MemAvailable / hm.MemTotal; tiles.push(tile("Host RAM", fmtBytes(hm.MemTotal - hm.MemAvailable), `of ${fmtBytes(hm.MemTotal)} · load ${(o.host.load || []).map(x => x.toFixed(1)).join(" ")}`, [[f, level(f)]])); }
+  if (eng.teacher_capture) tiles.push(tile("Teacher dataset", fmtAxis(sc.teacher_samples || 0), `samples · ${fmtAxis(sc.teacher_tokens || 0)} tokens · ${fmt(sc.teacher_dropped || 0)} dropped`));
+  $("#ov-tiles").innerHTML = tiles.join("");
+  $("#ov-sampled").textContent = o.last_ok ? `sampled every ${o.interval_ms / 1000}s · last ${new Date(o.last_ok * 1000).toLocaleTimeString()}` : "";
+  $("#eng-url").textContent = o.engine_url;
+  const m = st.model || {};
+  const kv = [
+    ["Model", m.id], ["Architecture", eng.model_type], ["Layers", eng.num_layers], ["Attention", m.attn], ["MoE", m.moe == null ? null : m.moe ? "yes" : "no"],
+    ["Context", m.ctx && fmt(m.ctx) + " tokens"], ["KV capacity", eng.kv_tokens && fmt(eng.kv_tokens) + " tokens"], ["Vocabulary", eng.vocab_size && fmt(eng.vocab_size)],
+    ["Input", (m.input_modalities || []).join(", ")], ["Sampling defaults", m.sampling ? Object.entries(m.sampling).map(([k, v]) => `${k} ${+Number(v).toFixed(3)}`).join(", ") : null],
+    ["Reasoning efforts", (o.models?.data?.[0]?.supported_reasoning_efforts || []).join(", ")],
+    ["Teacher capture", eng.teacher_capture == null ? null : eng.teacher_capture ? "on" : "off"], ["Version", h.version], ["Instance", st.instance_id],
+  ];
+  $("#eng-kv").innerHTML = kv.map(([k, v]) => `<div>${esc(k)}</div><div>${esc(v || "–")}</div>`).join("") +
+    `<div>Topology</div><div>${(eng.topology || []).map(esc).join("<br>") || "–"}</div>`;
+  $("#gpu-box").innerHTML = (o.gpus || []).map(g => `
+    <div style="margin-bottom:10px"><b>${esc(g.index)} · ${esc(g.name)}</b> <span class="muted small">${esc(g.pstate)} · PCIe gen ${esc(g.pcie_link_gen_current)} x${esc(g.pcie_link_width_current)}</span>
+    <div class="kv small" style="margin-top:4px">
+      <div>Utilization</div><div>${fmt(g.utilization_gpu)}% compute · ${fmt(g.utilization_memory)}% memory bus</div>
+      <div>Memory</div><div>${fmt(g.memory_used)} / ${fmt(g.memory_total)} MiB</div>
+      <div>Temperature / fan</div><div>${fmt(g.temperature_gpu)} °C · fan ${g.fan_speed == null ? "–" : fmt(g.fan_speed) + "%"}</div>
+      <div>Power</div><div>${fmt(g.power_draw, 1)} / ${fmt(g.power_limit)} W</div>
+      <div>Clocks</div><div>SM ${fmt(g.clocks_sm)} MHz · memory ${fmt(g.clocks_mem)} MHz</div>
+      <div>Processes</div><div>${(g.processes || []).map(p => `${esc(String(p.name).split("/").pop())} <span class="muted">(pid ${esc(p.pid)}, ${fmt(p.used_mib)} MiB)</span>`).join("<br>") || "–"}</div>
+    </div></div>`).join("") || `<div class="muted">nvidia-smi not available</div>`;
+  renderCache();
+  Chat.updateEngineInfo();
+}
+function renderCache() {
+  const st = S.ov?.stats || {}, sc = st.scheduler || {};
+  const cap = sc.kv_capacity || 0, free = sc.kv_free || 0, cached = sc.prefix_cached_tokens || 0, evict = sc.prefix_evictable_tokens || 0;
+  const held = Math.max(0, cap - free - evict);
+  const reuse = sc.total_prompt_tokens ? sc.total_cached_tokens / sc.total_prompt_tokens : 0;
+  const tiles = [
+    tile("KV capacity", fmt(cap), `tokens · page size ${st.kv?.page_size ?? "–"}`),
+    tile("KV free", fmt(free), cap ? fmt(100 * free / cap, 1) + "% of capacity" : ""),
+    tile("Prefix cached", fmt(cached), `${fmt(evict)} evictable`),
+    tile("Prefix snapshots", fmt(sc.prefix_snapshots), "recurrent-state checkpoints"),
+    tile("Prompt tokens reused", fmt(sc.total_cached_tokens), sc.total_prompt_tokens ? fmt(reuse * 100, 1) + "% of all prompt tokens" : ""),
+  ];
+  if (st.mamba) tiles.push(tile("State slots", `${st.mamba.used_slots} / ${st.mamba.total_slots}`, "used / total"));
+  if (st.swa) tiles.push(tile("Sliding-window KV", `${fmt(st.swa.used_pages)} / ${fmt(st.swa.total_pages)}`, "pages"));
+  $("#cache-tiles").innerHTML = tiles.join("");
+  const segs = [{n: held, col: "--s1", lab: "running requests"}, {n: evict, col: "--s3", lab: "prefix cache (evictable)"}, {n: free, col: "--surface-2", lab: "free"}];
+  $("#kv-break").innerHTML = cap ? `<div class="meter" style="height:18px">${segs.map(s => `<span title="${esc(s.lab)}: ${fmt(s.n)}" style="width:${100 * s.n / cap}%;background:var(${s.col})"></span>`).join("")}</div>
+    <div class="legend" style="margin-top:8px">${segs.map(s => `<span><i style="background:var(${s.col});height:8px;width:8px;border-radius:2px;${s.col === "--surface-2" ? "outline:1px solid var(--axis)" : ""}"></i>${esc(s.lab)} <b style="color:var(--ink)">${fmt(s.n)}</b> (${fmt(100 * s.n / cap, 1)}%)</span>`).join("")}</div>` : `<div class="muted">–</div>`;
+  $("#prefix-box").innerHTML = `<div class="kv"><div>Prompt tokens</div><div>${fmt(sc.total_prompt_tokens)}</div><div>Served from cache</div><div>${fmt(sc.total_cached_tokens)} (${fmt(reuse * 100, 1)}%)</div><div>Cached now</div><div>${fmt(cached)} tokens</div><div>Snapshots</div><div>${fmt(sc.prefix_snapshots)}</div></div><div class="meter" style="height:10px;margin-top:10px"><span style="width:${reuse * 100}%;background:var(--s1)"></span></div>`;
+  $("#stages").innerHTML = `<thead><tr><th>stage</th><th>layers</th><th>devices</th><th class="num">KV slots</th><th class="num">state slots</th><th>MoE</th><th class="num">experts resident</th><th class="num">hit rate</th><th class="num">copied</th><th class="num">CUDA graphs</th></tr></thead><tbody>` +
+    (sc.stages || []).map(s => { const e = s.experts; const hr = e && (e.hits + e.misses) ? e.hits / (e.hits + e.misses) : null;
+      return `<tr><td>${esc(s.name)}</td><td>${esc((s.layers || []).join("–"))}</td><td>${esc((s.devices || []).join(", "))}</td><td class="num">${fmt(s.kv_slots)}</td><td class="num">${fmt(s.state_slots)}</td><td>${esc(s.moe_strategy || "–")}</td><td class="num">${e ? `${fmt(e.resident)} / ${fmt(e.capacity)}` : "–"}</td><td class="num">${hr == null ? "–" : fmt(hr * 100, 1) + "%"}</td><td class="num">${e ? fmtBytes(e.bytes_copied) : "–"}</td><td class="num">${s.cuda_graphs_disabled ? `<span class="err">✕ ${esc(s.cuda_graphs_disabled)}</span>` : fmt(s.cuda_graphs)}</td></tr>`; }).join("") + "</tbody>";
+}
+
+// ------------------------------------------------------------------ requests
+function renderRequests() {
+  if (S.view !== "requests") return;
+  const rs = S.requests, done = rs.filter(r => r.status < 400);
+  const pct = (arr, q) => { if (!arr.length) return null; const a = [...arr].sort((x, y) => x - y); return a[Math.min(a.length - 1, Math.floor(q * a.length))]; };
+  const ttft = done.map(r => r.ttft_ms).filter(x => x != null), dur = done.map(r => r.duration_ms);
+  const tps = done.filter(r => r.completion_tokens > 1 && r.duration_ms > (r.ttft_ms || 0)).map(r => (r.completion_tokens - 1) / ((r.duration_ms - (r.ttft_ms || 0)) / 1000));
+  const errs = rs.length - done.length;
+  $("#rq-tiles").innerHTML = [
+    tile("Requests seen", fmt(rs.length), `${errs} errors`),
+    tile("TTFT p50", fmtMs(pct(ttft, .5)), `p95 ${fmtMs(pct(ttft, .95))}`),
+    tile("Duration p50", fmtMs(pct(dur, .5)), `p95 ${fmtMs(pct(dur, .95))}`),
+    tile("Per-request decode p50", fmt(pct(tps, .5), 1) + " tok/s", `p10 ${fmt(pct(tps, .1), 1)} · p90 ${fmt(pct(tps, .9), 1)}`),
+    tile("Mean output", fmt(done.reduce((a, r) => a + (r.completion_tokens || 0), 0) / Math.max(1, done.length)), "tokens per request"),
+    tile("Mean prompt", fmt(done.reduce((a, r) => a + (r.prompt_tokens || 0), 0) / Math.max(1, done.length)), "tokens per request"),
+  ].join("");
+  $("#rq-count").textContent = `newest ${Math.min(rs.length, 300)} of ${rs.length} kept by the dashboard`;
+  $("#rq-body").innerHTML = rs.slice(-300).reverse().map(r => {
+    const d = r.duration_ms - (r.ttft_ms || 0), t = r.completion_tokens > 1 && d > 0 ? (r.completion_tokens - 1) / (d / 1000) : null;
+    return `<tr><td>${esc((r.ts || "").replace("T", " ").replace("Z", ""))}</td><td class="mono">${esc(r.method)} ${esc(r.path)}</td><td>${r.status >= 400 ? `<span class="err">✕ ${r.status}</span>` : `<span class="status-good">✓ ${r.status}</span>`}</td><td class="num">${fmt(r.prompt_tokens)}</td><td class="num">${fmt(r.cached_tokens)}</td><td class="num">${fmt(r.completion_tokens)}</td><td class="num">${fmtMs(r.ttft_ms)}</td><td class="num">${fmtMs(r.duration_ms)}</td><td class="num">${fmt(t, 1)}</td><td>${r.stream ? "yes" : "no"}</td><td class="err">${esc(r.error || "")}</td></tr>`;
+  }).join("");
+}
+
+// ------------------------------------------------------------------ polling
+async function poll() {
+  try {
+    const [ov, hist, rq] = await Promise.all([api("/api/overview"), api(`/api/history?since=${S.lastT}`), api(`/api/requests?since=${S.reqCursor}`)]);
+    S.ov = ov;
+    if (hist.points.length) { S.history.push(...hist.points); S.lastT = hist.points[hist.points.length - 1].t; if (S.history.length > 4000) S.history.splice(0, S.history.length - 4000); }
+    if (rq.requests.length) { S.requests.push(...rq.requests); if (S.requests.length > 5000) S.requests.splice(0, S.requests.length - 5000); }
+    S.reqCursor = rq.next_cursor;
+    renderOverview(); renderRequests(); redrawCharts();
+  } catch (e) {
+    $("#engine-pill").innerHTML = `<span class="dot" style="background:var(--critical)"></span><span>✕ dashboard offline</span>`;
+  }
+  setTimeout(poll, S.ov?.interval_ms || 2000);
+}
+
+// ------------------------------------------------------------------ markdown (escaped first, then a small subset)
+function md(src) {
+  const blocks = []; let s = String(src || "");
+  s = s.replace(/```[\w+.-]*[^\n]*\n?([\s\S]*?)(```|$)/g, (_, code) => { blocks.push(`<pre><code>${esc(code.replace(/\n$/, ""))}</code></pre>`); return `\n\u0000${blocks.length - 1}\u0000\n`; });
+  const inline = t => esc(t)
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>").replace(/(^|[^*\w])\*([^*\s][^*]*?)\*(?!\w)/g, "$1<i>$2</i>")
+    .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  const isList = l => /^\s*([-*+]|\d+[.)])\s+/.test(l), isRow = l => /^\s*\|.*\|\s*$/.test(l);
+  const out = [], lines = s.split("\n"); let i = 0;
+  while (i < lines.length) {
+    const l = lines[i]; let m;
+    if ((m = l.trim().match(/^\u0000(\d+)\u0000$/))) { out.push(blocks[+m[1]]); i++; continue; }
+    if ((m = l.match(/^(#{1,6})\s+(.*)/))) { const n = Math.min(6, m[1].length + 2); out.push(`<h${n} style="margin:.6em 0 .3em">${inline(m[2])}</h${n}>`); i++; continue; }
+    if (/^\s*(---|\*\*\*|___)\s*$/.test(l)) { out.push("<hr style='border:none;border-top:1px solid var(--border)'>"); i++; continue; }
+    if (isList(l)) {
+      const ordered = /^\s*\d/.test(l), items = [];
+      while (i < lines.length && (isList(lines[i]) || (/^\s{2,}\S/.test(lines[i]) && items.length))) { if (isList(lines[i])) items.push(lines[i].replace(/^\s*([-*+]|\d+[.)])\s+/, "")); else items[items.length - 1] += " " + lines[i].trim(); i++; }
+      out.push(`<${ordered ? "ol" : "ul"} style="margin:0 0 .6em;padding-left:1.4em">${items.map(t => `<li>${inline(t)}</li>`).join("")}</${ordered ? "ol" : "ul"}>`); continue;
+    }
+    if (isRow(l) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
+      const row = r => r.trim().replace(/^\||\|$/g, "").split("|").map(c => c.trim());
+      const head = row(l); i += 2; const body = [];
+      while (i < lines.length && isRow(lines[i])) { body.push(row(lines[i])); i++; }
+      out.push(`<table><thead><tr>${head.map(h => `<th>${inline(h)}</th>`).join("")}</tr></thead><tbody>${body.map(r => `<tr>${r.map(c => `<td>${inline(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`); continue;
+    }
+    if (/^>\s?/.test(l)) { const q = []; while (i < lines.length && /^>\s?/.test(lines[i])) { q.push(lines[i].replace(/^>\s?/, "")); i++; } out.push(`<blockquote>${q.map(inline).join("<br>")}</blockquote>`); continue; }
+    if (!l.trim()) { i++; continue; }
+    const para = [];
+    while (i < lines.length && lines[i].trim() && !/^(#{1,6}\s|>)/.test(lines[i]) && !isList(lines[i]) && !isRow(lines[i]) && !lines[i].includes("\u0000")) { para.push(lines[i]); i++; }
+    if (para.length) out.push(`<p>${para.map(inline).join("<br>")}</p>`); else { out.push(`<p>${inline(l)}</p>`); i++; }
+  }
+  return out.join("");
+}
+
+// ------------------------------------------------------------------ media
+function loadImage(url) { return new Promise((ok, err) => { const im = new Image(); im.onload = () => ok(im); im.onerror = () => err(new Error("cannot decode image")); im.src = url; }); }
+async function imageToDataUrl(file, maxSide) {
+  const url = URL.createObjectURL(file);
+  try {
+    const im = await loadImage(url);
+    const k = Math.min(1, maxSide / Math.max(im.naturalWidth, im.naturalHeight));
+    const w = Math.max(1, Math.round(im.naturalWidth * k)), h = Math.max(1, Math.round(im.naturalHeight * k));
+    const cv = document.createElement("canvas"); cv.width = w; cv.height = h;
+    const g = cv.getContext("2d"); if (file.type !== "image/png") { g.fillStyle = "#fff"; g.fillRect(0, 0, w, h); } g.drawImage(im, 0, 0, w, h);
+    return cv.toDataURL(file.type === "image/png" ? "image/png" : "image/jpeg", 0.9);
+  } finally { URL.revokeObjectURL(url); }
+}
+// The engine takes images, not video: sample n evenly spaced frames in the browser.
+async function videoFrames(file, n, width) {
+  const url = URL.createObjectURL(file);
+  const v = document.createElement("video"); v.muted = true; v.preload = "auto"; v.playsInline = true; v.src = url;
+  try {
+    await new Promise((ok, err) => { v.onloadeddata = ok; v.onerror = () => err(new Error(`this browser cannot decode ${file.name}`)); });
+    const dur = v.duration; if (!isFinite(dur) || dur <= 0) throw new Error(`${file.name}: unknown duration`);
+    const k = Math.min(1, width / v.videoWidth), w = Math.round(v.videoWidth * k), h = Math.round(v.videoHeight * k);
+    const cv = document.createElement("canvas"); cv.width = w; cv.height = h; const g = cv.getContext("2d");
+    const frames = [];
+    for (let i = 0; i < n; i++) {
+      const t = Math.min(dur - 0.001, dur * (i + 0.5) / n);
+      await new Promise((ok, err) => { v.onseeked = ok; v.onerror = () => err(new Error("seek failed")); v.currentTime = t; });
+      g.drawImage(v, 0, 0, w, h); frames.push({t, url: cv.toDataURL("image/jpeg", 0.85)});
+    }
+    return {name: file.name, duration: dur, frames};
+  } finally { URL.revokeObjectURL(url); }
+}
+
+// ------------------------------------------------------------------ chat
+const fresh = () => ({role: "assistant", content: "", reasoning_content: ""});
+const Chat = {
+  list: [], current: null, pending: [], abort: null, busy: false, settingsKey: "carbon.chat.settings",
+  newConv() { return {id: (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(16) + "-" + Math.random().toString(16).slice(2)), title: "New chat", messages: []}; },
+  async loadList() {
+    try { this.list = (await api(`/api/chats?user=${U()}`)).chats; } catch { this.list = []; }
+    $("#chat-list").innerHTML = this.list.map(c => `<div class="conv ${this.current?.id === c.id ? "active" : ""}" data-id="${esc(c.id)}"><span class="t" title="${esc(c.title)}">${esc(c.title || "Untitled")}</span><button class="x" title="Delete">✕</button></div>`).join("") || `<div class="muted small" style="padding:8px">No saved chats yet.</div>`;
+    $$("#chat-list .conv").forEach(el => {
+      el.onclick = e => { if (!e.target.classList.contains("x")) this.open(el.dataset.id); };
+      $(".x", el).onclick = async () => {
+        if (!confirm("Delete this conversation?")) return;
+        await api(`/api/chats/${el.dataset.id}?user=${U()}`, {method: "DELETE"});
+        if (this.current?.id === el.dataset.id && !this.busy) { this.current = null; this.render(); }
+        this.loadList();
+      };
+    });
+    try { $("#users-dl").innerHTML = (await api("/api/users")).users.map(x => `<option value="${esc(x)}">`).join(""); } catch {}
+  },
+  async open(id) {
+    if (this.busy) return;
+    try { this.current = await api(`/api/chats/${id}?user=${U()}`); } catch (e) { alert(e.message); return; }
+    history.replaceState(null, "", "#chat/" + id);
+    this.render(); this.loadList();
+  },
+  async save() {
+    const c = this.current; if (!c || !c.messages.length) return;
+    try { await api(`/api/chats/${c.id}?user=${U()}`, {method: "PUT", body: c}); if (S.view === "chat" && this.current === c) history.replaceState(null, "", "#chat/" + c.id); } catch (e) { $("#chat-status").innerHTML = `<span class="err">✕ could not save the conversation: ${esc(e.message)}</span>`; }
+    this.loadList();
+  },
+  settings() {
+    const num = id => { const v = $(id).value.trim(); return v === "" ? null : Number(v); };
+    return {
+      system: $("#set-system").value, thinking: $("#set-thinking").value || "default",
+      max_tokens: num("#set-max"), temperature: num("#set-temp"), top_p: num("#set-topp"), top_k: num("#set-topk"),
+      memory: $("#set-memory").checked, mcp: $("#set-mcp").checked,
+      max_steps: num("#set-steps") || 10, tool_result_chars: num("#set-toolchars") || 12000,
+    };
+  },
+  persistSettings() {
+    const o = {}; for (const el of $$("#chat-settings input, #chat-settings select, #chat-settings textarea")) o[el.id] = el.type === "checkbox" ? el.checked : el.value;
+    localStorage.setItem(this.settingsKey, JSON.stringify(o));
+  },
+  restoreSettings() {
+    try { for (const [k, v] of Object.entries(JSON.parse(localStorage.getItem(this.settingsKey) || "{}"))) { const el = document.getElementById(k); if (!el) continue; if (el.type === "checkbox") el.checked = v; else if (el.tagName !== "SELECT") el.value = v; } } catch {}
+  },
+  updateEngineInfo() {
+    const o = S.ov; if (!o) return;
+    const efforts = o.models?.data?.[0]?.supported_reasoning_efforts || [];
+    const sel = $("#set-thinking"), opts = ["default", "on", "off", ...efforts];
+    if (sel.options.length !== opts.length) {
+      let want = sel.value; try { want = JSON.parse(localStorage.getItem(this.settingsKey) || "{}")["set-thinking"] || want; } catch {}
+      sel.innerHTML = opts.map(x => `<option value="${esc(x)}">${x === "default" ? "model default" : x === "on" ? "on" : x === "off" ? "off (no thinking)" : "effort: " + esc(x)}</option>`).join("");
+      sel.value = opts.includes(want) ? want : "default";
+    }
+    const eng = o.stats?.engine || {}, sc = o.stats?.scheduler || {}, mods = o.stats?.model?.input_modalities || [];
+    const note = $("#teacher-note");
+    if (eng.teacher_capture) { note.style.display = "flex"; note.innerHTML = `<span class="icon" style="color:var(--warning)">!</span><div>This engine is recording a teacher dataset. Chats sent from here carry <span class="mono">metadata: {source: "carbon-dashboard", teacher_capture: false}</span>. An engine that doesn't honour the opt-out records them anyway, tagged so they can be filtered out (chats with images are also flagged <span class="mono">has_images</span>).</div>`; }
+    else note.style.display = "none";
+    $("#ctx-note").innerHTML = `Context window: ${fmt(o.stats?.model?.ctx)} tokens (images: ~300 tokens at 640×480). ${mods.includes("image") ? "This model takes images and video frames." : mods.length ? "<b>This model has no vision tower</b>: images and video will be refused." : ""}`;
+    if (!this.busy && sc.waiting) $("#chat-status").textContent = `${sc.running} running, ${sc.waiting} queued: answers may wait for a free slot`;
+  },
+  render() {
+    const box = $("#messages"), c = this.current;
+    if (!c || !c.messages.length) { box.innerHTML = ""; box.appendChild(this.emptyEl); return; }
+    const results = {}; for (const m of c.messages) if (m.role === "tool") results[m.tool_call_id] = m;
+    box.innerHTML = c.messages.filter(m => m.role !== "tool").map(m => m.role === "user" ? this.userHtml(m) : this.assistantHtml(m, results)).join("");
+    box.scrollTop = box.scrollHeight;
+  },
+  userHtml(m) {
+    let text = ""; const atts = [];
+    if (typeof m.content === "string") text = m.content;
+    else for (const p of m.content || []) {
+      if (p._video) continue;
+      if (p.type === "text") text += p.text;
+      if (p.type === "image_url") atts.push(`<img src="${esc(p.image_url.url)}" alt="attached image">`);
+    }
+    for (const v of m._videos || []) atts.push(`<div class="vid">${v.thumbs.map(u => `<img src="${esc(u)}" alt="">`).join("")}<span>🎞 ${esc(v.name)}<br>${fmt(v.duration, 1)} s · ${v.n} frames</span></div>`);
+    return `<div class="msg user">${atts.length ? `<div class="atts">${atts.join("")}</div>` : ""}${text ? `<div class="bubble">${esc(text)}</div>` : ""}</div>`;
+  },
+  toolHtml(tc, res, live) {
+    let args = tc.function?.arguments || ""; try { args = JSON.stringify(JSON.parse(args), null, 2); } catch {}
+    let r = null;
+    if (res) r = typeof res.content === "string" ? res.content : (res.content || []).filter(p => p.type === "text").map(p => p.text).join("\n") + ((res.content || []).some(p => p.type === "image_url") ? "\n[image]" : "");
+    const isErr = res && (res._error || /^Error:/.test(r || ""));
+    const icon = !res ? (live ? "⏳" : "…") : isErr ? "✕" : "✓";
+    return `<details class="tool"><summary>${icon} tool <b class="mono">${esc(tc.function?.name)}</b>${res?._ms != null ? ` <span class="muted">${fmtMs(res._ms)}</span>` : ""}</summary><div class="body"><div class="muted small">arguments</div><pre>${esc(args)}</pre>${r != null ? `<div class="muted small">result</div><pre${isErr ? ' class="err"' : ""}>${esc(r)}</pre>` : ""}</div></details>`;
+  },
+  assistantHtml(m, results, live = false) {
+    let h = `<div class="msg assistant">`;
+    const thinking = live && !m.content && !(m.tool_calls || []).length;
+    if (m.reasoning_content) h += `<details class="think"${thinking ? " open" : ""}><summary>${thinking ? "Thinking…" : "Thought process"} <span class="muted">(${fmt(m.reasoning_content.length)} chars)</span></summary><div class="body">${esc(m.reasoning_content)}</div></details>`;
+    if (m.content) h += `<div class="content">${md(m.content)}</div>`;
+    for (const tc of m.tool_calls || []) h += this.toolHtml(tc, results[tc.id], live);
+    if (m._error) h += `<div class="err">✕ ${esc(m._error)}</div>`;
+    const u = m._usage;
+    if (u) h += `<div class="meta">${fmt(u.prompt_tokens)} prompt${u.cached_tokens ? ` (${fmt(u.cached_tokens)} cached)` : ""} · ${fmt(u.completion_tokens)} output · TTFT ${fmtMs(u.ttft_ms)} · ${fmt(u.decode_tps, 1)} tok/s${u.finish_reason && !["stop", "tool_calls"].includes(u.finish_reason) ? ` · <span style="color:var(--serious)">! finish: ${esc(u.finish_reason)}</span>` : ""}</div>`;
+    return h + `</div>`;
+  },
+  renderPending() {
+    $("#pending-atts").innerHTML = this.pending.map((a, i) => `<div class="att atts">${a.kind === "image" ? `<img src="${esc(a.url)}" alt="">` : a.kind === "video" ? `<div class="vid">${a.frames.slice(0, 4).map(f => `<img src="${esc(f.url)}" alt="">`).join("")}<span>🎞 ${esc(a.name)}<br>${a.frames.length} frames</span></div>` : `<span class="muted small">${esc(a.name)}: processing…</span>`}<button data-i="${i}" title="Remove">✕</button></div>`).join("");
+    $$("#pending-atts button").forEach(b => b.onclick = () => { this.pending.splice(+b.dataset.i, 1); this.renderPending(); });
+  },
+  async addFiles(files) {
+    for (const f of files) {
+      const slot = {kind: "loading", name: f.name}; this.pending.push(slot); this.renderPending();
+      try {
+        if (f.type.startsWith("image/")) Object.assign(slot, {kind: "image", url: await imageToDataUrl(f, +$("#set-imgmax").value || 1280)});
+        else if (f.type.startsWith("video/")) Object.assign(slot, {kind: "video", ...(await videoFrames(f, Math.max(1, Math.min(64, +$("#set-frames").value || 8)), +$("#set-framew").value || 512))});
+        else throw new Error(`${f.name}: only images and videos can be attached`);
+      } catch (e) { const i = this.pending.indexOf(slot); if (i >= 0) this.pending.splice(i, 1); alert(e.message || e); }
+      this.renderPending();
+    }
+  },
+  buildUserMessage(text) {
+    const parts = [], videos = [];
+    for (const a of this.pending) {
+      if (a.kind === "image") parts.push({type: "image_url", image_url: {url: a.url}});
+      if (a.kind === "video") {
+        parts.push({type: "text", _video: true, text: `[Video "${a.name}", ${a.duration.toFixed(1)} s long: ${a.frames.length} frames in order, taken at ${a.frames.map(f => f.t.toFixed(1) + " s").join(", ")}]\n`});
+        a.frames.forEach(f => parts.push({type: "image_url", _video: true, image_url: {url: f.url}}));
+        parts.push({type: "text", _video: true, text: "\n[end of video]\n"});
+        const every = Math.max(1, Math.ceil(a.frames.length / 4));
+        videos.push({name: a.name, duration: a.duration, n: a.frames.length, thumbs: a.frames.filter((_, i) => i % every === 0).map(f => f.url)});
+      }
+    }
+    if (!parts.length) return {role: "user", content: text};
+    if (text) parts.push({type: "text", text});
+    const m = {role: "user", content: parts}; if (videos.length) m._videos = videos; return m;
+  },
+  // drop dashboard-only fields (leading underscore) before sending
+  wire(msgs) {
+    return msgs.filter(m => !(m.role === "assistant" && m._error && !m.content && !m.tool_calls)).map(m => {
+      const o = {}; for (const [k, v] of Object.entries(m)) if (!k.startsWith("_")) o[k] = v;
+      if (Array.isArray(o.content)) o.content = o.content.map(p => { const q = {...p}; delete q._video; return q; });
+      return o;
+    });
+  },
+  async send() {
+    if (this.busy) return;
+    const text = $("#input").value.trim();
+    if (!text && !this.pending.length) return;
+    if (this.pending.some(a => a.kind === "loading")) { alert("Attachments are still being processed."); return; }
+    if (!this.current) this.current = this.newConv();
+    const c = this.current;
+    c.messages.push(this.buildUserMessage(text));
+    if (c.title === "New chat") c.title = (text || this.pending[0]?.name || "Attachment").slice(0, 60);
+    $("#input").value = ""; this.pending = []; this.renderPending();
+    this.render(); this.persistSettings();
+    await this.run();
+  },
+  async run() {
+    const c = this.current, box = $("#messages");
+    this.busy = true; $("#send").style.display = "none"; $("#stop").style.display = ""; $("#chat-status").textContent = "waiting for the engine…";
+    const liveEl = document.createElement("div"); box.appendChild(liveEl);
+    let live = fresh(); const toolRes = {};
+    const draw = () => { const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 120; liveEl.innerHTML = this.assistantHtml(live, toolRes, true); if (atBottom) box.scrollTop = box.scrollHeight; };
+    let queued = false; const schedule = () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; draw(); }); } };
+    const restart = () => { live = fresh(); liveEl.remove(); this.render(); box.appendChild(liveEl); liveEl.innerHTML = ""; };
+    this.abort = new AbortController();
+    const t0 = performance.now();
+    try {
+      const r = await fetch("/api/chat", {method: "POST", headers: {"Content-Type": "application/json"}, signal: this.abort.signal,
+        body: JSON.stringify({user: S.user, messages: this.wire(c.messages), settings: this.settings()})});
+      if (!r.ok) { const t = await r.text(); let msg = t; try { msg = JSON.parse(t).error.message; } catch {} throw new Error(msg); }
+      const rd = r.body.getReader(), dec = new TextDecoder(); let buf = "";
+      for (;;) {
+        const {value, done} = await rd.read(); if (done) break;
+        buf += dec.decode(value, {stream: true});
+        let i;
+        while ((i = buf.indexOf("\n\n")) >= 0) {
+          const ev = buf.slice(0, i); buf = buf.slice(i + 2);
+          const data = ev.split("\n").filter(l => l.startsWith("data:")).map(l => l.slice(5).replace(/^ /, "")).join("\n");
+          if (!data) continue;
+          let e; try { e = JSON.parse(data); } catch { continue; }
+          switch (e.type) {
+            case "step": $("#chat-status").textContent = e.step ? "the model is reading the tool results…" : "waiting for the engine…"; break;
+            case "reasoning": live.reasoning_content += e.text; $("#chat-status").textContent = "thinking…"; schedule(); break;
+            case "content": live.content += e.text; $("#chat-status").textContent = "writing…"; schedule(); break;
+            case "usage": live._usage = e; schedule(); break;
+            case "message": {
+              const msg = e.message;
+              if (msg.role === "assistant") {
+                const m = {...msg}; if (live._usage) m._usage = live._usage; c.messages.push(m);
+                if (m.tool_calls?.length) { live = {...m}; schedule(); } else restart();
+              } else if (msg.role === "tool") {
+                c.messages.push({...msg, ...(toolRes[msg.tool_call_id] ? {_ms: toolRes[msg.tool_call_id]._ms, _error: toolRes[msg.tool_call_id]._error} : {})});
+                const answered = id => c.messages.some(x => x.role === "tool" && x.tool_call_id === id);
+                if ((live.tool_calls || []).every(tc => answered(tc.id))) restart(); else schedule();
+              }
+              break;
+            }
+            case "tool_call": $("#chat-status").textContent = `running ${e.name}…`; schedule(); break;
+            case "tool_result": toolRes[e.id] = {role: "tool", tool_call_id: e.id, content: e.text, _ms: e.ms, _error: e.is_error}; schedule(); break;
+            case "memory": if (S.view === "memory") Mem.render(e.memories); break;
+            case "error": c.messages.push({role: "assistant", content: live.content, reasoning_content: live.reasoning_content || undefined, _error: e.message}); live = fresh(); break;
+          }
+        }
+      }
+    } catch (e) {
+      if (e.name === "AbortError") { if (live.content || live.reasoning_content) c.messages.push({role: "assistant", content: live.content, reasoning_content: live.reasoning_content || undefined, _error: "stopped"}); }
+      else c.messages.push({role: "assistant", content: live.content, _error: e.message});
+    } finally {
+      this.busy = false; this.abort = null; $("#send").style.display = ""; $("#stop").style.display = "none";
+      $("#chat-status").textContent = `done in ${fmtMs(performance.now() - t0)}`;
+      liveEl.remove(); this.render(); await this.save();
+    }
+  },
+};
+Chat.emptyEl = $("#chat-empty");
+Chat.restoreSettings();
+$("#send").onclick = () => Chat.send();
+$("#stop").onclick = () => Chat.abort?.abort();
+$("#input").addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); Chat.send(); } });
+$("#input").addEventListener("paste", e => { const fs = [...(e.clipboardData?.files || [])]; if (fs.length) { e.preventDefault(); Chat.addFiles(fs); } });
+$("#attach").onclick = () => $("#file").click();
+$("#file").onchange = e => { Chat.addFiles([...e.target.files]); e.target.value = ""; };
+$("#new-chat").onclick = () => { if (Chat.busy) return; Chat.current = null; history.replaceState(null, "", "#chat"); Chat.render(); Chat.loadList(); $("#input").focus(); };
+$("#toggle-settings").onclick = () => $("#chat-settings").classList.toggle("open");
+$("#chat-settings").addEventListener("change", () => Chat.persistSettings());
+{ const main = $("#chat-main");
+  main.addEventListener("dragover", e => { e.preventDefault(); main.classList.add("drop"); });
+  main.addEventListener("dragleave", e => { if (!main.contains(e.relatedTarget)) main.classList.remove("drop"); });
+  main.addEventListener("drop", e => { e.preventDefault(); main.classList.remove("drop"); Chat.addFiles([...e.dataTransfer.files]); }); }
+
+// ------------------------------------------------------------------ memory
+const Mem = {
+  async load() { $("#mem-user").textContent = S.user; try { this.render((await api(`/api/memory?user=${U()}`)).memories); } catch (e) { $("#mem-list").innerHTML = `<div class="err">✕ ${esc(e.message)}</div>`; } },
+  render(list) {
+    $("#mem-count").textContent = `${list.length} entr${list.length === 1 ? "y" : "ies"}`;
+    $("#mem-list").innerHTML = list.map(m => `<div class="memory-item" data-id="${esc(m.id)}"><span class="id mono">${esc(m.id)}</span><span class="text">${esc(m.text)}</span><span class="tag">${m.source === "model" ? "saved by model" : "added by you"}</span><span class="muted small">${esc((m.updated || m.created || "").slice(0, 10))}</span><button class="edit">Edit</button><button class="danger del">Delete</button></div>`).join("") || `<div class="muted" style="padding:10px 0">No memories yet. Tell the model something about yourself in the chat, or add one here.</div>`;
+    $$("#mem-list .memory-item").forEach(el => {
+      const id = el.dataset.id;
+      $(".del", el).onclick = async () => { try { await api(`/api/memory/${id}?user=${U()}`, {method: "DELETE"}); } catch (e) { alert(e.message); } this.load(); };
+      $(".edit", el).onclick = () => {
+        const t = $(".text", el), ta = document.createElement("textarea"); ta.value = t.textContent; ta.rows = 2; t.replaceWith(ta); ta.focus();
+        const b = $(".edit", el); b.textContent = "Save";
+        b.onclick = async () => { try { await api(`/api/memory/${id}`, {method: "PUT", body: {user: S.user, text: ta.value}}); this.load(); } catch (e) { alert(e.message); } };
+      };
+    });
+  },
+};
+$("#mem-add").onclick = async () => { const t = $("#mem-new").value.trim(); if (!t) return; try { await api("/api/memory", {method: "POST", body: {user: S.user, text: t}}); $("#mem-new").value = ""; Mem.load(); } catch (e) { alert(e.message); } };
+$("#mem-new").addEventListener("keydown", e => { if (e.key === "Enter") $("#mem-add").click(); });
+
+// ------------------------------------------------------------------ mcp
+const Mcp = {
+  kind: "stdio",
+  async load() { try { this.render(await api("/api/mcp")); } catch (e) { $("#mcp-list").innerHTML = `<div class="err">✕ ${esc(e.message)}</div>`; } },
+  render(v) {
+    $("#mcp-path").textContent = v.config_path;
+    const open = new Set($$("#mcp-list details[open]").map(d => d.dataset.k));
+    $("#mcp-list").innerHTML = v.servers.map(s => {
+      const st = !s.enabled ? ["--axis", "○ disabled"] : s.connected ? ["--good", `✓ connected · ${s.tools.length} tool${s.tools.length === 1 ? "" : "s"}`] : s.error ? ["--critical", "✕ failed"] : ["--warning", "… connecting"];
+      const cfg = s.config.command ? `${s.config.command} ${(s.config.args || []).join(" ")}` : s.config.url;
+      return `<div class="card mcp-card" data-name="${esc(s.name)}">
+        <div class="row" style="justify-content:space-between"><div class="row"><b>${esc(s.name)}</b> <span class="pill"><span class="dot" style="background:var(${st[0]})"></span>${esc(st[1])}</span></div>
+        <div class="row"><button class="toggle">${s.enabled ? "Disable" : "Enable"}</button><button class="reconnect">Reconnect</button><button class="danger remove">Remove</button></div></div>
+        <div class="mono small muted" style="margin-top:4px;word-break:break-all">${esc(cfg)}</div>
+        ${s.server_info?.name ? `<div class="small muted">${esc(s.server_info.name)} ${esc(s.server_info.version || "")}</div>` : ""}
+        ${s.error ? `<pre class="err small" style="white-space:pre-wrap">${esc(s.error)}</pre>` : ""}
+        ${s.stderr?.length && !s.connected ? `<details data-k="${esc(s.name)}-err"${open.has(s.name + "-err") ? " open" : ""}><summary class="small muted">stderr</summary><pre class="small" style="white-space:pre-wrap">${esc(s.stderr.join("\n"))}</pre></details>` : ""}
+        ${s.tools.length ? `<details class="tools-list" data-k="${esc(s.name)}-tools"${open.has(s.name + "-tools") ? " open" : ""}><summary class="small muted">tools (model sees them as <span class="mono">${esc(s.name)}__…</span>)</summary>${s.tools.map(t => `<div><b class="mono">${esc(t.name)}</b> <span class="muted">${esc((t.description || "").slice(0, 240))}</span></div>`).join("")}</details>` : ""}
+      </div>`;
+    }).join("") || `<div class="card muted">No MCP servers configured. Add one on the right: its tools become available to the model in the chat.</div>`;
+    $$("#mcp-list .mcp-card").forEach(el => {
+      const n = el.dataset.name, srv = v.servers.find(s => s.name === n), path = `/api/mcp/${encodeURIComponent(n)}`;
+      $(".remove", el).onclick = async () => { if (!confirm(`Remove MCP server ${n}?`)) return; await api(path, {method: "DELETE"}); this.load(); };
+      $(".reconnect", el).onclick = async e => { e.target.disabled = true; e.target.textContent = "Connecting…"; try { this.render(await api(path + "/reconnect", {method: "POST"})); } catch (er) { alert(er.message); this.load(); } };
+      $(".toggle", el).onclick = async e => { e.target.disabled = true; try { this.render(await api(path + "/enabled", {method: "POST", body: {enabled: !srv.enabled}})); } catch (er) { alert(er.message); this.load(); } };
+    });
+  },
+  jsonField(id) { const t = $(id).value.trim(); if (!t) return undefined; try { return JSON.parse(t); } catch { throw new Error(`${id.slice(5)}: not valid JSON`); } },
+  async add() {
+    const name = $("#mcp-name").value.trim(), status = $("#mcp-add-status");
+    try {
+      if (!name) throw new Error("give the server a name");
+      let config;
+      if (this.kind === "stdio") {
+        const cmd = $("#mcp-cmd").value.trim(); if (!cmd) throw new Error("give a command");
+        const a = $("#mcp-args").value.trim(); let args = [];
+        if (a.startsWith("[")) args = JSON.parse(a); else if (a) args = a.match(/"[^"]*"|'[^']*'|\S+/g).map(x => x.replace(/^["']|["']$/g, ""));
+        config = {command: cmd, args}; const env = this.jsonField("#mcp-env"); if (env) config.env = env;
+      } else {
+        const url = $("#mcp-url").value.trim(); if (!url) throw new Error("give a URL");
+        config = {url}; const h = this.jsonField("#mcp-headers"); if (h) config.headers = h;
+      }
+      status.textContent = "connecting…";
+      this.render(await api("/api/mcp", {method: "POST", body: {name, config}}));
+      status.textContent = ""; for (const id of ["#mcp-name", "#mcp-cmd", "#mcp-args", "#mcp-env", "#mcp-url", "#mcp-headers"]) $(id).value = "";
+    } catch (e) { status.innerHTML = `<span class="err">✕ ${esc(e.message)}</span>`; this.load(); }
+  },
+  async import() {
+    let v; try { v = JSON.parse($("#mcp-json").value); } catch { alert("Not valid JSON"); return; }
+    const servers = v.mcpServers || v.servers || v;
+    for (const [name, config] of Object.entries(servers)) { try { await api("/api/mcp", {method: "POST", body: {name, config}}); } catch (e) { alert(`${name}: ${e.message}`); } }
+    $("#mcp-json").value = ""; this.load();
+  },
+};
+$$("#mcp-kind button").forEach(b => b.onclick = () => { Mcp.kind = b.dataset.k; $$("#mcp-kind button").forEach(x => x.classList.toggle("active", x === b)); $("#mcp-stdio").style.display = Mcp.kind === "stdio" ? "" : "none"; $("#mcp-http").style.display = Mcp.kind === "http" ? "" : "none"; });
+$("#mcp-add").onclick = () => Mcp.add();
+$("#mcp-import").onclick = () => Mcp.import();
+
+// ------------------------------------------------------------------ start
+show(S.view);
+{ const [v, id] = location.hash.slice(1).split("/"); if (v === "chat" && id) Chat.open(id); }
+poll();
+setInterval(() => { if (S.view === "mcp") Mcp.load(); }, 5000);
+</script>
+</body>
+</html>

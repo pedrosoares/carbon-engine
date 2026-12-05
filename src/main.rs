@@ -47,6 +47,9 @@ enum Cmd {
     /// Chat with a running server in the terminal; with `--model ...` (any serve flags) an
     /// engine is started in this process first.
     Shell(ShellArgs),
+    /// Web dashboard for a running server: live performance, caches, GPU and request log, and
+    /// a chat with the served model (per-user memory, image/video input, MCP tools).
+    Dashboard(DashboardArgs),
     /// List visible compute devices.
     Devices {
         /// Run every kernel the engine needs on each device and report failures.
@@ -595,6 +598,25 @@ enum DaemonVerb {
 }
 
 #[derive(Args)]
+struct DashboardArgs {
+    /// Engine URL (default: $CARBON_HOST, then http://127.0.0.1:1919).
+    #[arg(long, alias = "server")]
+    engine: Option<String>,
+    /// Address the dashboard listens on. Non-loopback addresses need --token.
+    #[arg(long, default_value = "127.0.0.1:8190")]
+    listen: std::net::SocketAddr,
+    /// Where memories, conversations and mcp.json are kept (default ~/.carbon/dashboard).
+    #[arg(long, env = "CARBON_DASHBOARD_DIR")]
+    data_dir: Option<PathBuf>,
+    /// Require this token (open the dashboard at /?token=...).
+    #[arg(long, env = "CARBON_DASHBOARD_TOKEN")]
+    token: Option<String>,
+    /// How often the engine is polled, in milliseconds.
+    #[arg(long, default_value_t = 2000)]
+    interval_ms: u64,
+}
+
+#[derive(Args)]
 struct ShellArgs {
     /// Server URL (default: $CARBON_HOST, then http://127.0.0.1:1919).
     #[arg(long, alias = "base-url")]
@@ -760,6 +782,19 @@ fn main() -> Result<()> {
         Cmd::Ctl(a) => ctl(a),
         Cmd::Launch(a) => launch(a),
         Cmd::Shell(a) => shell(a),
+        Cmd::Dashboard(a) => {
+            let engine = a
+                .engine
+                .or_else(|| std::env::var("CARBON_HOST").ok())
+                .unwrap_or_else(|| "http://127.0.0.1:1919".into());
+            carbon_engine::dashboard::run(carbon_engine::dashboard::DashboardConfig {
+                engine: engine.trim_end_matches('/').to_string(),
+                listen: a.listen,
+                data_dir: a.data_dir.unwrap_or_else(carbon_engine::dashboard::default_data_dir),
+                token: a.token,
+                interval: std::time::Duration::from_millis(a.interval_ms.max(250)),
+            })
+        }
         Cmd::Bench { cmd } => bench_cmd(cmd),
         Cmd::Daemon(a) => daemon_cmd(a),
         Cmd::Checkpoint {
