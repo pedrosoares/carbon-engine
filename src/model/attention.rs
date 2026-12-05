@@ -174,7 +174,10 @@ impl DeviceBatch {
             bail!("batch has no fused decode tables");
         }
         let n = pc.slots.dim(0)?;
-        let slots = Tensor::zeros(slot_capacity.max(n).max(1), DType::U32, pc.slots.device())?;
+        // a multi-token step lists each query row's slots: room for q_len full contexts, so the
+        // graph keeps fitting as the context grows (u32 each: a few MB at most)
+        let rows = self.seqs.iter().map(|s| s.q_len).max().unwrap_or(1).max(1);
+        let slots = Tensor::zeros((slot_capacity * rows).max(n).max(1), DType::U32, pc.slots.device())?;
         if n > 0 {
             slots.slice_set(&pc.slots, 0, 0)?;
         }
@@ -701,13 +704,8 @@ impl Indexer {
                 while a < s.q_len {
                     let n = QSA_SCORE_TILE.min(s.q_len - a);
                     let qs = q.narrow(0, s.q_start + a, n)?.to_dtype(DType::F32)?;
-                    let scores = qs
-                        .reshape((n * nh, d))?
-                        .matmul(&keys_t)?
-                        .relu()?
-                        .reshape((n, nh, nb))?
-                        .sum(1)?;
-                    let scores = (scores / (d as f64).sqrt())?;
+                    let prod = qs.reshape((n * nh, d))?.matmul(&keys_t)?;
+                    let scores = crate::kernels::cuda::qsa_head_relu_sum(&prod, nh, 1.0 / (d as f32).sqrt())?;
                     tiles.push(crate::kernels::cuda::qsa_topk_bits(&scores, self.topk, r, first + a)?);
                     a += n;
                 }
@@ -987,6 +985,15 @@ impl Attention {
                 return Ok(o);
             }
         }
+        // a prefill chunk of one sequence: the tiled kernel with the selection as a bitmask
+        #[cfg(feature = "cuda")]
+        if let (Some(pf), [Selection::Blocks(rows)]) = (&b.prefill, sel) {
+            if let Some(bits) = &rows.bits {
+                if let Some(o) = self.prefill_fused_qsa(q, pf, kv, bits, rows.ratio) {
+                    return Ok(o);
+                }
+            }
+        }
         let mut outs = Vec::with_capacity(b.seqs.len());
         for (s, x) in b.seqs.iter().zip(sel) {
             let qs = q.narrow(0, s.q_start, s.q_len)?;
@@ -1144,6 +1151,35 @@ impl Attention {
     #[cfg(not(feature = "cuda"))]
     fn prefill_fused(&self, _: &Tensor, _: &PrefillCtx, _: &LayerKv) -> Option<Tensor> {
         None
+    }
+
+    /// [`Self::prefill_fused`] under a QSA selection (`bits [q_len, W]`, blocks of `ratio`);
+    /// `None` when unavailable (the masked tensor-op path runs; `CARBON_QSA_PREFILL=0` forces it).
+    #[cfg(feature = "cuda")]
+    fn prefill_fused_qsa(&self, q: &Tensor, pf: &PrefillCtx, kv: &LayerKv, bits: &Tensor, ratio: usize) -> Option<Tensor> {
+        use crate::kernels::cuda;
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("CARBON_QSA_PREFILL").map_or(true, |v| v != "0")) {
+            return None;
+        }
+        let (h, kvh, d) = (self.heads, self.kv_heads, self.head_dim);
+        if !cuda::paged_decode_supported(h, kvh, d) {
+            return None;
+        }
+        let run = || -> Result<Tensor> {
+            let t = q.dim(0)?;
+            let q = kv.rotate_queries(&q.to_dtype(kv.dtype)?.reshape((t, h, d))?)?;
+            let o = cuda::flash_prefill_qsa(&q, &kv.k, &kv.v, &pf.slots, &pf.seqinfo, &pf.tiles, kvh, self.scale as f32, bits, ratio)?;
+            Ok(kv.unrotate_outputs(&o)?.reshape((t, h * d))?)
+        };
+        match run() {
+            Ok(o) => Some(o),
+            Err(e) => {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("QSA prefill kernel unavailable, using tensor ops: {e:#}"));
+                None
+            }
+        }
     }
 
     #[cfg(not(feature = "cuda"))]

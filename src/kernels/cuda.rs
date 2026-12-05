@@ -2892,6 +2892,8 @@ struct FlashPrefill<'a> {
     tiles: &'a Tensor,
     kv_heads: usize,
     scale: f32,
+    /// QSA: per query row, its selected key blocks (`[T, W]` u32 bits) and the block size.
+    qsa: Option<(&'a Tensor, usize)>,
 }
 
 impl CustomOp3 for FlashPrefill<'_> {
@@ -2942,6 +2944,17 @@ impl CustomOp3 for FlashPrefill<'_> {
         let n_tiles = tiles.len() / 2;
         let dev = q.device().clone();
         let tc = prefill_on_tensor_cores(&dev, dtype, d);
+        // QSA selection bits: the tensor-core kernels only
+        let (qbits, qw, qr) = match self.qsa {
+            None => (0u64, 0i32, 1i32),
+            Some((bits, r)) => {
+                let (rows, w) = bits.dims2()?;
+                if !tc || rows != t || bits.dtype() != DType::U32 || r == 0 {
+                    candle_core::bail!("flash prefill: QSA bits need the tensor-core kernel and [T, W] u32");
+                }
+                (raw_ptr(bits)?, w as i32, r as i32)
+            }
+        };
         let (f, blocks) = if tc {
             let f = dev.get_or_load_custom_func(
                 &format!(
@@ -3011,6 +3024,11 @@ impl CustomOp3 for FlashPrefill<'_> {
                     b.arg(&d32); // the tensor-core kernels are compiled per head dim
                 }
                 b.arg(&self.scale);
+                if tc {
+                    b.arg(&qbits);
+                    b.arg(&qw);
+                    b.arg(&qr);
+                }
                 unsafe { b.launch(cfg) }.w()?;
                 CudaStorage::wrap_cuda_slice(out, dev.clone())
             }};
@@ -3049,6 +3067,38 @@ pub fn flash_prefill(
             tiles,
             kv_heads,
             scale,
+            qsa: None,
+        },
+    )
+}
+
+/// [`flash_prefill`] for one sequence under a QSA selection: `bits [T, W]` (u32, from
+/// [`qsa_topk_bits`]) are each query row's selected blocks of `ratio` keys; a query also sees
+/// its trailing incomplete block. Key tiles no query of a tile selected are skipped.
+#[allow(clippy::too_many_arguments)]
+pub fn flash_prefill_qsa(
+    q: &Tensor,
+    k_pool: &Tensor,
+    v_pool: &Tensor,
+    slots: &Tensor,
+    seqinfo: &Tensor,
+    tiles: &Tensor,
+    kv_heads: usize,
+    scale: f32,
+    bits: &Tensor,
+    ratio: usize,
+) -> CResult<Tensor> {
+    let bits = bits.contiguous()?;
+    q.contiguous()?.apply_op3_no_bwd(
+        &k_pool.contiguous()?,
+        &v_pool.contiguous()?,
+        &FlashPrefill {
+            slots,
+            seqinfo,
+            tiles,
+            kv_heads,
+            scale,
+            qsa: Some((&bits, ratio)),
         },
     )
 }
@@ -3430,9 +3480,10 @@ impl candle_core::CustomOp1 for QsaSelect<'_> {
         let (sv, ss) = (slots.view::<u32>()?, starts.view::<u32>()?);
         let (o_starts, o_slots) = (out.slice(0..b + 1), out.slice(b + 1..));
         let ints = [nh as i32, d as i32, half as i32, t.topk as i32, t.ratio as i32, t.max_blocks as i32];
+        // ranking only (scores come from qsa_score): a wide block per row
         let cfg = LaunchConfig {
             grid_dim: (b as u32, 1, 1),
-            block_dim: (256, 1, 1),
+            block_dim: (1024, 1, 1),
             shared_mem_bytes: 0,
         };
         // block scores over the whole GPU first (one warp per block of keys), unless disabled
@@ -3444,11 +3495,13 @@ impl candle_core::CustomOp1 for QsaSelect<'_> {
             None
         };
         let scored = split as i32;
+        // rows in groups of 4 (QSA_RG), their queries in dynamic shared memory
         let cfg_s = LaunchConfig {
-            grid_dim: (t.max_blocks.div_ceil(8).max(1) as u32, b as u32, 1),
+            grid_dim: (t.max_blocks.div_ceil(8).max(1) as u32, b.div_ceil(4) as u32, 1),
             block_dim: (256, 1, 1),
-            shared_mem_bytes: 0,
+            shared_mem_bytes: (4 * nh * d * 4) as u32,
         };
+        let b32 = b as i32;
         macro_rules! go {
             ($ty:ty) => {{
                 let qv = view::<$ty>(q, ql)?;
@@ -3467,6 +3520,7 @@ impl candle_core::CustomOp1 for QsaSelect<'_> {
                         bld.arg(i);
                     }
                     bld.arg(&t.eps);
+                    bld.arg(&b32);
                     unsafe { bld.launch(cfg_s) }.w()?;
                 }
                 let mut bld = f.builder();
@@ -3843,4 +3897,46 @@ impl CustomOp2 for GatherSum {
 /// `out[t] = sum_k ys[pos[t, k]]` over `pos` u32 `[T, k]` (`u32::MAX` = no row): `ys [R, H]` -> `[T, H]`.
 pub fn gather_sum(ys: &Tensor, pos: &Tensor, k: usize) -> CResult<Tensor> {
     ys.contiguous()?.apply_op2_no_bwd(&pos.contiguous()?, &GatherSum { k })
+}
+
+struct QsaHeadSum {
+    nh: usize,
+    scale: f32,
+}
+
+impl candle_core::CustomOp1 for QsaHeadSum {
+    fn name(&self) -> &'static str {
+        "carbon-qsa-head-sum"
+    }
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> CResult<(CpuStorage, Shape)> {
+        candle_core::bail!("cuda only")
+    }
+    fn cuda_fwd(&self, x: &CudaStorage, xl: &Layout) -> CResult<(CudaStorage, Shape)> {
+        let (rows, nb) = xl.shape().dims2()?;
+        if x.dtype() != DType::F32 || rows % self.nh != 0 {
+            candle_core::bail!("qsa head sum: f32 [N * heads, NB] expected");
+        }
+        let n = rows / self.nh;
+        let dev = x.device().clone();
+        let f = dev.get_or_load_custom_func("qsa_head_relu_sum", "carbon_qsa", qsa_ptx()?)?;
+        let xv = view::<f32>(x, xl)?;
+        let out = unsafe { dev.alloc::<f32>((n * nb).max(1))? };
+        if n * nb > 0 {
+            let (nh32, nb32) = (self.nh as i32, nb as i32);
+            let mut b = f.builder();
+            b.arg(&xv);
+            b.arg(&out);
+            b.arg(&nh32);
+            b.arg(&nb32);
+            b.arg(&self.scale);
+            let cfg = LaunchConfig { grid_dim: (nb.div_ceil(256) as u32, n as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg) }.w()?;
+        }
+        Ok((CudaStorage::wrap_cuda_slice(out, dev), Shape::from((n, nb))))
+    }
+}
+
+/// `x [N * heads, NB]` (f32) -> `[N, NB]`: `scale * sum over heads of relu(x)`.
+pub fn qsa_head_relu_sum(x: &Tensor, heads: usize, scale: f32) -> CResult<Tensor> {
+    x.contiguous()?.apply_op1_no_bwd(&QsaHeadSum { nh: heads, scale })
 }

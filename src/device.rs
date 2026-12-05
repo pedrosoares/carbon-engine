@@ -793,6 +793,94 @@ fn check_flash_prefill(d: &Device, dtype: DType) -> candle_core::Result<()> {
         check_flash_prefill_geometry(d, dtype, 128, Q8)?;
         check_flash_prefill_geometry(d, dtype, 256, Turbo4)?;
         check_flash_prefill_geometry(d, dtype, 128, Turbo4)?;
+        // QSA prefill: queries restricted to selected key blocks
+        for fmt in [Model, Q8, Turbo4] {
+            check_flash_prefill_qsa(d, dtype, fmt)?;
+        }
+    }
+    Ok(())
+}
+
+/// The tiled prefill kernel under a QSA selection (random per-query block bitmasks, one
+/// sequence with a cached prefix) against a CPU softmax over the visible keys.
+#[cfg(feature = "cuda")]
+fn check_flash_prefill_qsa(d: &Device, dtype: DType, fmt: crate::kvcache::KvFormat) -> candle_core::Result<()> {
+    let cpu = Device::Cpu;
+    let (h, kvh, hd, r, pre, n) = (8usize, 2usize, 256usize, 4usize, 300usize, 150usize);
+    let kv_len = pre + n;
+    let pool = kv_len + 7;
+    let q = Tensor::randn(0f32, 1.0, (n, h, hd), &cpu)?.to_dtype(dtype)?;
+    let k = Tensor::randn(0f32, 1.0, (pool, kvh * hd), &cpu)?.to_dtype(dtype)?;
+    let v = Tensor::randn(0f32, 1.0, (pool, kvh * hd), &cpu)?.to_dtype(dtype)?;
+    let ((k_dev, k), (v_dev, v)) = (packed_pool(&k, kvh, hd, fmt)?, packed_pool(&v, kvh, hd, fmt)?);
+    let slots: Vec<u32> = (0..kv_len).map(|j| ((j * 5 + 3) % pool) as u32).collect();
+    let seqinfo = [0u32, n as u32, 0, kv_len as u32];
+    let tiles: Vec<u32> = (0..n).step_by(crate::kernels::cuda::PREFILL_TILE).flat_map(|q0| [0u32, q0 as u32]).collect();
+    // per query: block 0 and ~1/4 of the others, chosen by a hash; whole 32-key runs left
+    // unselected by every query of a tile exercise the tile skip
+    let nb = kv_len / r;
+    let w = nb.div_ceil(32);
+    let mut bits = vec![0u32; n * w];
+    for i in 0..n {
+        for blk in 0..nb {
+            let hsh = (blk as u64 * 2654435761 + i as u64 * 40503) % 97;
+            let quiet = (blk / 8) % 5 == 2; // keys 32k .. 32k + 31 of every fifth 32-key run
+            if blk == 0 || (!quiet && hsh < 24) {
+                bits[i * w + blk / 32] |= 1 << (blk % 32);
+            }
+        }
+    }
+    let visible = |i: usize, key: usize| -> bool {
+        let pos = pre + i;
+        if key > pos {
+            return false;
+        }
+        let blk = key / r;
+        blk >= (pos + 1) / r || bits[i * w + blk / 32] >> (blk % 32) & 1 == 1
+    };
+    let scale = 1.0 / (hd as f32).sqrt();
+    let got = crate::kernels::cuda::flash_prefill_qsa(
+        &q.to_device(d)?,
+        &k_dev.to_device(d)?,
+        &v_dev.to_device(d)?,
+        &Tensor::new(&slots[..], d)?,
+        &Tensor::new(&seqinfo[..], d)?,
+        &Tensor::new(&tiles[..], d)?,
+        kvh,
+        scale,
+        &Tensor::from_vec(bits.clone(), (n, w), d)?,
+        r,
+    )?
+    .to_device(&cpu)?
+    .to_dtype(DType::F32)?
+    .to_vec3::<f32>()?;
+    let qv = q.to_dtype(DType::F32)?.to_vec3::<f32>()?;
+    let kv_rows = |t: &Tensor| -> candle_core::Result<Vec<Vec<f32>>> {
+        t.to_dtype(DType::F32)?.index_select(&Tensor::new(&slots[..], &cpu)?, 0)?.to_vec2::<f32>()
+    };
+    let (kr, vr) = (kv_rows(&k)?, kv_rows(&v)?);
+    let mut worst = 0f32;
+    for i in 0..n {
+        for hh in 0..h {
+            let g = hh / (h / kvh);
+            let keys: Vec<usize> = (0..kv_len).filter(|&j| visible(i, j)).collect();
+            let sc: Vec<f32> = keys
+                .iter()
+                .map(|&j| (0..hd).map(|e| qv[i][hh][e] * kr[j][g * hd + e]).sum::<f32>() * scale)
+                .collect();
+            let mx = sc.iter().cloned().fold(f32::MIN, f32::max);
+            let p: Vec<f32> = sc.iter().map(|x| (x - mx).exp()).collect();
+            let sum: f32 = p.iter().sum();
+            for e in 0..hd {
+                let want: f32 = keys.iter().zip(&p).map(|(&j, pj)| pj * vr[j][g * hd + e]).sum::<f32>() / sum;
+                let diff = (got[i][hh][e] - want).abs();
+                worst = if diff.is_nan() { f32::INFINITY } else { worst.max(diff) };
+            }
+        }
+    }
+    let tol = if fmt == crate::kvcache::KvFormat::Q8 { 8e-2 } else { 3e-2 };
+    if worst > tol {
+        candle_core::bail!("mismatch vs cpu (QSA, kv {fmt:?}): max abs err {worst:.2e}");
     }
     Ok(())
 }

@@ -177,10 +177,23 @@ __device__ __forceinline__ void tq4_lut_init(u32* lut) {
 // relative to the row's largest, in two byte planes; the integer results join the float
 // accumulators per tile. (Probabilities at 8 bits are faster still and fail the accuracy
 // check; integer Q K^T alone is 5% slower than both.)
+// QSA prefill (`qbits` non-null; one sequence, its query rows = the bitmask rows): key `key`
+// is visible to the query at position `pos` (row `row`) when causal and either its block of R
+// keys is in the query's selection or it lies in the query's trailing incomplete block, as
+// qsa_bits_mask builds the additive mask.
+__device__ __forceinline__ bool tc_visible(const unsigned* qbits, int W, int R, unsigned row, unsigned key,
+                                           unsigned pos) {
+    if (key > pos) return false;
+    if (!qbits) return true;
+    const unsigned blk = key / (unsigned)R;
+    if (blk >= (pos + 1) / (unsigned)R) return true;
+    return (qbits[(long)row * W + (blk >> 5)] >> (blk & 31)) & 1u;
+}
+
 template <class A, int D, int DO, int F, int QI = 0>
 __device__ void flash_prefill_tc(const u16* q, const u16* kc, const u16* vc, const unsigned* slots,
                                  const unsigned* seqinfo, const unsigned* tiles, u16* out, int H, int KVH,
-                                 float scale) {
+                                 float scale, const unsigned* qbits, int W, int R) {
     constexpr int KS = D / 16;       // k-steps of Q K^T
     constexpr int NT = DO / 8;       // output n-tiles
     constexpr int NB = TC_BK / 8;    // S n-tiles per key tile
@@ -270,9 +283,21 @@ __device__ void flash_prefill_tc(const u16* q, const u16* kc, const u16* vc, con
         tq4_lut_init<A>(lut);
         __syncthreads();
     }
+    // QSA: the tile's first query's trailing block start (later queries' start no earlier)
+    const unsigned part0 = qbits ? (prefix + q0 + 1) / (unsigned)R * (unsigned)R : 0u;
     for (unsigned k0 = 0; k0 < kv_end; k0 += TC_BK) {
         int nk = min(kv_end - k0, (unsigned)TC_BK);
         __syncthreads();
+        if (qbits && k0 + nk <= part0) {
+            // skip a key tile none of the block's queries selected (the decision is uniform)
+            const unsigned kb0 = k0 / (unsigned)R, nblk = (k0 + nk - 1) / (unsigned)R - kb0 + 1;
+            int any = 0;
+            for (unsigned i = threadIdx.x; i < nq * nblk && !any; i += blockDim.x) {
+                const unsigned row = q_start + q0 + i / nblk, blk = kb0 + i % nblk;
+                any = (qbits[(long)row * W + (blk >> 5)] >> (blk & 31)) & 1u;
+            }
+            if (!__syncthreads_or(any)) continue;
+        }
         // K: (key row, 4 dims) per item, lanes on consecutive dims; V: (key pair, 4 dims) per
         // item, lanes on the 16 key pairs: word (dim, pair) of the transposed tile. Batches of
         // TC_SB items: every load of a batch is issued before the first conversion.
@@ -413,8 +438,11 @@ __device__ void flash_prefill_tc(const u16* q, const u16* kc, const u16* vc, con
                 int kc_ = nb * 8 + 2 * t + e;
                 unsigned key = k0 + kc_;
                 float sc = F ? scale * ksc[kc_] : scale;
-                s[nb][e] = key <= qpos0 ? s[nb][e] * sc : -1e30f;
-                s[nb][e + 2] = key <= qpos1 ? s[nb][e + 2] * sc : -1e30f;
+                // rows past the tile's queries are never written: plain causal for them
+                const bool v0 = r0 < q0 + nq ? tc_visible(qbits, W, R, q_start + r0, key, qpos0) : key <= qpos0;
+                const bool v1 = r1 < q0 + nq ? tc_visible(qbits, W, R, q_start + r1, key, qpos1) : key <= qpos1;
+                s[nb][e] = v0 ? s[nb][e] * sc : -1e30f;
+                s[nb][e + 2] = v1 ? s[nb][e + 2] * sc : -1e30f;
             }
             mx0 = fmaxf(mx0, fmaxf(s[nb][0], s[nb][1]));
             mx1 = fmaxf(mx1, fmaxf(s[nb][2], s[nb][3]));
@@ -534,27 +562,27 @@ __device__ void flash_prefill_tc(const u16* q, const u16* kc, const u16* vc, con
 #define DEFINE_TC(SUFFIX, A, D)                                                                                \
     extern "C" __global__ void flash_prefill_tc_##SUFFIX##_d##D(                                               \
         const u16* q, const u16* k, const u16* v, const unsigned* slots, const unsigned* seqinfo,              \
-        const unsigned* tiles, u16* out, int H, int KVH, float scale) {                                        \
-        flash_prefill_tc<A, D, D, 0>(q, k, v, slots, seqinfo, tiles, out, H, KVH,      \
-                                                           scale);                                             \
+        const unsigned* tiles, u16* out, int H, int KVH, float scale, const unsigned* qbits, int W, int R) {                                        \
+        flash_prefill_tc<A, D, D, 0>(q, k, v, slots, seqinfo, tiles, out, H, KVH, \
+                                                           scale, qbits, W, R);                                             \
     }                                                                                                          \
     extern "C" __global__ void flash_prefill_tc_q8_##SUFFIX##_d##D(                                            \
         const u16* q, const u16* k, const u16* v, const unsigned* slots, const unsigned* seqinfo,              \
-        const unsigned* tiles, u16* out, int H, int KVH, float scale) {                                        \
-        flash_prefill_tc<A, D, D, 1>(q, k, v, slots, seqinfo, tiles, out, H, KVH,       \
-                                                                 scale);                                         \
+        const unsigned* tiles, u16* out, int H, int KVH, float scale, const unsigned* qbits, int W, int R) {                                        \
+        flash_prefill_tc<A, D, D, 1>(q, k, v, slots, seqinfo, tiles, out, H, KVH, \
+                                                                 scale, qbits, W, R);                                         \
     }                                                                                                             \
     extern "C" __global__ void flash_prefill_tc_q8i_##SUFFIX##_d##D(                                           \
         const u16* q, const u16* k, const u16* v, const unsigned* slots, const unsigned* seqinfo,                 \
-        const unsigned* tiles, u16* out, int H, int KVH, float scale) {                                           \
-        flash_prefill_tc<A, D, D, 1, 1>(q, k, v, slots, seqinfo, tiles, out, H, KVH,    \
-                                                          scale);                                              \
+        const unsigned* tiles, u16* out, int H, int KVH, float scale, const unsigned* qbits, int W, int R) {                                           \
+        flash_prefill_tc<A, D, D, 1, 1>(q, k, v, slots, seqinfo, tiles, out, H, KVH, \
+                                                          scale, qbits, W, R);                                              \
     }                                                                                                               \
     extern "C" __global__ void flash_prefill_tc_tq4_##SUFFIX##_d##D(                                            \
         const u16* q, const u16* k, const u16* v, const unsigned* slots, const unsigned* seqinfo,              \
-        const unsigned* tiles, u16* out, int H, int KVH, float scale) {                                        \
-        flash_prefill_tc<A, D, D, 2>(q, k, v, slots, seqinfo, tiles, out, H, KVH,       \
-                                                          scale);                                              \
+        const unsigned* tiles, u16* out, int H, int KVH, float scale, const unsigned* qbits, int W, int R) {                                        \
+        flash_prefill_tc<A, D, D, 2>(q, k, v, slots, seqinfo, tiles, out, H, KVH, \
+                                                          scale, qbits, W, R);                                              \
     }
 
 DEFINE_TC(bf16, ABF16, 64)
