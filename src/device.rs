@@ -1111,8 +1111,12 @@ fn check_paged_decode(d: &Device, dtype: DType) -> candle_core::Result<()> {
         // the row-shared kernel (verify steps on large pools), bf16 / f16 and int8 pools
         use crate::kvcache::KvFormat::{Model, Turbo4, Q8};
         for fmt in [Model, Q8, Turbo4] {
-            check_paged_decode_rows(d, dtype, fmt, 1, 530)?;
-            check_paged_decode_rows(d, dtype, fmt, 4, 701)?;
+            check_paged_decode_rows(d, dtype, fmt, 12, 1, 530)?;
+            check_paged_decode_rows(d, dtype, fmt, 12, 4, 701)?;
+            // 8 query heads per KV head (Qwen4): past the row-shared kernel's 48 columns, the
+            // per-row kernel for every pool format
+            check_paged_decode_rows(d, dtype, fmt, 16, 1, 530)?;
+            check_paged_decode_rows(d, dtype, fmt, 16, 4, 701)?;
         }
         check_tq4_write(d, dtype)?;
     }
@@ -1122,9 +1126,9 @@ fn check_paged_decode(d: &Device, dtype: DType) -> candle_core::Result<()> {
 /// `rows` token rows of one sequence in one step: row j attends to the first `len + j` slots of
 /// a shared table (several 256-position chunks, the last one ragged).
 #[cfg(feature = "cuda")]
-fn check_paged_decode_rows(d: &Device, dtype: DType, q8: crate::kvcache::KvFormat, rows: usize, len: usize) -> candle_core::Result<()> {
+fn check_paged_decode_rows(d: &Device, dtype: DType, q8: crate::kvcache::KvFormat, h: usize, rows: usize, len: usize) -> candle_core::Result<()> {
     let cpu = Device::Cpu;
-    let (h, kvh, hd, pool) = (12usize, 2usize, 256usize, 2000usize);
+    let (kvh, hd, pool) = (2usize, 256usize, 2000usize);
     let q = Tensor::randn(0f32, 1.0, (rows, h, hd), &cpu)?.to_dtype(dtype)?;
     let k = Tensor::randn(0f32, 1.0, (pool, kvh * hd), &cpu)?.to_dtype(dtype)?;
     let v = Tensor::randn(0f32, 1.0, (pool, kvh * hd), &cpu)?.to_dtype(dtype)?;

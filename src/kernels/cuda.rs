@@ -1098,13 +1098,11 @@ impl CustomOp3 for PagedDecode {
             let g_heads = h / kvh;
             let ncw = pool_slots.div_ceil(PD_WP).max(1);
             // large pools: the row-shared kernel for every step, single-row ones included (each
-            // row its own group), so a verify step reproduces single-token steps bit for bit
-            // (TurboQuant pools have no per-row kernel)
+            // row its own group), so a verify step reproduces single-token steps bit for bit.
+            // TurboQuant pools prefer it too; past 6 query heads per KV head (its 48 columns)
+            // they take the per-row kernel, which stages TQ4 rows as well
             let rows_kernel = (self.force_rows || fmt == KvFormat::Turbo4 || pool_slots >= attn_rows_min())
                 && g_heads * MAX_GEMV_ROWS <= 48;
-            if fmt == KvFormat::Turbo4 && !rows_kernel {
-                candle_core::bail!("paged decode: TurboQuant pools take at most 6 query heads per KV head");
-            }
             let own_links;
             let links = if !rows_kernel {
                 None
