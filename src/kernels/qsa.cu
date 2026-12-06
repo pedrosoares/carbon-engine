@@ -19,6 +19,9 @@
 //   knorm  [D]          k_layernorm weight (1 + w), model dtype
 //   cos/sin [P, HALF]   rope tables, model dtype; the first 2*HALF dims rotate (rotate-half)
 //   slots/starts        every sequence's slot table (starts [B+1])
+//   bpos/boff           (images, else null) block j of row b ropes at the (t, h, w) position
+//                       bpos[3 * (boff[b] + j) ..]: frequency f reads h if f % 3 == 1 and
+//                       f < 3 * S1, w if f % 3 == 2 and f < 3 * S2, else t (interleaved mRoPE)
 //   scores [B, MAXNB]   f32 scratch
 //   out_slots [B*(K+1)*R], out_starts [B+1]
 
@@ -106,7 +109,7 @@ template <class D>
 __device__ __forceinline__ void qsa_block_key(float* k, const typename D::T* pool, const typename D::T* knorm,
                                               const typename D::T* cosv, const typename D::T* sinv,
                                               const unsigned* sl, int j, int Dm, int HALF, int R, float eps, int lane,
-                                              float* rot) {
+                                              float* rot, const unsigned* bp, int S1, int S2) {
     float ss = 0.0f;
     for (int i = lane; i < Dm; i += 32) {
         float acc = 0.0f;
@@ -127,11 +130,13 @@ __device__ __forceinline__ void qsa_block_key(float* k, const typename D::T* poo
     }
     __syncwarp();
     // rope at the block's first position (rotate-half over the first 2*HALF dims)
+    // (bp: the block's own (t, h, w) position, each frequency from its axis)
     long pos = (long)j * R;
     for (int i = lane, n = 0; i < Dm; i += 32, ++n) {
         float v = k[i];
         if (i < 2 * HALF) {
             int f = i % HALF;
+            if (bp) pos = bp[3 * j + ((f % 3 == 1 && f < 3 * S1) ? 1 : (f % 3 == 2 && f < 3 * S2) ? 2 : 0)];
             float c = D::load(cosv, pos * HALF + f), s = D::load(sinv, pos * HALF + f);
             v = i < HALF ? k[i] * c - k[i + HALF] * s : k[i] * c + k[i - HALF] * s;
             typename D::T tmp;
@@ -160,9 +165,10 @@ template <class D>
 __device__ __forceinline__ void qsa_block_score(const float* sq, float* k, const typename D::T* pool,
                                                 const typename D::T* knorm, const typename D::T* cosv,
                                                 const typename D::T* sinv, const unsigned* sl, float* sc, int j,
-                                                int Dm, int HALF, int NH, int R, float eps, int lane) {
+                                                int Dm, int HALF, int NH, int R, float eps, int lane,
+                                                const unsigned* bp, int S1, int S2) {
     float rot[QSA_MAX_D / 32];
-    qsa_block_key<D>(k, pool, knorm, cosv, sinv, sl, j, Dm, HALF, R, eps, lane, rot);
+    qsa_block_key<D>(k, pool, knorm, cosv, sinv, sl, j, Dm, HALF, R, eps, lane, rot, bp, S1, S2);
     const float v = qsa_key_score(sq, rot, Dm, NH, lane);
     if (lane == 0) sc[j] = v;
     __syncwarp();
@@ -180,7 +186,7 @@ template <class D>
 __device__ void qsa_score(const typename D::T* q, const typename D::T* pool, const typename D::T* knorm,
                           const typename D::T* cosv, const typename D::T* sinv, const unsigned* slots,
                           const unsigned* starts, float* scores, int NH, int Dm, int HALF, int K, int R, int MAXNB,
-                          float eps, int B) {
+                          float eps, int B, const unsigned* bpos, const unsigned* boff, int S1, int S2) {
     extern __shared__ float sq[];  // [QSA_RG][NH * Dm]
     __shared__ float sk[QSA_WARPS][QSA_MAX_D];
     const int b0 = blockIdx.y * QSA_RG, t = threadIdx.x, warp = t / 32, lane = t % 32;
@@ -212,7 +218,8 @@ __device__ void qsa_score(const typename D::T* q, const typename D::T* pool, con
         bool same = have != nullptr;
         for (int i = 0; same && i < R; ++i) same = sl[j * R + i] == have[j * R + i];
         if (!same) {
-            qsa_block_key<D>(sk[warp], pool, knorm, cosv, sinv, sl, j, Dm, HALF, R, eps, lane, rot);
+            const unsigned* bp = bpos ? bpos + 3L * boff[b0 + r] : nullptr;
+            qsa_block_key<D>(sk[warp], pool, knorm, cosv, sinv, sl, j, Dm, HALF, R, eps, lane, rot, bp, S1, S2);
             have = sl;
         }
         const float v = qsa_key_score(sq + r * NH * Dm, rot, Dm, NH, lane);
@@ -224,7 +231,8 @@ template <class D>
 __device__ void qsa_select(const typename D::T* q, const typename D::T* pool, const typename D::T* knorm,
                            const typename D::T* cosv, const typename D::T* sinv, const unsigned* slots,
                            const unsigned* starts, float* scores, unsigned* out_slots, unsigned* out_starts,
-                           int NH, int Dm, int HALF, int K, int R, int MAXNB, float eps, int scored) {
+                           int NH, int Dm, int HALF, int K, int R, int MAXNB, float eps, int scored,
+                           const unsigned* bpos, const unsigned* boff, int S1, int S2) {
     __shared__ float sq[QSA_MAX_NH * QSA_MAX_D];
     __shared__ float sk[QSA_SEL_MAX / 32][QSA_MAX_D];
     __shared__ unsigned hist[256];
@@ -249,7 +257,8 @@ __device__ void qsa_select(const typename D::T* q, const typename D::T* pool, co
     if (!scored) {
         for (int i = t; i < NH * Dm; i += NT) sq[i] = D::load(q, (long)b * NH * Dm + i);
         __syncthreads();
-        for (int j = warp; j < nb; j += NW) qsa_block_score<D>(sq, sk[warp], pool, knorm, cosv, sinv, sl, scores + (long)b * MAXNB, j, Dm, HALF, NH, R, eps, lane);
+        const unsigned* bp = bpos ? bpos + 3L * boff[b] : nullptr;
+        for (int j = warp; j < nb; j += NW) qsa_block_score<D>(sq, sk[warp], pool, knorm, cosv, sinv, sl, scores + (long)b * MAXNB, j, Dm, HALF, NH, R, eps, lane, bp, S1, S2);
     }
     __syncthreads();
     const float* sc = scores + (long)b * MAXNB;
@@ -339,15 +348,18 @@ __device__ void qsa_select(const typename D::T* q, const typename D::T* pool, co
     extern "C" __global__ void qsa_select_##SUFFIX(                                                            \
         const D::T* q, const D::T* pool, const D::T* knorm, const D::T* cosv, const D::T* sinv,               \
         const unsigned* slots, const unsigned* starts, float* scores, unsigned* out_slots, unsigned* out_starts, \
-        int NH, int Dm, int HALF, int K, int R, int MAXNB, float eps, int scored) {                            \
+        int NH, int Dm, int HALF, int K, int R, int MAXNB, float eps, int scored, const unsigned* bpos,         \
+        const unsigned* boff, int S1, int S2) {                                                                \
         qsa_select<D>(q, pool, knorm, cosv, sinv, slots, starts, scores, out_slots, out_starts, NH, Dm, HALF, K, \
-                      R, MAXNB, eps, scored);                                                                  \
+                      R, MAXNB, eps, scored, bpos, boff, S1, S2);                                              \
     }                                                                                                          \
     extern "C" __global__ void qsa_score_##SUFFIX(const D::T* q, const D::T* pool, const D::T* knorm,          \
                                                   const D::T* cosv, const D::T* sinv, const unsigned* slots,   \
                                                   const unsigned* starts, float* scores, int NH, int Dm,       \
-                                                  int HALF, int K, int R, int MAXNB, float eps, int B) {       \
-        qsa_score<D>(q, pool, knorm, cosv, sinv, slots, starts, scores, NH, Dm, HALF, K, R, MAXNB, eps, B);    \
+                                                  int HALF, int K, int R, int MAXNB, float eps, int B,         \
+                                                  const unsigned* bpos, const unsigned* boff, int S1, int S2) { \
+        qsa_score<D>(q, pool, knorm, cosv, sinv, slots, starts, scores, NH, Dm, HALF, K, R, MAXNB, eps, B, bpos, \
+                     boff, S1, S2);                                                                            \
     }
 
 DEFINE_QSA(f32, F32)

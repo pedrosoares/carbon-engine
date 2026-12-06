@@ -1306,6 +1306,129 @@ fn qsa_prefill_selection_matches_host() {
     }
 }
 
+/// The CUDA QSA decode selection (`qsa_select`) with image (mRoPE) block positions picks what
+/// an f32 host reference picks: each block key ropes at its own (t, h, w) position, frequency f
+/// from axis h if f % 3 == 1 and f < 3 * s1, w if f % 3 == 2 and f < 3 * s2, else t. Rows: two
+/// of one sequence's verify step (with an image) and a text-only sequence.
+#[cfg(feature = "cuda")]
+#[test]
+fn qsa_decode_selection_mrope_matches_host() {
+    use candle_core::{Device, Tensor};
+    use carbon_engine::kernels::cuda::{qsa_select, QsaTables};
+    if std::env::var("CARBON_TEST_DEVICE").as_deref() != Ok("cuda") {
+        return;
+    }
+    let dev = Device::new_cuda(0).unwrap();
+    let (nh, d, half, r, topk, hw) = (4usize, 128usize, 32usize, 4usize, 100usize, [11usize, 10usize]);
+    let mut seed = 777u64;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+    };
+    let slots_n = 6000usize;
+    let pool: Vec<f32> = (0..slots_n * d).map(|_| rnd()).collect();
+    let knorm: Vec<f32> = (0..d).map(|_| 1.0 + 0.3 * rnd()).collect();
+    let max_pos = 4096usize;
+    let ang = |p: usize, f: usize| p as f64 * 10000f64.powf(-(f as f64) / half as f64);
+    let cos: Vec<f32> = (0..max_pos * half).map(|i| ang(i / half, i % half).cos() as f32).collect();
+    let sin: Vec<f32> = (0..max_pos * half).map(|i| ang(i / half, i % half).sin() as f32).collect();
+    // sequence A (slots 0..3001, an image over blocks 100..400: t fixed, h/w a 30 x 10 grid,
+    // text after it shifted back) and sequence B (text, slots 3001..5501)
+    let image_pos = |j: usize| -> [u32; 3] {
+        let p = j * r;
+        if j < 100 {
+            [p as u32; 3]
+        } else if j < 400 {
+            let k = j - 100;
+            [400, 400 + (k / 10) as u32, 400 + (k % 10) as u32]
+        } else {
+            [(p - 1200 + 30) as u32; 3]
+        }
+    };
+    let (a_len, b_len) = (3001usize, 2500usize);
+    let a_slots: Vec<u32> = (0..a_len as u32).collect();
+    let b_slots: Vec<u32> = (a_len as u32..(a_len + b_len) as u32).collect();
+    // rows: A sees 3000 then 3001 tokens (a verify step), B its 2500
+    let rows: Vec<(&[u32], bool)> = vec![(&a_slots[..3000], true), (&a_slots[..3001], true), (&b_slots[..], false)];
+    let (mut slots, mut starts) = (vec![], vec![0u32]);
+    for (sl, _) in &rows {
+        slots.extend_from_slice(sl);
+        starts.push(slots.len() as u32);
+    }
+    let mut bpos: Vec<u32> = (0..a_len / r).flat_map(image_pos).collect();
+    let b_first = (bpos.len() / 3) as u32;
+    bpos.extend((0..b_len / r).flat_map(|j| [(j * r) as u32; 3]));
+    let boff = vec![0u32, 0, b_first];
+    let q: Vec<f32> = (0..rows.len() * nh * d).map(|_| rnd()).collect();
+
+    let t = |v: &[f32], shape: (usize, usize)| Tensor::from_vec(v.to_vec(), shape, &dev).unwrap();
+    let (pool_t, cos_t, sin_t) = (t(&pool, (slots_n, d)), t(&cos, (max_pos, half)), t(&sin, (max_pos, half)));
+    let knorm_t = Tensor::from_vec(knorm.clone(), d, &dev).unwrap();
+    let (nsl, nst) = (slots.len(), starts.len());
+    let slots_t = Tensor::from_vec(slots, nsl, &dev).unwrap();
+    let starts_t = Tensor::from_vec(starts, nst, &dev).unwrap();
+    let nbp = bpos.len() / 3;
+    let bpos_t = Tensor::from_vec(bpos.clone(), (nbp, 3), &dev).unwrap();
+    let boff_t = Tensor::from_vec(boff.clone(), 3, &dev).unwrap();
+    let q_t = Tensor::from_vec(q.clone(), (rows.len(), nh, d), &dev).unwrap();
+    let tables = QsaTables {
+        pool: &pool_t,
+        knorm: &knorm_t,
+        cos: &cos_t,
+        sin: &sin_t,
+        slots: &slots_t,
+        starts: &starts_t,
+        topk,
+        ratio: r,
+        max_blocks: slots_n / r + 1,
+        eps: 1e-6,
+        mrope: Some((&bpos_t, &boff_t, hw)),
+    };
+    let (out, out_starts) = qsa_select(&q_t, &tables).unwrap();
+    let out: Vec<u32> = out.to_vec1().unwrap();
+    let out_starts: Vec<u32> = out_starts.to_vec1().unwrap();
+
+    let axis = |f: usize| if f % 3 == 1 && f < 3 * hw[0] { 1 } else if f % 3 == 2 && f < 3 * hw[1] { 2 } else { 0 };
+    for (row, (sl, _)) in rows.iter().enumerate() {
+        let nb = sl.len() / r;
+        let scores: Vec<f32> = (0..nb)
+            .map(|j| {
+                let mut k: Vec<f32> = (0..d).map(|i| (0..r).map(|x| pool[sl[j * r + x] as usize * d + i]).sum::<f32>() / r as f32).collect();
+                let inv = 1.0 / (k.iter().map(|v| v * v).sum::<f32>() / d as f32 + 1e-6).sqrt();
+                k.iter_mut().zip(&knorm).for_each(|(v, w)| *v *= inv * w);
+                let p = &bpos[3 * (boff[row] as usize + j)..];
+                let rot: Vec<f32> = (0..d)
+                    .map(|i| {
+                        if i >= 2 * half {
+                            return k[i];
+                        }
+                        let f = i % half;
+                        let at = p[axis(f)] as usize * half + f;
+                        let (c, s) = (cos[at], sin[at]);
+                        if i < half { k[i] * c - k[i + half] * s } else { k[i] * c + k[i - half] * s }
+                    })
+                    .collect();
+                let qr = &q[row * nh * d..(row + 1) * nh * d];
+                (0..nh).map(|h| (0..d).map(|i| qr[h * d + i] * rot[i]).sum::<f32>().max(0.0)).sum::<f32>() / (d as f32).sqrt()
+            })
+            .collect();
+        let mut order: Vec<usize> = (0..nb).collect();
+        order.sort_by(|&a, &c| scores[c].total_cmp(&scores[a]).then(a.cmp(&c)));
+        let kth = scores[order[topk - 1]];
+        let got = &out[out_starts[row] as usize..out_starts[row + 1] as usize];
+        assert_eq!(got.len(), topk * r + sl.len() % r, "row {row}");
+        let picked: Vec<usize> = got[..topk * r].chunks(r).map(|c| ((c[0] - sl[0]) / r as u32) as usize).collect();
+        // f32 summation order: a block may swap with one whose score is within rounding
+        for &j in &picked {
+            assert!(scores[j] >= kth - 1e-4 * kth.abs().max(1.0), "row {row}: block {j} ({}) below the k-th score {kth}", scores[j]);
+        }
+        let want: std::collections::HashSet<usize> = order[..topk].iter().copied().collect();
+        let same = picked.iter().filter(|j| want.contains(j)).count();
+        assert!(same >= topk - 2, "row {row}: {same} of {topk} blocks agree");
+        assert_eq!(&got[topk * r..], &sl[nb * r..], "row {row}: trailing partial block");
+    }
+}
+
 /// The grouped tensor-core prefill MoE (`moe_grouped`) equals dequantize + f32 matmul per
 /// expert: runs longer than a tile, a partial tile and a single pair.
 #[cfg(feature = "cuda")]

@@ -126,6 +126,9 @@ pub struct DeviceBatch {
     pub rotary: Rotary,
     /// `BatchMeta::mrope_layout`: per sequence, where QSA block keys rotate when it has images.
     pub mrope_layout: Vec<crate::images::MropePositions>,
+    /// The QSA selection kernel's block positions for `mrope_layout`, built by the first layer
+    /// that needs them (`Indexer::block_positions`).
+    pub qsa_block_pos: std::sync::OnceLock<Option<(Tensor, Tensor)>>,
     /// Qwen3.8 PLE n-gram embeddings `[T, ple_dim]`, one per PLE layer of the stage.
     pub ple_emb: Vec<Tensor>,
     /// Multi-token decode steps (some sequence has 2..=MULTI_DECODE_MAX new tokens, on the
@@ -210,6 +213,7 @@ impl DeviceBatch {
             tokens: self.tokens.clone(),
             rotary: self.rotary.clone(),
             mrope_layout: self.mrope_layout.clone(),
+            qsa_block_pos: std::sync::OnceLock::new(),
             ple_emb: self.ple_emb.iter().map(|t| t.copy()).collect::<candle_core::Result<_>>()?,
             substeps: match &self.substeps {
                 Some((steps, order)) => Some((
@@ -516,6 +520,7 @@ impl DeviceBatch {
             tokens: meta.tokens.clone(),
             rotary: rotary.clone(),
             mrope_layout: meta.mrope_layout.clone(),
+            qsa_block_pos: std::sync::OnceLock::new(),
             ple_emb: vec![],
             substeps,
             chain,
@@ -639,10 +644,19 @@ impl Indexer {
     fn select_device(&self, q: &Tensor, b: &DeviceBatch, pool: &Tensor) -> Option<Result<PagedCtx>> {
         use crate::kernels::cuda;
         let pc = b.paged.as_ref()?;
-        // the kernel rotates block keys at 1-D positions
-        if !q.device().is_cuda() || !cuda::qsa_select_supported(self.heads, self.dim) || !b.mrope_layout.is_empty() {
+        // one slot table per query row (not the shared per-sequence tables)
+        if !q.device().is_cuda() || !cuda::qsa_select_supported(self.heads, self.dim) || pc.starts.dim(0).ok()? != q.dim(0).ok()? + 1 {
             return None;
         }
+        // images: every block ropes at its own (t, h, w) position
+        let mrope = if b.mrope_layout.iter().any(|m| !m.is_empty()) {
+            let hw = b.rotary.mrope_hw()?;
+            let built = b.qsa_block_pos.get_or_init(|| self.block_positions(b, q.device()).ok());
+            let (pos, off) = built.as_ref()?;
+            Some((pos, off, hw))
+        } else {
+            None
+        };
         let (cos, sin) = b.rotary.tables();
         let (knorm, eps) = self.k_norm.parts();
         let t = cuda::QsaTables {
@@ -656,12 +670,36 @@ impl Indexer {
             ratio: self.ratio,
             max_blocks: pool.dim(0).ok()? / self.ratio + 1,
             eps,
+            mrope,
         };
         Some(
             cuda::qsa_select(&q.to_dtype(pool.dtype()).ok()?, &t)
                 .map(|(slots, starts)| PagedCtx { slots, starts })
                 .map_err(anyhow::Error::from),
         )
+    }
+
+    /// Per-block (t, h, w) rope positions of the batch's sequences (u32 `[N, 3]`), and for each
+    /// query row the index of its sequence's first block in them (u32 `[rows]`).
+    #[cfg(feature = "cuda")]
+    fn block_positions(&self, b: &DeviceBatch, device: &Device) -> Result<(Tensor, Tensor)> {
+        let r = self.ratio;
+        let (mut pos, mut off) = (Vec::new(), Vec::new());
+        for (si, s) in b.seqs.iter().enumerate() {
+            let first = (pos.len() / 3) as u32;
+            let m = b.mrope_layout.get(si).filter(|m| !m.is_empty());
+            for j in 0..s.kv_len / r {
+                let p = m.map_or([(j * r) as u32; 3], |m| m.at(j * r));
+                pos.extend_from_slice(&p);
+            }
+            off.extend(std::iter::repeat_n(first, s.q_len));
+        }
+        if pos.is_empty() {
+            pos.extend_from_slice(&[0; 3]);
+        }
+        let n = pos.len() / 3;
+        let rows = off.len();
+        Ok((Tensor::from_vec(pos, (n, 3), device)?, Tensor::from_vec(off, rows, device)?))
     }
 
     /// What each sequence's queries may attend to, chosen on the host.
@@ -965,21 +1003,44 @@ impl Attention {
     /// QSA: queries restricted to the indexer's selection.
     fn attend_selected(&self, q: &Tensor, b: &DeviceBatch, kv: &LayerKv, sel: &[Selection]) -> Result<Tensor> {
         let device = q.device();
-        // a decode batch goes through the fused paged kernel with per-sequence slot lists
+        // a decode batch goes through the fused paged kernel with one slot list per query row:
+        // a multi-token step (speculative verify) gives each row its own selection and causal end
         if b.paged.is_some() {
             let mut slots = Vec::new();
             let mut starts = vec![0u32];
             for (s, x) in b.seqs.iter().zip(sel) {
-                match x {
-                    Selection::Slots(v) => slots.extend_from_slice(v),
-                    _ => slots.extend_from_slice(&s.slots[..s.kv_len]),
+                let first = s.kv_len - s.q_len;
+                let words: Option<(Vec<u32>, usize)> = match x {
+                    Selection::Blocks(QsaRows { bits: Some(bits), .. }) => Some((bits.flatten_all()?.to_vec1()?, bits.dim(1)?)),
+                    _ => None,
+                };
+                for i in 0..s.q_len {
+                    let end = first + i + 1;
+                    match x {
+                        Selection::Slots(v) => slots.extend_from_slice(v),
+                        Selection::All => slots.extend_from_slice(&s.slots[..end]),
+                        Selection::Blocks(rows) => {
+                            let r = rows.ratio;
+                            let visible = end / r;
+                            let mut take = |k: usize| slots.extend_from_slice(&s.slots[k * r..(k + 1) * r]);
+                            match (&words, rows.blocks.get(i)) {
+                                (Some((w, n)), _) => {
+                                    let row = &w[i * n..(i + 1) * n];
+                                    (0..visible).filter(|&k| row[k / 32] >> (k % 32) & 1 == 1).for_each(&mut take);
+                                }
+                                (None, Some(Some(list))) => list.iter().for_each(|&k| take(k as usize)),
+                                (None, _) => (0..visible).for_each(&mut take),
+                            }
+                            slots.extend_from_slice(&s.slots[visible * r..end]);
+                        }
+                    }
+                    starts.push(slots.len() as u32);
                 }
-                starts.push(slots.len() as u32);
             }
-            let n = slots.len();
+            let (n, rows) = (slots.len(), starts.len());
             let pc = PagedCtx {
                 slots: Tensor::from_vec(slots, n, device)?,
-                starts: Tensor::from_vec(starts, b.seqs.len() + 1, device)?,
+                starts: Tensor::from_vec(starts, rows, device)?,
             };
             if let Some(o) = self.decode_fused(q, &pc, kv, None) {
                 return Ok(o);

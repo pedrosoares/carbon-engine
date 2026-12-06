@@ -3440,6 +3440,9 @@ pub struct QsaTables<'a> {
     /// Capacity of the per-sequence score scratch (blocks); >= any sequence's block count.
     pub max_blocks: usize,
     pub eps: f32,
+    /// Images: per-block (t, h, w) rope positions (u32 `[N, 3]`) and each row's first block in
+    /// it (u32 `[B]`), with the interleaved mRoPE sections `[h, w]`. None: block j ropes at j*R.
+    pub mrope: Option<(&'a Tensor, &'a Tensor, [usize; 2])>,
 }
 
 struct QsaSelect<'a>(&'a QsaTables<'a>);
@@ -3500,6 +3503,15 @@ impl candle_core::CustomOp1 for QsaSelect<'_> {
             shared_mem_bytes: (4 * nh * d * 4) as u32,
         };
         let b32 = b as i32;
+        let (bpos, boff, s1, s2) = match t.mrope {
+            None => (0u64, 0u64, 0i32, 0i32),
+            Some((pos, off, [s1, s2])) => {
+                if off.dims1()? != b || pos.dim(1)? != 3 || pos.dtype() != DType::U32 || off.dtype() != DType::U32 {
+                    candle_core::bail!("qsa select: mrope positions need u32 [N, 3] and [{b}] offsets");
+                }
+                (raw_ptr(pos)?, raw_ptr(off)?, s1 as i32, s2 as i32)
+            }
+        };
         macro_rules! go {
             ($ty:ty) => {{
                 let qv = view::<$ty>(q, ql)?;
@@ -3519,6 +3531,10 @@ impl candle_core::CustomOp1 for QsaSelect<'_> {
                     }
                     bld.arg(&t.eps);
                     bld.arg(&b32);
+                    bld.arg(&bpos);
+                    bld.arg(&boff);
+                    bld.arg(&s1);
+                    bld.arg(&s2);
                     unsafe { bld.launch(cfg_s) }.w()?;
                 }
                 let mut bld = f.builder();
@@ -3537,6 +3553,10 @@ impl candle_core::CustomOp1 for QsaSelect<'_> {
                 }
                 bld.arg(&t.eps);
                 bld.arg(&scored);
+                bld.arg(&bpos);
+                bld.arg(&boff);
+                bld.arg(&s1);
+                bld.arg(&s2);
                 unsafe { bld.launch(cfg) }.w()?;
             }};
         }

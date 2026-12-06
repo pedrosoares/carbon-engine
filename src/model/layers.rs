@@ -164,6 +164,8 @@ pub struct Rotary {
     max_pos: usize,
     /// Interleaved mRoPE: per frequency, 1.0 where it reads the (t, h, w) axis, `[1, half]`.
     mrope: Option<[Tensor; 3]>,
+    /// `mrope_section` (`[t, h, w]` frequency counts) when `mrope` is set.
+    sections: Option<[usize; 3]>,
 }
 
 pub fn rope_inv_freq(cfg: &ModelConfig) -> Vec<f64> {
@@ -270,7 +272,7 @@ impl Rotary {
             }
             None => None,
         };
-        Ok(Self { cos, sin, max_pos, mrope })
+        Ok(Self { cos, sin, max_pos, mrope, sections: cfg.mrope_section })
     }
 
     /// cos/sin rows for (t, h, w) positions `[T, 3]`: each frequency from its axis' position.
@@ -292,6 +294,11 @@ impl Rotary {
     }
 
     /// The whole `[max_pos, rotary_dim/2]` cos and sin tables.
+    /// Interleaved mRoPE: the `[h, w]` sections (frequency f < 3 * s reads that axis).
+    pub fn mrope_hw(&self) -> Option<[usize; 2]> {
+        self.sections.map(|s| [s[1], s[2]])
+    }
+
     pub fn tables(&self) -> (&Tensor, &Tensor) {
         (&self.cos, &self.sin)
     }

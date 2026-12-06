@@ -24,7 +24,7 @@ fn main() -> anyhow::Result<()> {
     let slots = Tensor::from_vec(slots, n, &dev)?;
     let starts = Tensor::from_vec(starts, rows + 1, &dev)?;
     let q = Tensor::randn(0f32, 1.0, (rows, nh, d), &dev)?.to_dtype(DType::BF16)?;
-    let t = QsaTables { pool: &pool, knorm: &knorm, cos: &cos, sin: &sin, slots: &slots, starts: &starts, topk, ratio: r, max_blocks: slots_n / r + 1, eps: 1e-6 };
+    let t = QsaTables { pool: &pool, knorm: &knorm, cos: &cos, sin: &sin, slots: &slots, starts: &starts, topk, ratio: r, max_blocks: slots_n / r + 1, eps: 1e-6, mrope: None };
     for _ in 0..5 {
         qsa_select(&q, &t)?;
     }
