@@ -15,11 +15,12 @@ fn weight(kind: KKind, rows: usize, cols: usize, dev: &Device) -> anyhow::Result
     for b in bytes.chunks_exact_mut(block) {
         let d = half::f16::from_f32(0.001).to_le_bytes();
         match kind {
-            KKind::Q4K => {
+            KKind::Q4K | KKind::Q5K => {
                 b[0..2].copy_from_slice(&d);
                 b[2..4].copy_from_slice(&d);
             }
             KKind::Q6K => b[208..210].copy_from_slice(&d),
+            KKind::Q8 => (0..8).for_each(|g| b[2 * g..2 * g + 2].copy_from_slice(&d)),
         }
     }
     let q = KQuant { kind, data: Tensor::from_vec(bytes, (rows, row_bytes), &Device::Cpu)?, rows, cols };

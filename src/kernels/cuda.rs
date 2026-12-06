@@ -1098,13 +1098,11 @@ impl CustomOp3 for PagedDecode {
             let g_heads = h / kvh;
             let ncw = pool_slots.div_ceil(PD_WP).max(1);
             // large pools: the row-shared kernel for every step, single-row ones included (each
-            // row its own group), so a verify step reproduces single-token steps bit for bit
-            // (TurboQuant pools have no per-row kernel)
+            // row its own group), so a verify step reproduces single-token steps bit for bit.
+            // TurboQuant pools prefer it too; past 6 query heads per KV head (its 48 columns)
+            // they take the per-row kernel, which stages TQ4 rows as well
             let rows_kernel = (self.force_rows || fmt == KvFormat::Turbo4 || pool_slots >= attn_rows_min())
                 && g_heads * MAX_GEMV_ROWS <= 48;
-            if fmt == KvFormat::Turbo4 && !rows_kernel {
-                candle_core::bail!("paged decode: TurboQuant pools take at most 6 query heads per KV head");
-            }
             let own_links;
             let links = if !rows_kernel {
                 None
@@ -1492,6 +1490,8 @@ pub enum ExpertProj {
         scale: Tensor,
         global: f32,
     },
+    /// GGUF K-quant rows as the dense K-quant kernels read them (Q6_K blocks padded).
+    KQuant(crate::gguf::KQuant),
 }
 
 impl ExpertProj {
@@ -1500,6 +1500,7 @@ impl ExpertProj {
             Self::Dense(_) => (0, "dense"),
             Self::Fp8 { .. } => (1, "fp8"),
             Self::Nvfp4 { .. } => (2, "nvfp4"),
+            Self::KQuant(_) => (3, "kq"),
         }
     }
     /// (rows, cols) of the logical weight.
@@ -1510,6 +1511,7 @@ impl ExpertProj {
                 let (n, half) = packed.dims2()?;
                 (n, half * 2)
             }
+            Self::KQuant(q) => (q.rows, q.cols),
         })
     }
 }
@@ -1598,6 +1600,19 @@ impl MoeTable {
                         glob[e * 3 + j] = *global;
                         (raw_ptr(packed)?, raw_ptr(scale)?)
                     }
+                    ExpertProj::KQuant(q) => {
+                        // the kernel's geometry carries the kind: one per projection group
+                        let g = &mut geo[usize::from(j == 2)];
+                        let kind = [q.kind as i32, 1, 1];
+                        if g.is_some_and(|g| g != kind) {
+                            candle_core::bail!("moe table: experts differ in k-quant type");
+                        }
+                        if q.cols % 256 != 0 || q.data.dims2()? != (q.rows, q.cols / 256 * q.kind.block_bytes()) {
+                            candle_core::bail!("moe table: bad k-quant expert layout");
+                        }
+                        *g = Some(kind);
+                        (raw_ptr(&q.data)?, 0)
+                    }
                 };
                 tab[e * 6 + 2 * j] = w as i64;
                 tab[e * 6 + 2 * j + 1] = s as i64;
@@ -1649,6 +1664,13 @@ impl MoeTable {
                     candle_core::bail!("moe table: gate and up differ in fp8 block layout");
                 }
                 *g = [sc, b0, b1];
+            }
+            if let ExpertProj::KQuant(q) = p {
+                let g = &mut geo[usize::from(j == 2)];
+                if j == 1 && g[0] != q.kind as i32 {
+                    candle_core::bail!("moe table: gate and up differ in k-quant type");
+                }
+                *g = [q.kind as i32, 1, 1];
             }
         }
         if fname == "nvfp4" && (hidden % 16 != 0 || inter % 16 != 0) {
@@ -1768,8 +1790,17 @@ impl CustomOp2 for MoeCompute<'_> {
         let dev = x.device().clone();
         let sfx = suffix(dtype)?;
         // NVFP4 with the activations staged in shared memory (48 KiB without opt-in)
-        let fast = tb.fname == "nvfp4" && h * 4 <= 48 * 1024 && k * i * 4 <= 48 * 1024;
-        let fname = if fast { "nvfp4v" } else { tb.fname };
+        let fits = h * 4 <= 48 * 1024 && k * i * 4 <= 48 * 1024;
+        let fast = tb.fname == "nvfp4" && fits;
+        // K-quant experts: whole super-blocks per row, inputs staged in shared memory
+        let kqv = tb.fname == "kq" && fits && h % 256 == 0 && i % 256 == 0 && std::env::var("CARBON_MOE_KQV").map_or(true, |v| v != "0");
+        let fname = if fast {
+            "nvfp4v"
+        } else if kqv {
+            "kqv"
+        } else {
+            tb.fname
+        };
         let f_gu = dev.get_or_load_custom_func(
             &format!("moe_gate_up_{fname}_{sfx}"),
             "carbon_moe",
@@ -1794,7 +1825,40 @@ impl CustomOp2 for MoeCompute<'_> {
             ($ty:ty) => {{
                 let xv = view::<$ty>(x, xl)?;
                 let out = unsafe { dev.alloc::<$ty>(t * h)? };
-                if t > 0 && fast {
+                if t > 0 && kqv {
+                    const ROWS: usize = 16; // KQV_ROWS in moe.cu
+                    let mut b = f_gu.builder();
+                    b.arg(&tab);
+                    b.arg(&xv);
+                    b.arg(&ids);
+                    b.arg(&act);
+                    b.arg(&k32);
+                    b.arg(&i32_);
+                    b.arg(&h32);
+                    b.arg(&gsc);
+                    let cfg = LaunchConfig {
+                        grid_dim: (i.div_ceil(ROWS) as u32, p as u32, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: (h * 4) as u32,
+                    };
+                    unsafe { b.launch(cfg) }.w()?;
+                    let mut b = f_dn.builder();
+                    b.arg(&tab);
+                    b.arg(&act);
+                    b.arg(&ids);
+                    b.arg(&wts);
+                    b.arg(&out);
+                    b.arg(&k32);
+                    b.arg(&i32_);
+                    b.arg(&h32);
+                    b.arg(&dsc);
+                    let cfg = LaunchConfig {
+                        grid_dim: (h.div_ceil(ROWS) as u32, t as u32, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: (k * i * 4) as u32,
+                    };
+                    unsafe { b.launch(cfg) }.w()?;
+                } else if t > 0 && fast {
                     let mut b = f_gu.builder();
                     b.arg(&tab);
                     b.arg(&glob);
@@ -2237,10 +2301,14 @@ pub fn moe_grouped_supported(table: &MoeTable, dtype: DType, dev: &candle_core::
     static ENV: OnceLock<bool> = OnceLock::new();
     let on = *ENV.get_or_init(|| std::env::var("CARBON_MOE_TC").map_or(true, |v| v != "0"));
     let candle_core::Device::Cuda(d) = dev else { return false };
-    on && table.fname == "nvfp4"
+    let fmt_ok = match table.fname {
+        "nvfp4" => table.hidden % 32 == 0 && table.inter % 32 == 0,
+        // K-quant rows are whole 256-weight super-blocks
+        "kq" => table.hidden % 256 == 0 && table.inter % 256 == 0,
+        _ => false,
+    };
+    on && fmt_ok
         && dtype == DType::BF16
-        && table.hidden % 32 == 0
-        && table.inter % 32 == 0
         && d.cuda_stream().context().compute_capability().is_ok_and(|(major, _)| major >= 8)
 }
 
@@ -2267,6 +2335,41 @@ pub fn moe_grouped(
     let (h, i) = (table.hidden as i32, table.inter as i32);
     let (tab, glob) = (raw_ptr(&table.tab)?, raw_ptr(&table.glob)?);
     let (px, pw, pt, pa, py) = (raw_ptr(xs)?, raw_ptr(wts)?, raw_ptr(tiles)?, raw_ptr(act)?, raw_ptr(y)?);
+    if table.fname == "kq" {
+        let (kgu, kdn) = (table.geo_gu[0], table.geo_dn[0]);
+        let f = dev.get_or_load_custom_func("moe_grouped_gate_up_kq_bf16", "carbon_moe_tc", moe_tc_ptx()?)?;
+        let mut b = stream.launch_builder(&f);
+        b.arg(&tab);
+        b.arg(&px);
+        b.arg(&pt);
+        b.arg(&pa);
+        b.arg(&i);
+        b.arg(&h);
+        b.arg(&kgu);
+        let cfg = LaunchConfig {
+            grid_dim: (ntiles as u32, (table.inter as u32).div_ceil(64), 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe { b.launch(cfg) }.w()?;
+        let f = dev.get_or_load_custom_func("moe_grouped_down_kq_bf16", "carbon_moe_tc", moe_tc_ptx()?)?;
+        let mut b = stream.launch_builder(&f);
+        b.arg(&tab);
+        b.arg(&pa);
+        b.arg(&pw);
+        b.arg(&pt);
+        b.arg(&py);
+        b.arg(&i);
+        b.arg(&h);
+        b.arg(&kdn);
+        let cfg = LaunchConfig {
+            grid_dim: (ntiles as u32, (table.hidden as u32).div_ceil(64), 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe { b.launch(cfg) }.w()?;
+        return Ok(());
+    }
     let f = dev.get_or_load_custom_func("moe_grouped_gate_up_bf16", "carbon_moe_tc", moe_tc_ptx()?)?;
     let mut b = stream.launch_builder(&f);
     b.arg(&tab);
@@ -2787,6 +2890,8 @@ struct FlashPrefill<'a> {
     tiles: &'a Tensor,
     kv_heads: usize,
     scale: f32,
+    /// QSA: per query row, its selected key blocks (`[T, W]` u32 bits) and the block size.
+    qsa: Option<(&'a Tensor, usize)>,
 }
 
 impl CustomOp3 for FlashPrefill<'_> {
@@ -2837,6 +2942,17 @@ impl CustomOp3 for FlashPrefill<'_> {
         let n_tiles = tiles.len() / 2;
         let dev = q.device().clone();
         let tc = prefill_on_tensor_cores(&dev, dtype, d);
+        // QSA selection bits: the tensor-core kernels only
+        let (qbits, qw, qr) = match self.qsa {
+            None => (0u64, 0i32, 1i32),
+            Some((bits, r)) => {
+                let (rows, w) = bits.dims2()?;
+                if !tc || rows != t || bits.dtype() != DType::U32 || r == 0 {
+                    candle_core::bail!("flash prefill: QSA bits need the tensor-core kernel and [T, W] u32");
+                }
+                (raw_ptr(bits)?, w as i32, r as i32)
+            }
+        };
         let (f, blocks) = if tc {
             let f = dev.get_or_load_custom_func(
                 &format!(
@@ -2906,6 +3022,11 @@ impl CustomOp3 for FlashPrefill<'_> {
                     b.arg(&d32); // the tensor-core kernels are compiled per head dim
                 }
                 b.arg(&self.scale);
+                if tc {
+                    b.arg(&qbits);
+                    b.arg(&qw);
+                    b.arg(&qr);
+                }
                 unsafe { b.launch(cfg) }.w()?;
                 CudaStorage::wrap_cuda_slice(out, dev.clone())
             }};
@@ -2944,6 +3065,38 @@ pub fn flash_prefill(
             tiles,
             kv_heads,
             scale,
+            qsa: None,
+        },
+    )
+}
+
+/// [`flash_prefill`] for one sequence under a QSA selection: `bits [T, W]` (u32, from
+/// [`qsa_topk_bits`]) are each query row's selected blocks of `ratio` keys; a query also sees
+/// its trailing incomplete block. Key tiles no query of a tile selected are skipped.
+#[allow(clippy::too_many_arguments)]
+pub fn flash_prefill_qsa(
+    q: &Tensor,
+    k_pool: &Tensor,
+    v_pool: &Tensor,
+    slots: &Tensor,
+    seqinfo: &Tensor,
+    tiles: &Tensor,
+    kv_heads: usize,
+    scale: f32,
+    bits: &Tensor,
+    ratio: usize,
+) -> CResult<Tensor> {
+    let bits = bits.contiguous()?;
+    q.contiguous()?.apply_op3_no_bwd(
+        &k_pool.contiguous()?,
+        &v_pool.contiguous()?,
+        &FlashPrefill {
+            slots,
+            seqinfo,
+            tiles,
+            kv_heads,
+            scale,
+            qsa: Some((&bits, ratio)),
         },
     )
 }
@@ -3287,6 +3440,9 @@ pub struct QsaTables<'a> {
     /// Capacity of the per-sequence score scratch (blocks); >= any sequence's block count.
     pub max_blocks: usize,
     pub eps: f32,
+    /// Images: per-block (t, h, w) rope positions (u32 `[N, 3]`) and each row's first block in
+    /// it (u32 `[B]`), with the interleaved mRoPE sections `[h, w]`. None: block j ropes at j*R.
+    pub mrope: Option<(&'a Tensor, &'a Tensor, [usize; 2])>,
 }
 
 struct QsaSelect<'a>(&'a QsaTables<'a>);
@@ -3325,15 +3481,62 @@ impl candle_core::CustomOp1 for QsaSelect<'_> {
         let (sv, ss) = (slots.view::<u32>()?, starts.view::<u32>()?);
         let (o_starts, o_slots) = (out.slice(0..b + 1), out.slice(b + 1..));
         let ints = [nh as i32, d as i32, half as i32, t.topk as i32, t.ratio as i32, t.max_blocks as i32];
+        // ranking only (scores come from qsa_score): a wide block per row
         let cfg = LaunchConfig {
             grid_dim: (b as u32, 1, 1),
-            block_dim: (256, 1, 1),
+            block_dim: (1024, 1, 1),
             shared_mem_bytes: 0,
+        };
+        // block scores over the whole GPU first (one warp per block of keys), unless disabled
+        static SPLIT: OnceLock<bool> = OnceLock::new();
+        let split = *SPLIT.get_or_init(|| std::env::var("CARBON_QSA_SPLIT").map_or(true, |v| v != "0"));
+        let fs = if split {
+            Some(dev.get_or_load_custom_func(&format!("qsa_score_{}", suffix(dtype)?), "carbon_qsa", qsa_ptx()?)?)
+        } else {
+            None
+        };
+        let scored = split as i32;
+        // rows in groups of 4 (QSA_RG), their queries in dynamic shared memory
+        let cfg_s = LaunchConfig {
+            grid_dim: (t.max_blocks.div_ceil(8).max(1) as u32, b.div_ceil(4) as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: (4 * nh * d * 4) as u32,
+        };
+        let b32 = b as i32;
+        let (bpos, boff, s1, s2) = match t.mrope {
+            None => (0u64, 0u64, 0i32, 0i32),
+            Some((pos, off, [s1, s2])) => {
+                if off.dims1()? != b || pos.dim(1)? != 3 || pos.dtype() != DType::U32 || off.dtype() != DType::U32 {
+                    candle_core::bail!("qsa select: mrope positions need u32 [N, 3] and [{b}] offsets");
+                }
+                (raw_ptr(pos)?, raw_ptr(off)?, s1 as i32, s2 as i32)
+            }
         };
         macro_rules! go {
             ($ty:ty) => {{
                 let qv = view::<$ty>(q, ql)?;
                 let (pv, kv, cv, sn) = (pool.view::<$ty>()?, knorm.view::<$ty>()?, cos.view::<$ty>()?, sin.view::<$ty>()?);
+                if let Some(fs) = &fs {
+                    let mut bld = fs.builder();
+                    bld.arg(&qv);
+                    bld.arg(&pv);
+                    bld.arg(&kv);
+                    bld.arg(&cv);
+                    bld.arg(&sn);
+                    bld.arg(&sv);
+                    bld.arg(&ss);
+                    bld.arg(&scores);
+                    for i in &ints {
+                        bld.arg(i);
+                    }
+                    bld.arg(&t.eps);
+                    bld.arg(&b32);
+                    bld.arg(&bpos);
+                    bld.arg(&boff);
+                    bld.arg(&s1);
+                    bld.arg(&s2);
+                    unsafe { bld.launch(cfg_s) }.w()?;
+                }
                 let mut bld = f.builder();
                 bld.arg(&qv);
                 bld.arg(&pv);
@@ -3349,6 +3552,11 @@ impl candle_core::CustomOp1 for QsaSelect<'_> {
                     bld.arg(i);
                 }
                 bld.arg(&t.eps);
+                bld.arg(&scored);
+                bld.arg(&bpos);
+                bld.arg(&boff);
+                bld.arg(&s1);
+                bld.arg(&s2);
                 unsafe { bld.launch(cfg) }.w()?;
             }};
         }
@@ -3459,4 +3667,294 @@ pub fn qsa_select(q: &Tensor, t: &QsaTables<'_>) -> CResult<(Tensor, Tensor)> {
     let b = q.dim(0)?;
     let out = q.contiguous()?.apply_op1_no_bwd(&QsaSelect(t))?;
     Ok((out.narrow(0, b + 1, out.dim(0)? - b - 1)?, out.narrow(0, 0, b + 1)?))
+}
+
+// ---- hyper-connections (hyper.cu) ----
+
+fn hc_ptx() -> CResult<&'static str> {
+    static PTX: OnceLock<Result<String, String>> = OnceLock::new();
+    PTX.get_or_init(|| {
+        let opts = CompileOptions {
+            arch: Some(nvrtc_arch(70)),
+            ..Default::default()
+        };
+        let src = format!("{}\n{}", include_str!("quant.cu"), include_str!("hyper.cu"));
+        compile_ptx_with_opts(src, opts)
+            .map(|p| p.to_src())
+            .map_err(|e| format!("{e:?}"))
+    })
+    .as_ref()
+    .map(|s| s.as_str())
+    .map_err(|e| candle_core::Error::Msg(format!("NVRTC failed to compile carbon hyper-connection kernels: {e}")))
+}
+
+/// The fused hyper-connection kernels are on unless `CARBON_HC_FUSED=0`.
+pub fn hc_fused_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CARBON_HC_FUSED").map_or(true, |v| v != "0"))
+}
+
+struct HcNorm {
+    group: usize,
+    eps: f32,
+}
+
+impl CustomOp2 for HcNorm {
+    fn name(&self) -> &'static str {
+        "carbon-hc-norm"
+    }
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout, _: &CpuStorage, _: &Layout) -> CResult<(CpuStorage, Shape)> {
+        candle_core::bail!("cuda only")
+    }
+    fn cuda_fwd(&self, x: &CudaStorage, xl: &Layout, w: &CudaStorage, wl: &Layout) -> CResult<(CudaStorage, Shape)> {
+        let (t, c) = xl.shape().dims2()?;
+        let h = self.group;
+        if h == 0 || c % h != 0 || wl.shape().elem_count() != c {
+            candle_core::bail!("hc norm: bad shapes x {:?} w {:?}", xl.shape(), wl.shape());
+        }
+        let g = c / h;
+        let dev = x.device().clone();
+        let f = dev.get_or_load_custom_func(&format!("hc_norm_{}", suffix(x.dtype())?), "carbon_hc", hc_ptx()?)?;
+        let wv = view::<f32>(w, wl)?;
+        let (g32, h32) = (g as i32, h as i32);
+        macro_rules! go {
+            ($ty:ty) => {{
+                let xv = view::<$ty>(x, xl)?;
+                let out = unsafe { dev.alloc::<$ty>(t * c)? };
+                if t > 0 {
+                    let mut b = f.builder();
+                    b.arg(&xv);
+                    b.arg(&wv);
+                    b.arg(&out);
+                    b.arg(&g32);
+                    b.arg(&h32);
+                    b.arg(&self.eps);
+                    let cfg = LaunchConfig { grid_dim: ((t * g) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                    unsafe { b.launch(cfg) }.w()?;
+                }
+                CudaStorage::wrap_cuda_slice(out, dev.clone())
+            }};
+        }
+        let out = match x.dtype() {
+            DType::F32 => go!(f32),
+            DType::BF16 => go!(bf16),
+            DType::F16 => go!(f16),
+            d => candle_core::bail!("hc norm: unsupported dtype {d:?}"),
+        };
+        Ok((out, xl.shape().clone()))
+    }
+}
+
+struct HcMix {
+    hc: usize,
+}
+
+impl CustomOp2 for HcMix {
+    fn name(&self) -> &'static str {
+        "carbon-hc-mix"
+    }
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout, _: &CpuStorage, _: &Layout) -> CResult<(CpuStorage, Shape)> {
+        candle_core::bail!("cuda only")
+    }
+    fn cuda_fwd(&self, u: &CudaStorage, ul: &Layout, n: &CudaStorage, nl: &Layout) -> CResult<(CudaStorage, Shape)> {
+        let (t, c) = ul.shape().dims2()?;
+        if nl.shape() != ul.shape() || c % self.hc != 0 || u.dtype() != n.dtype() {
+            candle_core::bail!("hc mix: bad inputs u {:?} n {:?}", ul.shape(), nl.shape());
+        }
+        let h = c / self.hc;
+        let dev = u.device().clone();
+        let f = dev.get_or_load_custom_func(&format!("hc_mix_{}", suffix(u.dtype())?), "carbon_hc", hc_ptx()?)?;
+        let (g32, h32) = (self.hc as i32, h as i32);
+        macro_rules! go {
+            ($ty:ty) => {{
+                let (uv, nv) = (view::<$ty>(u, ul)?, view::<$ty>(n, nl)?);
+                let out = unsafe { dev.alloc::<$ty>(t * h)? };
+                if t > 0 {
+                    let mut b = f.builder();
+                    b.arg(&uv);
+                    b.arg(&nv);
+                    b.arg(&out);
+                    b.arg(&g32);
+                    b.arg(&h32);
+                    let cfg = LaunchConfig { grid_dim: (h.div_ceil(256) as u32, t as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                    unsafe { b.launch(cfg) }.w()?;
+                }
+                CudaStorage::wrap_cuda_slice(out, dev.clone())
+            }};
+        }
+        let out = match u.dtype() {
+            DType::F32 => go!(f32),
+            DType::BF16 => go!(bf16),
+            DType::F16 => go!(f16),
+            d => candle_core::bail!("hc mix: unsupported dtype {d:?}"),
+        };
+        Ok((out, Shape::from((t, h))))
+    }
+}
+
+struct HcCombine {
+    hc: usize,
+}
+
+impl CustomOp3 for HcCombine {
+    fn name(&self) -> &'static str {
+        "carbon-hc-combine"
+    }
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout, _: &CpuStorage, _: &Layout, _: &CpuStorage, _: &Layout) -> CResult<(CpuStorage, Shape)> {
+        candle_core::bail!("cuda only")
+    }
+    fn cuda_fwd(
+        &self,
+        x: &CudaStorage,
+        xl: &Layout,
+        y: &CudaStorage,
+        yl: &Layout,
+        inj: &CudaStorage,
+        il: &Layout,
+    ) -> CResult<(CudaStorage, Shape)> {
+        let (t, c) = xl.shape().dims2()?;
+        let h = c / self.hc;
+        if c % self.hc != 0 || yl.shape().elem_count() != t * h || il.shape().elem_count() != t * self.hc || x.dtype() != y.dtype() || x.dtype() != inj.dtype() {
+            candle_core::bail!("hc combine: bad inputs x {:?} y {:?} inj {:?}", xl.shape(), yl.shape(), il.shape());
+        }
+        let dev = x.device().clone();
+        let f = dev.get_or_load_custom_func(&format!("hc_combine_{}", suffix(x.dtype())?), "carbon_hc", hc_ptx()?)?;
+        let (g32, h32, total) = (self.hc as i32, h as i32, (t * c) as i64);
+        macro_rules! go {
+            ($ty:ty) => {{
+                let (xv, yv, iv) = (view::<$ty>(x, xl)?, view::<$ty>(y, yl)?, view::<$ty>(inj, il)?);
+                let out = unsafe { dev.alloc::<$ty>(t * c)? };
+                if t > 0 {
+                    let mut b = f.builder();
+                    b.arg(&xv);
+                    b.arg(&yv);
+                    b.arg(&iv);
+                    b.arg(&out);
+                    b.arg(&g32);
+                    b.arg(&h32);
+                    b.arg(&total);
+                    unsafe { b.launch(grid_stride(t * c)) }.w()?;
+                }
+                CudaStorage::wrap_cuda_slice(out, dev.clone())
+            }};
+        }
+        let out = match x.dtype() {
+            DType::F32 => go!(f32),
+            DType::BF16 => go!(bf16),
+            DType::F16 => go!(f16),
+            d => candle_core::bail!("hc combine: unsupported dtype {d:?}"),
+        };
+        Ok((out, xl.shape().clone()))
+    }
+}
+
+/// Grouped RMS norm: `x [T, G * group]`, `w` f32 `[G * group]` (already `1 + w`).
+pub fn hc_norm(x: &Tensor, w: &Tensor, group: usize, eps: f32) -> CResult<Tensor> {
+    x.contiguous()?.apply_op2_no_bwd(&w.contiguous()?, &HcNorm { group, eps })
+}
+
+/// `mean_i sigmoid(u[:, i, :]) * n[:, i, :]` over the `hc` streams: `[T, hc * H]` x2 -> `[T, H]`.
+pub fn hc_mix(u: &Tensor, n: &Tensor, hc: usize) -> CResult<Tensor> {
+    u.contiguous()?.apply_op2_no_bwd(&n.contiguous()?, &HcMix { hc })
+}
+
+/// `x + y * inj` into every stream: `x [T, hc * H]`, `y [T, H]`, `inj [T, hc]`, one dtype.
+pub fn hc_combine(x: &Tensor, y: &Tensor, inj: &Tensor, hc: usize) -> CResult<Tensor> {
+    x.contiguous()?.apply_op3_no_bwd(&y.contiguous()?, &inj.contiguous()?, &HcCombine { hc })
+}
+
+struct GatherSum {
+    k: usize,
+}
+
+impl CustomOp2 for GatherSum {
+    fn name(&self) -> &'static str {
+        "carbon-gather-sum"
+    }
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout, _: &CpuStorage, _: &Layout) -> CResult<(CpuStorage, Shape)> {
+        candle_core::bail!("cuda only")
+    }
+    fn cuda_fwd(&self, ys: &CudaStorage, yl: &Layout, pos: &CudaStorage, pl: &Layout) -> CResult<(CudaStorage, Shape)> {
+        let (_, h) = yl.shape().dims2()?;
+        let n = pl.shape().elem_count();
+        if self.k == 0 || n % self.k != 0 {
+            candle_core::bail!("gather sum: {n} positions are not rows of {}", self.k);
+        }
+        let t = n / self.k;
+        let dev = ys.device().clone();
+        let f = dev.get_or_load_custom_func(&format!("gather_sum_{}", suffix(ys.dtype())?), "carbon_hc", hc_ptx()?)?;
+        let pv = view::<u32>(pos, pl)?;
+        let (k32, h32) = (self.k as i32, h as i32);
+        macro_rules! go {
+            ($ty:ty) => {{
+                let yv = view::<$ty>(ys, yl)?;
+                let out = unsafe { dev.alloc::<$ty>(t * h)? };
+                if t > 0 {
+                    let mut b = f.builder();
+                    b.arg(&yv);
+                    b.arg(&pv);
+                    b.arg(&out);
+                    b.arg(&k32);
+                    b.arg(&h32);
+                    let cfg = LaunchConfig { grid_dim: (h.div_ceil(256) as u32, t as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                    unsafe { b.launch(cfg) }.w()?;
+                }
+                CudaStorage::wrap_cuda_slice(out, dev.clone())
+            }};
+        }
+        let out = match ys.dtype() {
+            DType::F32 => go!(f32),
+            DType::BF16 => go!(bf16),
+            DType::F16 => go!(f16),
+            d => candle_core::bail!("gather sum: unsupported dtype {d:?}"),
+        };
+        Ok((out, Shape::from((t, h))))
+    }
+}
+
+/// `out[t] = sum_k ys[pos[t, k]]` over `pos` u32 `[T, k]` (`u32::MAX` = no row): `ys [R, H]` -> `[T, H]`.
+pub fn gather_sum(ys: &Tensor, pos: &Tensor, k: usize) -> CResult<Tensor> {
+    ys.contiguous()?.apply_op2_no_bwd(&pos.contiguous()?, &GatherSum { k })
+}
+
+struct QsaHeadSum {
+    nh: usize,
+    scale: f32,
+}
+
+impl candle_core::CustomOp1 for QsaHeadSum {
+    fn name(&self) -> &'static str {
+        "carbon-qsa-head-sum"
+    }
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> CResult<(CpuStorage, Shape)> {
+        candle_core::bail!("cuda only")
+    }
+    fn cuda_fwd(&self, x: &CudaStorage, xl: &Layout) -> CResult<(CudaStorage, Shape)> {
+        let (rows, nb) = xl.shape().dims2()?;
+        if x.dtype() != DType::F32 || rows % self.nh != 0 {
+            candle_core::bail!("qsa head sum: f32 [N * heads, NB] expected");
+        }
+        let n = rows / self.nh;
+        let dev = x.device().clone();
+        let f = dev.get_or_load_custom_func("qsa_head_relu_sum", "carbon_qsa", qsa_ptx()?)?;
+        let xv = view::<f32>(x, xl)?;
+        let out = unsafe { dev.alloc::<f32>((n * nb).max(1))? };
+        if n * nb > 0 {
+            let (nh32, nb32) = (self.nh as i32, nb as i32);
+            let mut b = f.builder();
+            b.arg(&xv);
+            b.arg(&out);
+            b.arg(&nh32);
+            b.arg(&nb32);
+            b.arg(&self.scale);
+            let cfg = LaunchConfig { grid_dim: (nb.div_ceil(256) as u32, n as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg) }.w()?;
+        }
+        Ok((CudaStorage::wrap_cuda_slice(out, dev), Shape::from((n, nb))))
+    }
+}
+
+/// `x [N * heads, NB]` (f32) -> `[N, NB]`: `scale * sum over heads of relu(x)`.
+pub fn qsa_head_relu_sum(x: &Tensor, heads: usize, scale: f32) -> CResult<Tensor> {
+    x.contiguous()?.apply_op1_no_bwd(&QsaHeadSum { nh: heads, scale })
 }

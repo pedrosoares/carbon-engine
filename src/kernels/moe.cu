@@ -17,8 +17,11 @@ typedef unsigned long long u64;
 #define FMT_DENSE 0
 #define FMT_FP8 1
 #define FMT_NVFP4 2
+#define FMT_KQ 3
 
-struct Geo { int sc, b0, b1; };  // FP8 scale grid: columns, block rows, block cols
+// FP8 scale grid: columns, block rows, block cols. K-quant experts (FMT_KQ): sc = the kind
+// (0 Q4_K, 1 Q6_K, 2 Q5_K; quant.cu's encoding), the rest unused.
+struct Geo { int sc, b0, b1; };
 
 template <class T>
 __device__ __forceinline__ T warp_sum(T v) {
@@ -33,11 +36,79 @@ __device__ __forceinline__ float e2m1_f32(unsigned c) {
     return __int_as_float(((c & 8u) << 28) | bits);
 }
 
+// Row `row` of a K-quant [n, k] weight dotted with x[0..k), this lane's share: whole 64-weight
+// units (a Q4_K / Q5_K sub-block pair, two Q6_K 32-weight groups), the codes read as words.
+template <class X>
+__device__ __forceinline__ float kq_row_dot(const u8* w, long row, int k, int kind, const typename X::T* x) {
+    const int lane = threadIdx.x % 32, units = k / 64;
+    float acc = 0.0f;
+    if (kind == 3) {
+        const u8* rp = w + row * (long)(k / 256) * Q8B_BLOCK;
+        for (int u = lane; u < units; u += 32) {
+            const u8* b = rp + (long)(u >> 2) * Q8B_BLOCK;
+            const int pair = u & 3, col = u * 64;
+            const signed char* q = (const signed char*)(b + 16) + 64 * pair;
+            float a1 = 0.0f, a2 = 0.0f;
+            for (int l = 0; l < 32; ++l) {
+                a1 += (float)q[l] * X::load(x, col + l);
+                a2 += (float)q[32 + l] * X::load(x, col + 32 + l);
+            }
+            acc += kq_half(b + 4 * pair) * a1 + kq_half(b + 4 * pair + 2) * a2;
+        }
+    } else if (kind != 1) {
+        const int bb = KQ_BLOCK(kind);
+        const u8* rp = w + row * (long)(k / 256) * bb;
+        for (int u = lane; u < units; u += 32) {
+            const int blk = u >> 2, pair = u & 3, col = u * 64;
+            const u8* b = rp + (long)blk * bb;
+            float d = kq_half(b), dmin = kq_half(b + 2), s1, m1, s2, m2;
+            q4k_scale_min(2 * pair, b + 4, d, dmin, &s1, &m1);
+            q4k_scale_min(2 * pair + 1, b + 4, d, dmin, &s2, &m2);
+            const unsigned* q = (const unsigned*)(b + KQ_QS(kind) + 32 * pair);
+            const unsigned* qh = (const unsigned*)(b + 16);
+            float a1 = 0.0f, a2 = 0.0f, x1 = 0.0f, x2 = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                unsigned v = q[i];
+                unsigned lo = v & 0x0F0F0F0Fu, hi = (v >> 4) & 0x0F0F0F0Fu;
+                if (kind == 2) {
+                    unsigned h = qh[i];
+                    lo |= ((h >> (2 * pair)) & 0x01010101u) << 4;
+                    hi |= ((h >> (2 * pair + 1)) & 0x01010101u) << 4;
+                }
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float xa = X::load(x, col + 4 * i + j), xb = X::load(x, col + 32 + 4 * i + j);
+                    a1 += (float)((lo >> (8 * j)) & 0xff) * xa;
+                    a2 += (float)((hi >> (8 * j)) & 0xff) * xb;
+                    x1 += xa;
+                    x2 += xb;
+                }
+            }
+            acc += s1 * a1 - m1 * x1 + s2 * a2 - m2 * x2;
+        }
+    } else {
+        const u8* rp = w + row * (long)(k / 256) * Q6K_BLOCK;
+        for (int u = lane; u < units; u += 32) {
+            const int blk = u >> 2, j = (u & 3) * 2, col = u * 64;
+            const u8* b = rp + (long)blk * Q6K_BLOCK;
+            float d = kq_half(b + 208);
+            for (int l = 0; l < 32; ++l) {
+                acc += q6k_weight(b, j, l, d) * X::load(x, col + l) + q6k_weight(b, j + 1, l, d) * X::load(x, col + 32 + l);
+            }
+        }
+    }
+    return acc;
+}
+
 // Row `row` of an [n, k] weight dotted with x[0..k); the result is in every lane.
 template <class D, class X, int FMT>
 __device__ float wdot(u64 w, u64 s, float g, long row, int k, Geo geo, const typename X::T* x) {
     int lane = threadIdx.x % 32;
     float acc = 0.0f;
+    if (FMT == FMT_KQ) {
+        return warp_sum(kq_row_dot<X>((const u8*)w, row, k, geo.sc, x));
+    }
     if (FMT == FMT_DENSE) {
         const typename D::T* W = (const typename D::T*)w + row * k;
         for (int c = lane; c < k; c += 32) acc += D::load(W, c) * X::load(x, c);
@@ -214,6 +285,158 @@ __device__ void moe_down_v(const u64* tab, const float* glob, const float* act, 
     if (lane == 0) D::store(y, (long)t * H + h, acc);
 }
 
+// ---- K-quant experts (GGUF Q4_K / Q5_K / Q6_K), activations staged in shared memory ----
+//
+// A row is split in 16-weight chunks, one per lane in turn, so short rows (the down projection's
+// 512) still keep every lane busy; codes are read as 8- / 16-byte words and the inputs as float4.
+
+__device__ __forceinline__ float kq_dot4(unsigned v, float4 x) {
+    return (float)(v & 0xff) * x.x + (float)((v >> 8) & 0xff) * x.y + (float)((v >> 16) & 0xff) * x.z +
+           (float)(v >> 24) * x.w;
+}
+__device__ __forceinline__ float sum4(float4 x) { return x.x + x.y + x.z + x.w; }
+__device__ __forceinline__ float kq_dot4s(unsigned v, float4 x) {
+    return (float)(signed char)(v & 0xff) * x.x + (float)(signed char)((v >> 8) & 0xff) * x.y +
+           (float)(signed char)((v >> 16) & 0xff) * x.z + (float)(signed char)(v >> 24) * x.w;
+}
+
+// Chunk c (of k / 16) of K-quant row `rp` dotted with its inputs `xs` (f32, shared memory).
+__device__ __forceinline__ float kq_chunk_dot(const u8* rp, int kind, int c, const float* xs) {
+    const int blk = c >> 4, ci = c & 15;
+    const float* xb = xs + blk * 256;
+    if (kind == 3) {
+        const u8* b = rp + (long)blk * Q8B_BLOCK;
+        const uint4 q = *(const uint4*)(b + 16 + 16 * ci);
+        const float* xq = xb + 16 * ci;
+        float a = kq_dot4s(q.x, *(const float4*)xq) + kq_dot4s(q.y, *(const float4*)(xq + 4)) +
+                  kq_dot4s(q.z, *(const float4*)(xq + 8)) + kq_dot4s(q.w, *(const float4*)(xq + 12));
+        return kq_half(b + 2 * (ci >> 1)) * a;
+    }
+    if (kind != 1) {
+        // 8 code bytes: weights o..o+8 of sub-blocks 2 * pair (low nibbles) and 2 * pair + 1 (high)
+        const u8* b = rp + (long)blk * KQ_BLOCK(kind);
+        const int pair = ci >> 2, o = 8 * (ci & 3);
+        float d = kq_half(b), dmin = kq_half(b + 2), s1, m1, s2, m2;
+        q4k_scale_min(2 * pair, b + 4, d, dmin, &s1, &m1);
+        q4k_scale_min(2 * pair + 1, b + 4, d, dmin, &s2, &m2);
+        const uint2 q = *(const uint2*)(b + KQ_QS(kind) + 32 * pair + o);
+        uint2 h = make_uint2(0, 0);
+        if (kind == 2) h = *(const uint2*)(b + 16 + o);
+        const float* x1 = xb + 64 * pair + o;
+        const float* x2 = x1 + 32;
+        float a1 = 0.0f, a2 = 0.0f, t1 = 0.0f, t2 = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const unsigned v = i ? q.y : q.x, hv = i ? h.y : h.x;
+            unsigned lo = v & 0x0F0F0F0Fu, hi = (v >> 4) & 0x0F0F0F0Fu;
+            if (kind == 2) {
+                lo |= ((hv >> (2 * pair)) & 0x01010101u) << 4;
+                hi |= ((hv >> (2 * pair + 1)) & 0x01010101u) << 4;
+            }
+            const float4 xa = *(const float4*)(x1 + 4 * i), xc = *(const float4*)(x2 + 4 * i);
+            a1 += kq_dot4(lo, xa);
+            a2 += kq_dot4(hi, xc);
+            t1 += sum4(xa);
+            t2 += sum4(xc);
+        }
+        return s1 * a1 - m1 * t1 + s2 * a2 - m2 * t2;
+    }
+    // Q6_K: 16 weights of one scale group (half n, quarter q, half-group is)
+    const u8* b = rp + (long)blk * Q6K_BLOCK;
+    const int n = ci >> 3, r = ci & 7, q = r >> 1, is = r & 1;
+    const uint4 L = *(const uint4*)(b + 64 * n + 32 * (q & 1) + 16 * is);
+    const uint4 H = *(const uint4*)(b + 128 + 32 * n + 16 * is);
+    const float d = kq_half(b + 208) * (float)(signed char)b[192 + 8 * n + is + 2 * q];
+    const float* xq = xb + 128 * n + 32 * q + 16 * is;
+    const int sl = 4 * (q >> 1), sh = 2 * q;
+    float a = 0.0f, t = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const unsigned lw = i == 0 ? L.x : i == 1 ? L.y : i == 2 ? L.z : L.w;
+        const unsigned hw = i == 0 ? H.x : i == 1 ? H.y : i == 2 ? H.z : H.w;
+        const unsigned v = ((lw >> sl) & 0x0F0F0F0Fu) | (((hw >> sh) & 0x03030303u) << 4);
+        const float4 x = *(const float4*)(xq + 4 * i);
+        a += kq_dot4(v, x);
+        t += sum4(x);
+    }
+    return d * (a - 32.0f * t);
+}
+
+// Rows per block of the kqv kernels (256 threads: two rows per warp).
+#define KQV_ROWS 16
+
+// grid (ceil(I / KQV_ROWS), P), 256 threads, shared H floats.
+template <class D>
+__device__ void moe_gate_up_kqv(const u64* tab, const typename D::T* x, const unsigned* ids, float* act, int K,
+                                int I, int H, int kind) {
+    extern __shared__ float xs[];
+    const int p = blockIdx.y, warp = threadIdx.x / 32, lane = threadIdx.x % 32, nw = blockDim.x / 32;
+    const typename D::T* xt = x + (long)(p / K) * H;
+    for (int c = threadIdx.x; c < H; c += blockDim.x) xs[c] = D::load(xt, c);
+    __syncthreads();
+    const u64* te = tab + (long)ids[p] * 6;
+    const u8* G = (const u8*)te[0];
+    const u8* U = (const u8*)te[2];
+    const long rb = (long)(H / 256) * KQ_BLOCK(kind);
+    const int chunks = H / 16;
+    for (int n = blockIdx.x * KQV_ROWS + warp; n < min(I, (int)(blockIdx.x + 1) * KQV_ROWS); n += nw) {
+        float* o = act + (long)p * I + n;
+        if (G == 0) {
+            if (lane == 0) *o = 0.0f;
+            continue;
+        }
+        float g = 0.0f, u = 0.0f;
+        for (int c = lane; c < chunks; c += 32) {
+            g += kq_chunk_dot(G + n * rb, kind, c, xs);
+            u += kq_chunk_dot(U + n * rb, kind, c, xs);
+        }
+        g = warp_sum(g);
+        u = warp_sum(u);
+        if (lane == 0) *o = g / (1.0f + expf(-g)) * u;
+    }
+}
+
+// grid (ceil(H / KQV_ROWS), T), 256 threads, shared K*I floats.
+template <class D>
+__device__ void moe_down_kqv(const u64* tab, const float* act, const unsigned* ids, const float* wts,
+                             typename D::T* y, int K, int I, int H, int kind) {
+    extern __shared__ float as[];
+    const int t = blockIdx.y, warp = threadIdx.x / 32, lane = threadIdx.x % 32, nw = blockDim.x / 32;
+    const float* at = act + (long)t * K * I;
+    for (int c = threadIdx.x; c < K * I; c += blockDim.x) as[c] = at[c];
+    __syncthreads();
+    const long rb = (long)(I / 256) * KQ_BLOCK(kind);
+    const int chunks = I / 16;
+    for (int h = blockIdx.x * KQV_ROWS + warp; h < min(H, (int)(blockIdx.x + 1) * KQV_ROWS); h += nw) {
+        float acc = 0.0f;
+        for (int r = 0; r < K; ++r) {
+            const long p = (long)t * K + r;
+            const u8* W = (const u8*)tab[(long)ids[p] * 6 + 4];
+            if (W == 0) continue;
+            float part = 0.0f;
+            for (int c = lane; c < chunks; c += 32) part += kq_chunk_dot(W + h * rb, kind, c, as + r * I);
+            acc += wts[p] * part;
+        }
+        acc = warp_sum(acc);
+        if (lane == 0) D::store(y, (long)t * H + h, acc);
+    }
+}
+
+#define DEFINE_MOE_KQV(SUFFIX, D)                                                                              \
+    extern "C" __global__ void moe_gate_up_kqv_##SUFFIX(const u64* tab, const D::T* x, const unsigned* ids,     \
+                                                         float* act, int K, int I, int H, int kind) {           \
+        moe_gate_up_kqv<D>(tab, x, ids, act, K, I, H, kind);                                                   \
+    }                                                                                                          \
+    extern "C" __global__ void moe_down_kqv_##SUFFIX(const u64* tab, const float* act, const unsigned* ids,     \
+                                                      const float* wts, D::T* y, int K, int I, int H,           \
+                                                      int kind) {                                               \
+        moe_down_kqv<D>(tab, act, ids, wts, y, K, I, H, kind);                                                 \
+    }
+
+DEFINE_MOE_KQV(f32, F32)
+DEFINE_MOE_KQV(bf16, BF16)
+DEFINE_MOE_KQV(f16, F16)
+
 #define DEFINE_MOE_V(SUFFIX, D)                                                                                \
     extern "C" __global__ void moe_gate_up_nvfp4v_##SUFFIX(const u64* tab, const float* glob, const D::T* x,  \
                                                             const unsigned* ids, float* act, int K, int I,     \
@@ -247,7 +470,8 @@ DEFINE_MOE_V(f16, F16)
 #define DEFINE_MOE_ALL(SUFFIX, D)              \
     DEFINE_MOE(SUFFIX, D, dense, FMT_DENSE)    \
     DEFINE_MOE(SUFFIX, D, fp8, FMT_FP8)        \
-    DEFINE_MOE(SUFFIX, D, nvfp4, FMT_NVFP4)
+    DEFINE_MOE(SUFFIX, D, nvfp4, FMT_NVFP4)    \
+    DEFINE_MOE(SUFFIX, D, kq, FMT_KQ)
 
 DEFINE_MOE_ALL(f32, F32)
 DEFINE_MOE_ALL(bf16, BF16)

@@ -126,6 +126,9 @@ pub struct DeviceBatch {
     pub rotary: Rotary,
     /// `BatchMeta::mrope_layout`: per sequence, where QSA block keys rotate when it has images.
     pub mrope_layout: Vec<crate::images::MropePositions>,
+    /// The QSA selection kernel's block positions for `mrope_layout`, built by the first layer
+    /// that needs them (`Indexer::block_positions`).
+    pub qsa_block_pos: std::sync::OnceLock<Option<(Tensor, Tensor)>>,
     /// Qwen3.8 PLE n-gram embeddings `[T, ple_dim]`, one per PLE layer of the stage.
     pub ple_emb: Vec<Tensor>,
     /// Multi-token decode steps (some sequence has 2..=MULTI_DECODE_MAX new tokens, on the
@@ -174,7 +177,10 @@ impl DeviceBatch {
             bail!("batch has no fused decode tables");
         }
         let n = pc.slots.dim(0)?;
-        let slots = Tensor::zeros(slot_capacity.max(n).max(1), DType::U32, pc.slots.device())?;
+        // a multi-token step lists each query row's slots: room for q_len full contexts, so the
+        // graph keeps fitting as the context grows (u32 each: a few MB at most)
+        let rows = self.seqs.iter().map(|s| s.q_len).max().unwrap_or(1).max(1);
+        let slots = Tensor::zeros((slot_capacity * rows).max(n).max(1), DType::U32, pc.slots.device())?;
         if n > 0 {
             slots.slice_set(&pc.slots, 0, 0)?;
         }
@@ -207,6 +213,7 @@ impl DeviceBatch {
             tokens: self.tokens.clone(),
             rotary: self.rotary.clone(),
             mrope_layout: self.mrope_layout.clone(),
+            qsa_block_pos: std::sync::OnceLock::new(),
             ple_emb: self.ple_emb.iter().map(|t| t.copy()).collect::<candle_core::Result<_>>()?,
             substeps: match &self.substeps {
                 Some((steps, order)) => Some((
@@ -513,6 +520,7 @@ impl DeviceBatch {
             tokens: meta.tokens.clone(),
             rotary: rotary.clone(),
             mrope_layout: meta.mrope_layout.clone(),
+            qsa_block_pos: std::sync::OnceLock::new(),
             ple_emb: vec![],
             substeps,
             chain,
@@ -636,10 +644,19 @@ impl Indexer {
     fn select_device(&self, q: &Tensor, b: &DeviceBatch, pool: &Tensor) -> Option<Result<PagedCtx>> {
         use crate::kernels::cuda;
         let pc = b.paged.as_ref()?;
-        // the kernel rotates block keys at 1-D positions
-        if !q.device().is_cuda() || !cuda::qsa_select_supported(self.heads, self.dim) || !b.mrope_layout.is_empty() {
+        // one slot table per query row (not the shared per-sequence tables)
+        if !q.device().is_cuda() || !cuda::qsa_select_supported(self.heads, self.dim) || pc.starts.dim(0).ok()? != q.dim(0).ok()? + 1 {
             return None;
         }
+        // images: every block ropes at its own (t, h, w) position
+        let mrope = if b.mrope_layout.iter().any(|m| !m.is_empty()) {
+            let hw = b.rotary.mrope_hw()?;
+            let built = b.qsa_block_pos.get_or_init(|| self.block_positions(b, q.device()).ok());
+            let (pos, off) = built.as_ref()?;
+            Some((pos, off, hw))
+        } else {
+            None
+        };
         let (cos, sin) = b.rotary.tables();
         let (knorm, eps) = self.k_norm.parts();
         let t = cuda::QsaTables {
@@ -653,12 +670,36 @@ impl Indexer {
             ratio: self.ratio,
             max_blocks: pool.dim(0).ok()? / self.ratio + 1,
             eps,
+            mrope,
         };
         Some(
             cuda::qsa_select(&q.to_dtype(pool.dtype()).ok()?, &t)
                 .map(|(slots, starts)| PagedCtx { slots, starts })
                 .map_err(anyhow::Error::from),
         )
+    }
+
+    /// Per-block (t, h, w) rope positions of the batch's sequences (u32 `[N, 3]`), and for each
+    /// query row the index of its sequence's first block in them (u32 `[rows]`).
+    #[cfg(feature = "cuda")]
+    fn block_positions(&self, b: &DeviceBatch, device: &Device) -> Result<(Tensor, Tensor)> {
+        let r = self.ratio;
+        let (mut pos, mut off) = (Vec::new(), Vec::new());
+        for (si, s) in b.seqs.iter().enumerate() {
+            let first = (pos.len() / 3) as u32;
+            let m = b.mrope_layout.get(si).filter(|m| !m.is_empty());
+            for j in 0..s.kv_len / r {
+                let p = m.map_or([(j * r) as u32; 3], |m| m.at(j * r));
+                pos.extend_from_slice(&p);
+            }
+            off.extend(std::iter::repeat_n(first, s.q_len));
+        }
+        if pos.is_empty() {
+            pos.extend_from_slice(&[0; 3]);
+        }
+        let n = pos.len() / 3;
+        let rows = off.len();
+        Ok((Tensor::from_vec(pos, (n, 3), device)?, Tensor::from_vec(off, rows, device)?))
     }
 
     /// What each sequence's queries may attend to, chosen on the host.
@@ -701,13 +742,8 @@ impl Indexer {
                 while a < s.q_len {
                     let n = QSA_SCORE_TILE.min(s.q_len - a);
                     let qs = q.narrow(0, s.q_start + a, n)?.to_dtype(DType::F32)?;
-                    let scores = qs
-                        .reshape((n * nh, d))?
-                        .matmul(&keys_t)?
-                        .relu()?
-                        .reshape((n, nh, nb))?
-                        .sum(1)?;
-                    let scores = (scores / (d as f64).sqrt())?;
+                    let prod = qs.reshape((n * nh, d))?.matmul(&keys_t)?;
+                    let scores = crate::kernels::cuda::qsa_head_relu_sum(&prod, nh, 1.0 / (d as f32).sqrt())?;
                     tiles.push(crate::kernels::cuda::qsa_topk_bits(&scores, self.topk, r, first + a)?);
                     a += n;
                 }
@@ -967,24 +1003,56 @@ impl Attention {
     /// QSA: queries restricted to the indexer's selection.
     fn attend_selected(&self, q: &Tensor, b: &DeviceBatch, kv: &LayerKv, sel: &[Selection]) -> Result<Tensor> {
         let device = q.device();
-        // a decode batch goes through the fused paged kernel with per-sequence slot lists
+        // a decode batch goes through the fused paged kernel with one slot list per query row:
+        // a multi-token step (speculative verify) gives each row its own selection and causal end
         if b.paged.is_some() {
             let mut slots = Vec::new();
             let mut starts = vec![0u32];
             for (s, x) in b.seqs.iter().zip(sel) {
-                match x {
-                    Selection::Slots(v) => slots.extend_from_slice(v),
-                    _ => slots.extend_from_slice(&s.slots[..s.kv_len]),
+                let first = s.kv_len - s.q_len;
+                let words: Option<(Vec<u32>, usize)> = match x {
+                    Selection::Blocks(QsaRows { bits: Some(bits), .. }) => Some((bits.flatten_all()?.to_vec1()?, bits.dim(1)?)),
+                    _ => None,
+                };
+                for i in 0..s.q_len {
+                    let end = first + i + 1;
+                    match x {
+                        Selection::Slots(v) => slots.extend_from_slice(v),
+                        Selection::All => slots.extend_from_slice(&s.slots[..end]),
+                        Selection::Blocks(rows) => {
+                            let r = rows.ratio;
+                            let visible = end / r;
+                            let mut take = |k: usize| slots.extend_from_slice(&s.slots[k * r..(k + 1) * r]);
+                            match (&words, rows.blocks.get(i)) {
+                                (Some((w, n)), _) => {
+                                    let row = &w[i * n..(i + 1) * n];
+                                    (0..visible).filter(|&k| row[k / 32] >> (k % 32) & 1 == 1).for_each(&mut take);
+                                }
+                                (None, Some(Some(list))) => list.iter().for_each(|&k| take(k as usize)),
+                                (None, _) => (0..visible).for_each(&mut take),
+                            }
+                            slots.extend_from_slice(&s.slots[visible * r..end]);
+                        }
+                    }
+                    starts.push(slots.len() as u32);
                 }
-                starts.push(slots.len() as u32);
             }
-            let n = slots.len();
+            let (n, rows) = (slots.len(), starts.len());
             let pc = PagedCtx {
                 slots: Tensor::from_vec(slots, n, device)?,
-                starts: Tensor::from_vec(starts, b.seqs.len() + 1, device)?,
+                starts: Tensor::from_vec(starts, rows, device)?,
             };
             if let Some(o) = self.decode_fused(q, &pc, kv, None) {
                 return Ok(o);
+            }
+        }
+        // a prefill chunk of one sequence: the tiled kernel with the selection as a bitmask
+        #[cfg(feature = "cuda")]
+        if let (Some(pf), [Selection::Blocks(rows)]) = (&b.prefill, sel) {
+            if let Some(bits) = &rows.bits {
+                if let Some(o) = self.prefill_fused_qsa(q, pf, kv, bits, rows.ratio) {
+                    return Ok(o);
+                }
             }
         }
         let mut outs = Vec::with_capacity(b.seqs.len());
@@ -1144,6 +1212,35 @@ impl Attention {
     #[cfg(not(feature = "cuda"))]
     fn prefill_fused(&self, _: &Tensor, _: &PrefillCtx, _: &LayerKv) -> Option<Tensor> {
         None
+    }
+
+    /// [`Self::prefill_fused`] under a QSA selection (`bits [q_len, W]`, blocks of `ratio`);
+    /// `None` when unavailable (the masked tensor-op path runs; `CARBON_QSA_PREFILL=0` forces it).
+    #[cfg(feature = "cuda")]
+    fn prefill_fused_qsa(&self, q: &Tensor, pf: &PrefillCtx, kv: &LayerKv, bits: &Tensor, ratio: usize) -> Option<Tensor> {
+        use crate::kernels::cuda;
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("CARBON_QSA_PREFILL").map_or(true, |v| v != "0")) {
+            return None;
+        }
+        let (h, kvh, d) = (self.heads, self.kv_heads, self.head_dim);
+        if !cuda::paged_decode_supported(h, kvh, d) {
+            return None;
+        }
+        let run = || -> Result<Tensor> {
+            let t = q.dim(0)?;
+            let q = kv.rotate_queries(&q.to_dtype(kv.dtype)?.reshape((t, h, d))?)?;
+            let o = cuda::flash_prefill_qsa(&q, &kv.k, &kv.v, &pf.slots, &pf.seqinfo, &pf.tiles, kvh, self.scale as f32, bits, ratio)?;
+            Ok(kv.unrotate_outputs(&o)?.reshape((t, h * d))?)
+        };
+        match run() {
+            Ok(o) => Some(o),
+            Err(e) => {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("QSA prefill kernel unavailable, using tensor ops: {e:#}"));
+                None
+            }
+        }
     }
 
     #[cfg(not(feature = "cuda"))]

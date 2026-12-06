@@ -521,6 +521,14 @@ impl LayerStack {
                 .map(|free| free.saturating_sub(states + workspace + margin) / per_token);
         }
         crate::device::free_memory(&self.placement.device).map(|free| {
+            tracing::debug!(
+                "kv capacity: free {} MiB x {memory_ratio}, states {} x {} MiB, workspace {} MiB, expert cache {} MiB, {per_token} B per token",
+                free >> 20,
+                self.planned_states,
+                state_bytes >> 20,
+                workspace >> 20,
+                cache_reserve >> 20
+            );
             ((free as f64 * memory_ratio) as usize).saturating_sub(cache_reserve + states + workspace) / per_token
         })
     }

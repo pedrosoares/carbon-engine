@@ -164,3 +164,126 @@ extern "C" __global__ void moe_grouped_down_bf16(const u64* tab, const float* gl
             if (row < nr && col < H) y[(long)(r0 + row) * H + col] = f32_to_bf16(c[f][j] * wts[r0 + row]);
         }
 }
+
+// ---- K-quant / Q8 experts (resident GGUF weights; kind as in quant.cu) ----
+
+// Weight rows [n0, n0 + MT_N) of a K-quant [N, K] matrix, columns [k0, k0 + MT_K): MT_K = 32 is
+// one Q4_K / Q5_K sub-block, one Q8 group or two Q6_K scale groups. Values as kq_dequant gives
+// them (dequantized in f32, rounded to bf16 once).
+__device__ __forceinline__ void mt_load_w_kq(const u8* w, int kind, int N, int K, int n0, int k0, u16* sw) {
+    const long rb = (long)(K / 256) * KQ_BLOCK(kind);
+    const int blk = k0 / 256, sb = (k0 % 256) / 32;
+    for (int i = threadIdx.x; i < MT_N * (MT_K / 16); i += MT_THREADS) {
+        const int row = i / (MT_K / 16), h = i % (MT_K / 16);
+        const long n = n0 + row;
+        u32* d = (u32*)(sw + row * MT_KP + h * 16);
+        if (n >= N) {
+            for (int j = 0; j < 8; ++j) d[j] = 0u;
+            continue;
+        }
+        const u8* b = w + n * rb + (long)blk * KQ_BLOCK(kind);
+        float v[16];
+        if (kind == 3) {
+            const float dd = kq_half(b + 2 * sb);
+            const signed char* q = (const signed char*)(b + 16) + 32 * sb + 16 * h;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) v[j] = dd * (float)q[j];
+        } else if (kind == 1) {
+            const float dd = kq_half(b + 208);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) v[j] = q6k_weight(b, sb, 16 * h + j, dd);
+        } else {
+            float s, m;
+            q4k_scale_min(sb, b + 4, kq_half(b), kq_half(b + 2), &s, &m);
+            const int pair = sb >> 1, hi = sb & 1;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int l = 16 * h + j;
+                unsigned c = b[KQ_QS(kind) + 32 * pair + l];
+                c = hi ? c >> 4 : c & 15u;
+                if (kind == 2) c |= ((unsigned)(b[16 + l] >> sb) & 1u) << 4;
+                v[j] = s * (float)c - m;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) d[j] = (u32)f32_to_bf16(v[2 * j]) | ((u32)f32_to_bf16(v[2 * j + 1]) << 16);
+    }
+}
+
+// grid (tiles, ceil(I / MT_N)), MT_THREADS threads; `kind` of the gate / up weights
+extern "C" __global__ void moe_grouped_gate_up_kq_bf16(const u64* tab, const u16* xs, const unsigned* tiles,
+                                                       u16* act, int I, int H, int kind) {
+    __shared__ __align__(16) u16 sa[MT_M * MT_KP];
+    __shared__ __align__(16) u16 sg[MT_N * MT_KP];
+    __shared__ __align__(16) u16 su[MT_N * MT_KP];
+    const unsigned e = tiles[3 * blockIdx.x], r0 = tiles[3 * blockIdx.x + 1];
+    const int nr = (int)tiles[3 * blockIdx.x + 2];
+    const int n0 = blockIdx.y * MT_N;
+    const u64* te = tab + (long)e * 6;
+    const u8 *gp = (const u8*)te[0], *up = (const u8*)te[2];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane >> 2, t = lane & 3;
+    float cg[8][4], cu[8][4];
+    for (int f = 0; f < 8; ++f)
+        for (int j = 0; j < 4; ++j) cg[f][j] = cu[f][j] = 0.0f;
+    for (int k0 = 0; k0 < H; k0 += MT_K) {
+        mt_load_a(xs, r0, nr, H, k0, sa);
+        mt_load_w_kq(gp, kind, I, H, n0, k0, sg);
+        mt_load_w_kq(up, kind, I, H, n0, k0, su);
+        __syncthreads();
+        for (int kk = 0; kk < MT_K && warp * 16 < nr; kk += 16) {
+            u32 a[4], b[2];
+            mt_frag_a(sa, warp, kk, g, t, a);
+            for (int f = 0; f < 8; ++f) {
+                mt_frag_b(sg, f, kk, g, t, b);
+                mt_mma(cg[f], a, b);
+                mt_frag_b(su, f, kk, g, t, b);
+                mt_mma(cu[f], a, b);
+            }
+        }
+        __syncthreads();
+    }
+    for (int f = 0; f < 8; ++f)
+        for (int j = 0; j < 4; ++j) {
+            int row = warp * 16 + g + (j >= 2 ? 8 : 0);
+            int col = n0 + f * 8 + 2 * t + (j & 1);
+            if (row < nr && col < I) {
+                float x = cg[f][j];
+                act[(long)(r0 + row) * I + col] = f32_to_bf16(x / (1.0f + expf(-x)) * cu[f][j]);
+            }
+        }
+}
+
+// grid (tiles, ceil(H / MT_N)), MT_THREADS threads; `kind` of the down weights
+extern "C" __global__ void moe_grouped_down_kq_bf16(const u64* tab, const u16* act, const float* wts,
+                                                    const unsigned* tiles, u16* y, int I, int H, int kind) {
+    __shared__ __align__(16) u16 sa[MT_M * MT_KP];
+    __shared__ __align__(16) u16 sd[MT_N * MT_KP];
+    const unsigned e = tiles[3 * blockIdx.x], r0 = tiles[3 * blockIdx.x + 1];
+    const int nr = (int)tiles[3 * blockIdx.x + 2];
+    const int n0 = blockIdx.y * MT_N;
+    const u8* dp = (const u8*)tab[(long)e * 6 + 4];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane >> 2, t = lane & 3;
+    float c[8][4];
+    for (int f = 0; f < 8; ++f)
+        for (int j = 0; j < 4; ++j) c[f][j] = 0.0f;
+    for (int k0 = 0; k0 < I; k0 += MT_K) {
+        mt_load_a(act, r0, nr, I, k0, sa);
+        mt_load_w_kq(dp, kind, H, I, n0, k0, sd);
+        __syncthreads();
+        for (int kk = 0; kk < MT_K && warp * 16 < nr; kk += 16) {
+            u32 a[4], b[2];
+            mt_frag_a(sa, warp, kk, g, t, a);
+            for (int f = 0; f < 8; ++f) {
+                mt_frag_b(sd, f, kk, g, t, b);
+                mt_mma(c[f], a, b);
+            }
+        }
+        __syncthreads();
+    }
+    for (int f = 0; f < 8; ++f)
+        for (int j = 0; j < 4; ++j) {
+            int row = warp * 16 + g + (j >= 2 ? 8 : 0);
+            int col = n0 + f * 8 + 2 * t + (j & 1);
+            if (row < nr && col < H) y[(long)(r0 + row) * H + col] = f32_to_bf16(c[f][j] * wts[r0 + row]);
+        }
+}

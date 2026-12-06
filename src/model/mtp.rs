@@ -35,6 +35,15 @@ use candle_core::{DType, Device, Module, Tensor};
 use candle_nn::Linear;
 use parking_lot::RwLock;
 
+/// Where the head's routed experts live.
+enum MtpExperts {
+    /// HF checkpoints: `[E * 2I, H]` (gate rows then up rows per expert) and `[E * H, I]`,
+    /// mapped; uploaded per step until `attach_bank`.
+    Mapped { gate_up: RowReader, down: RowReader },
+    /// Per-expert tensors (GGUF): a MoE block resident on the head's device, as a main layer's.
+    Resident(Box<super::moe::MoeBlock>),
+}
+
 pub struct FlashMtp {
     norm_e: RmsNorm,
     fc_e: Linear,
@@ -46,9 +55,7 @@ pub struct FlashMtp {
     gate: Linear,
     shared: Mlp,
     shared_gate: Linear,
-    /// `[E * 2I, H]` (gate rows then up rows per expert) and `[E * H, I]`, mapped.
-    gate_up: RowReader,
-    down: RowReader,
+    experts: MtpExperts,
     num_experts: usize,
     inter: usize,
     top_k: usize,
@@ -85,12 +92,18 @@ impl FlashMtp {
             src.row_reader(name)
                 .with_context(|| format!("{name}: the MTP experts must be memory-mapped"))?
         };
-        let gate_up = reader(&format!("{l}.mlp.experts.gate_up_proj"))?;
-        let down = reader(&format!("{l}.mlp.experts.down_proj"))?;
         let (e, i, h) = (moe.num_experts, moe.intermediate_size, cfg.hidden_size);
-        if gate_up.shape != [e * 2 * i, h] || down.shape != [e * h, i] {
-            bail!("unexpected MTP expert shapes {:?} / {:?}", gate_up.shape, down.shape);
-        }
+        let experts = if src.contains(&format!("{l}.mlp.experts.gate_up_proj")) {
+            let gate_up = reader(&format!("{l}.mlp.experts.gate_up_proj"))?;
+            let down = reader(&format!("{l}.mlp.experts.down_proj"))?;
+            if gate_up.shape != [e * 2 * i, h] || down.shape != [e * h, i] {
+                bail!("unexpected MTP expert shapes {:?} / {:?}", gate_up.shape, down.shape);
+            }
+            MtpExperts::Mapped { gate_up, down }
+        } else {
+            let m = super::moe::MoeBlock::load_resident(src, cfg, &format!("{l}.mlp"), p, true).context("loading the MTP head's experts")?;
+            MtpExperts::Resident(Box::new(m))
+        };
         let mlp_names = ["gate_proj", "up_proj", "down_proj"];
         Ok(Some(Self {
             norm_e: RmsNorm::load_model(src, "mtp.pre_fc_norm_embedding.weight", cfg, p)?,
@@ -103,8 +116,7 @@ impl FlashMtp {
             gate: load_linear(src, &format!("{l}.mlp.gate"), p)?,
             shared: Mlp::load(src, &format!("{l}.mlp.shared_expert"), mlp_names, &cfg.hidden_act, p)?,
             shared_gate: load_linear(src, &format!("{l}.mlp.shared_expert_gate"), p)?,
-            gate_up,
-            down,
+            experts,
             num_experts: e,
             inter: i,
             top_k: moe.top_k,
@@ -175,17 +187,21 @@ impl FlashMtp {
 
     /// Quantize the routed experts to NVFP4 into `bank` (the main stage's slot cache, which then
     /// serves them like a 49th layer: routing, caching and the fused kernels on the GPU).
+    /// Returns whether it did: resident experts stay where they are.
     #[cfg(feature = "cuda")]
-    pub fn attach_bank(&mut self, bank: super::moe::Bank, moe: &crate::config::MoeConfig, act: &str) -> Result<()> {
+    pub fn attach_bank(&mut self, bank: super::moe::Bank, moe: &crate::config::MoeConfig, act: &str) -> Result<bool> {
         use super::layers::QLinear;
         use crate::weights::{quantize_nvfp4, Nvfp4};
         use rayon::prelude::*;
+        let MtpExperts::Mapped { gate_up, down } = &self.experts else {
+            return Ok(false);
+        };
         let (i, h) = (self.inter, self.hidden);
         // the head's experts take the bank's format
         let (fmt, dense_dtype) = bank.format().context("the expert slot cache is empty")?;
         if fmt != "nvfp4" && fmt != "dense" {
             tracing::warn!("mtp: experts stay in the mapped checkpoint ({fmt} expert cache)");
-            return Ok(());
+            return Ok(false);
         }
         let q = |w: Tensor| -> Result<QLinear> {
             if fmt == "dense" {
@@ -203,8 +219,8 @@ impl FlashMtp {
         let list: Vec<Option<std::sync::Arc<Mlp>>> = (0..self.num_experts)
             .into_par_iter()
             .map(|e| -> Result<_> {
-                let gu = self.gate_up.rows_tensor(e * 2 * i, 2 * i)?;
-                let dn = self.down.rows_tensor(e * h, h)?;
+                let gu = gate_up.rows_tensor(e * 2 * i, 2 * i)?;
+                let dn = down.rows_tensor(e * h, h)?;
                 let mlp = Mlp::new_q(q(gu.narrow(0, 0, i)?)?, q(gu.narrow(0, i, i)?)?, q(dn)?, act);
                 Ok(Some(std::sync::Arc::new(mlp)))
             })
@@ -222,7 +238,7 @@ impl FlashMtp {
             &self.device,
             self.dtype,
         ));
-        Ok(())
+        Ok(true)
     }
 
     /// Only the head's KV for every token of `meta` (same inputs as `forward`): the attention
@@ -249,6 +265,10 @@ impl FlashMtp {
         if let Some(m) = &self.banked {
             return m.forward(x);
         }
+        let (gate_up, down) = match &self.experts {
+            MtpExperts::Resident(m) => return m.forward(x),
+            MtpExperts::Mapped { gate_up, down } => (gate_up, down),
+        };
         let (t, h) = x.dims2()?;
         let i = self.inter;
         let logits = self.gate.forward(x)?.to_dtype(DType::F32)?.to_vec2::<f32>()?;
@@ -274,8 +294,8 @@ impl FlashMtp {
             if r.is_empty() {
                 continue;
             }
-            let gu = self.gate_up.rows_tensor(e * 2 * i, 2 * i)?.to_device(dev)?.to_dtype(self.dtype)?;
-            let dn = self.down.rows_tensor(e * h, h)?.to_device(dev)?.to_dtype(self.dtype)?;
+            let gu = gate_up.rows_tensor(e * 2 * i, 2 * i)?.to_device(dev)?.to_dtype(self.dtype)?;
+            let dn = down.rows_tensor(e * h, h)?.to_device(dev)?.to_dtype(self.dtype)?;
             let n = r.len();
             let idx = Tensor::from_vec(r.iter().map(|(t, _)| *t).collect::<Vec<_>>(), n, dev)?;
             let w = Tensor::from_vec(r.iter().map(|(_, w)| *w).collect::<Vec<_>>(), (n, 1), dev)?.to_dtype(self.dtype)?;
@@ -451,10 +471,10 @@ impl MtpHead {
 
     /// Flash-Next: move the head's routed experts into the stage's expert slot cache.
     #[cfg(feature = "cuda")]
-    pub fn attach_bank(&mut self, bank: super::moe::Bank, moe: &crate::config::MoeConfig, act: &str) -> Result<()> {
+    pub fn attach_bank(&mut self, bank: super::moe::Bank, moe: &crate::config::MoeConfig, act: &str) -> Result<bool> {
         match self {
             Self::Flash(f) => f.attach_bank(bank, moe, act),
-            Self::Dense(_) => Ok(()),
+            Self::Dense(_) => Ok(false),
         }
     }
 }

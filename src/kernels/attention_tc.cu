@@ -177,10 +177,23 @@ __device__ __forceinline__ void tq4_lut_init(u32* lut) {
 // relative to the row's largest, in two byte planes; the integer results join the float
 // accumulators per tile. (Probabilities at 8 bits are faster still and fail the accuracy
 // check; integer Q K^T alone is 5% slower than both.)
+// QSA prefill (`qbits` non-null; one sequence, its query rows = the bitmask rows): key `key`
+// is visible to the query at position `pos` (row `row`) when causal and either its block of R
+// keys is in the query's selection or it lies in the query's trailing incomplete block, as
+// qsa_bits_mask builds the additive mask.
+__device__ __forceinline__ bool tc_visible(const unsigned* qbits, int W, int R, unsigned row, unsigned key,
+                                           unsigned pos) {
+    if (key > pos) return false;
+    if (!qbits) return true;
+    const unsigned blk = key / (unsigned)R;
+    if (blk >= (pos + 1) / (unsigned)R) return true;
+    return (qbits[(long)row * W + (blk >> 5)] >> (blk & 31)) & 1u;
+}
+
 template <class A, int D, int DO, int F, int QI = 0>
 __device__ void flash_prefill_tc(const u16* q, const u16* kc, const u16* vc, const unsigned* slots,
                                  const unsigned* seqinfo, const unsigned* tiles, u16* out, int H, int KVH,
-                                 float scale) {
+                                 float scale, const unsigned* qbits, int W, int R) {
     constexpr int KS = D / 16;       // k-steps of Q K^T
     constexpr int NT = DO / 8;       // output n-tiles
     constexpr int NB = TC_BK / 8;    // S n-tiles per key tile
@@ -270,9 +283,21 @@ __device__ void flash_prefill_tc(const u16* q, const u16* kc, const u16* vc, con
         tq4_lut_init<A>(lut);
         __syncthreads();
     }
+    // QSA: the tile's first query's trailing block start (later queries' start no earlier)
+    const unsigned part0 = qbits ? (prefix + q0 + 1) / (unsigned)R * (unsigned)R : 0u;
     for (unsigned k0 = 0; k0 < kv_end; k0 += TC_BK) {
         int nk = min(kv_end - k0, (unsigned)TC_BK);
         __syncthreads();
+        if (qbits && k0 + nk <= part0) {
+            // skip a key tile none of the block's queries selected (the decision is uniform)
+            const unsigned kb0 = k0 / (unsigned)R, nblk = (k0 + nk - 1) / (unsigned)R - kb0 + 1;
+            int any = 0;
+            for (unsigned i = threadIdx.x; i < nq * nblk && !any; i += blockDim.x) {
+                const unsigned row = q_start + q0 + i / nblk, blk = kb0 + i % nblk;
+                any = (qbits[(long)row * W + (blk >> 5)] >> (blk & 31)) & 1u;
+            }
+            if (!__syncthreads_or(any)) continue;
+        }
         // K: (key row, 4 dims) per item, lanes on consecutive dims; V: (key pair, 4 dims) per
         // item, lanes on the 16 key pairs: word (dim, pair) of the transposed tile. Batches of
         // TC_SB items: every load of a batch is issued before the first conversion.
@@ -413,8 +438,11 @@ __device__ void flash_prefill_tc(const u16* q, const u16* kc, const u16* vc, con
                 int kc_ = nb * 8 + 2 * t + e;
                 unsigned key = k0 + kc_;
                 float sc = F ? scale * ksc[kc_] : scale;
-                s[nb][e] = key <= qpos0 ? s[nb][e] * sc : -1e30f;
-                s[nb][e + 2] = key <= qpos1 ? s[nb][e + 2] * sc : -1e30f;
+                // rows past the tile's queries are never written: plain causal for them
+                const bool v0 = r0 < q0 + nq ? tc_visible(qbits, W, R, q_start + r0, key, qpos0) : key <= qpos0;
+                const bool v1 = r1 < q0 + nq ? tc_visible(qbits, W, R, q_start + r1, key, qpos1) : key <= qpos1;
+                s[nb][e] = v0 ? s[nb][e] * sc : -1e30f;
+                s[nb][e + 2] = v1 ? s[nb][e + 2] * sc : -1e30f;
             }
             mx0 = fmaxf(mx0, fmaxf(s[nb][0], s[nb][1]));
             mx1 = fmaxf(mx1, fmaxf(s[nb][2], s[nb][3]));
@@ -534,27 +562,27 @@ __device__ void flash_prefill_tc(const u16* q, const u16* kc, const u16* vc, con
 #define DEFINE_TC(SUFFIX, A, D)                                                                                \
     extern "C" __global__ void flash_prefill_tc_##SUFFIX##_d##D(                                               \
         const u16* q, const u16* k, const u16* v, const unsigned* slots, const unsigned* seqinfo,              \
-        const unsigned* tiles, u16* out, int H, int KVH, float scale) {                                        \
-        flash_prefill_tc<A, D, D, 0>(q, k, v, slots, seqinfo, tiles, out, H, KVH,      \
-                                                           scale);                                             \
+        const unsigned* tiles, u16* out, int H, int KVH, float scale, const unsigned* qbits, int W, int R) {                                        \
+        flash_prefill_tc<A, D, D, 0>(q, k, v, slots, seqinfo, tiles, out, H, KVH, \
+                                                           scale, qbits, W, R);                                             \
     }                                                                                                          \
     extern "C" __global__ void flash_prefill_tc_q8_##SUFFIX##_d##D(                                            \
         const u16* q, const u16* k, const u16* v, const unsigned* slots, const unsigned* seqinfo,              \
-        const unsigned* tiles, u16* out, int H, int KVH, float scale) {                                        \
-        flash_prefill_tc<A, D, D, 1>(q, k, v, slots, seqinfo, tiles, out, H, KVH,       \
-                                                                 scale);                                         \
+        const unsigned* tiles, u16* out, int H, int KVH, float scale, const unsigned* qbits, int W, int R) {                                        \
+        flash_prefill_tc<A, D, D, 1>(q, k, v, slots, seqinfo, tiles, out, H, KVH, \
+                                                                 scale, qbits, W, R);                                         \
     }                                                                                                             \
     extern "C" __global__ void flash_prefill_tc_q8i_##SUFFIX##_d##D(                                           \
         const u16* q, const u16* k, const u16* v, const unsigned* slots, const unsigned* seqinfo,                 \
-        const unsigned* tiles, u16* out, int H, int KVH, float scale) {                                           \
-        flash_prefill_tc<A, D, D, 1, 1>(q, k, v, slots, seqinfo, tiles, out, H, KVH,    \
-                                                          scale);                                              \
+        const unsigned* tiles, u16* out, int H, int KVH, float scale, const unsigned* qbits, int W, int R) {                                           \
+        flash_prefill_tc<A, D, D, 1, 1>(q, k, v, slots, seqinfo, tiles, out, H, KVH, \
+                                                          scale, qbits, W, R);                                              \
     }                                                                                                               \
     extern "C" __global__ void flash_prefill_tc_tq4_##SUFFIX##_d##D(                                            \
         const u16* q, const u16* k, const u16* v, const unsigned* slots, const unsigned* seqinfo,              \
-        const unsigned* tiles, u16* out, int H, int KVH, float scale) {                                        \
-        flash_prefill_tc<A, D, D, 2>(q, k, v, slots, seqinfo, tiles, out, H, KVH,       \
-                                                          scale);                                              \
+        const unsigned* tiles, u16* out, int H, int KVH, float scale, const unsigned* qbits, int W, int R) {                                        \
+        flash_prefill_tc<A, D, D, 2>(q, k, v, slots, seqinfo, tiles, out, H, KVH, \
+                                                          scale, qbits, W, R);                                              \
     }
 
 DEFINE_TC(bf16, ABF16, 64)
@@ -591,17 +619,45 @@ DEFINE_TC(f16, AF16, 256)
 
 // Copy 16 pool rows into shared memory: all the loads are issued before the first store, so
 // their latencies overlap instead of adding up (a store may alias the next row's pointer).
-// Q8 rows are converted to A's dtype on the way (4 int8 per load, two staged words).
-template <class A, bool Q8>
+// Q8 rows are converted to A's dtype on the way (4 int8 per load, two staged words); TQ4 rows
+// (F = 2) likewise, 4 codes per load (dims 2j / 2j + 1 in the low / high nibble of byte j) as
+// centroid * scale, the 16 centroids from `tq` (shared memory).
+template <class A, int F>
 __device__ __forceinline__ void pd_stage(u32 (*st)[PD_MAXD / 2], const u16* pool, const unsigned* slots,
-                                         unsigned t0, unsigned s1, int KVH, int kvh, int D, int lane) {
+                                         unsigned t0, unsigned s1, int KVH, int kvh, int D, int lane,
+                                         const float* tq) {
     long vec[16];
 #pragma unroll
     for (int r = 0; r < 16; ++r) {
         unsigned j = t0 + r < s1 ? t0 + r : s1 - 1;
         vec[r] = (long)slots[j] * KVH + kvh;
     }
-    if (Q8) {
+    if (F == 2) {
+        const int per = D / 128;  // u16 (4 codes) per lane and row
+        u32 tmp[16][PD_MAXD / 128];
+        float sc[16];
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            const unsigned char* row = (const unsigned char*)pool + vec[r] * (D / 2 + TQ_PAD);
+            sc[r] = *(const float*)(row + D / 2);
+#pragma unroll
+            for (int i = 0; i < PD_MAXD / 128; ++i) tmp[r][i] = i < per ? *(const u16*)(row + 2 * (lane + 32 * i)) : 0u;
+        }
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+#pragma unroll
+            for (int i = 0; i < PD_MAXD / 128; ++i) {
+                if (i < per) {
+                    const u32 w = tmp[r][i];
+                    const int word = 2 * (lane + 32 * i);
+                    st[r][word] = tc_pack<A>(tq[w & 15u] * sc[r], tq[(w >> 4) & 15u] * sc[r]);
+                    st[r][word + 1] = tc_pack<A>(tq[(w >> 8) & 15u] * sc[r], tq[(w >> 12) & 15u] * sc[r]);
+                }
+            }
+        }
+        return;
+    }
+    if (F == 1) {
         const int per = D / 128;  // int8 words per lane and row
         u32 tmp[16][PD_MAXD / 128];
         float sc[16];
@@ -679,12 +735,17 @@ __device__ __forceinline__ unsigned pd_hi(const unsigned* starts, int b, int pai
     return pairs ? starts[2 * b + 1] : starts[b + 1];
 }
 
-template <class A, bool Q8>
+template <class A, int F>
 __device__ void paged_decode_tc(const u16* q, const u16* kc, const u16* vc, const unsigned* slots,
                                 const unsigned* starts, float* part, int H, int KVH, int D, float scale, int NCW,
                                 int pairs) {
     __shared__ u32 stage[PD_WARPS][16][PD_MAXD / 2];
     __shared__ float sp[PD_WARPS][16][PD_G];
+    __shared__ float tq[16];  // TQ4 centroids
+    if (F == 2) {
+        if (threadIdx.x < 16) tq[threadIdx.x] = tq4_centroid(threadIdx.x);
+        __syncthreads();
+    }
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane >> 2, tg = lane & 3;
     const int G = H / KVH, KS = D / 16;
     const int c = blockIdx.x % NCW;
@@ -722,7 +783,7 @@ __device__ void paged_decode_tc(const u16* q, const u16* kc, const u16* vc, cons
 
     for (unsigned t0 = p0; t0 < p1; t0 += 16) {
         // positions past the end re-read the last one and get zero weight
-        pd_stage<A, Q8>(st, kc, slots, t0, s1, KVH, kvh, D, lane);
+        pd_stage<A, F>(st, kc, slots, t0, s1, KVH, kvh, D, lane, tq);
         __syncwarp();
         float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
@@ -761,7 +822,7 @@ __device__ void paged_decode_tc(const u16* q, const u16* kc, const u16* vc, cons
         pw[g + 8][2 * tg] = p10;
         pw[g + 8][2 * tg + 1] = p11;
         __syncwarp();
-        pd_stage<A, Q8>(st, vc, slots, t0, s1, KVH, kvh, D, lane);
+        pd_stage<A, F>(st, vc, slots, t0, s1, KVH, kvh, D, lane, tq);
         __syncwarp();
         // P^T [16 pos x G]: rows 2tg, 2tg+1 (and +8) of column g
         u32 pf[2] = {tc_pack<A>(pw[2 * tg][g], pw[2 * tg + 1][g]), tc_pack<A>(pw[8 + 2 * tg][g], pw[9 + 2 * tg][g])};
@@ -1104,13 +1165,19 @@ __device__ void kv_tq4_write(const u16* x, unsigned char* pool, const unsigned* 
                                                         const unsigned* slots, const unsigned* starts,        \
                                                         float* part, int H, int KVH, int D, float scale,      \
                                                         int NCW, int pairs) {                                 \
-        paged_decode_tc<A, false>(q, k, v, slots, starts, part, H, KVH, D, scale, NCW, pairs);                \
+        paged_decode_tc<A, 0>(q, k, v, slots, starts, part, H, KVH, D, scale, NCW, pairs);                    \
     }                                                                                                         \
     extern "C" __global__ void paged_decode_tc_q8_##SUFFIX(const u16* q, const u16* k, const u16* v,         \
                                                            const unsigned* slots, const unsigned* starts,     \
                                                            float* part, int H, int KVH, int D, float scale,   \
                                                            int NCW, int pairs) {                              \
-        paged_decode_tc<A, true>(q, k, v, slots, starts, part, H, KVH, D, scale, NCW, pairs);                 \
+        paged_decode_tc<A, 1>(q, k, v, slots, starts, part, H, KVH, D, scale, NCW, pairs);                    \
+    }                                                                                                         \
+    extern "C" __global__ void paged_decode_tc_tq4_##SUFFIX(const u16* q, const u16* k, const u16* v,        \
+                                                            const unsigned* slots, const unsigned* starts,    \
+                                                            float* part, int H, int KVH, int D, float scale,  \
+                                                            int NCW, int pairs) {                             \
+        paged_decode_tc<A, 2>(q, k, v, slots, starts, part, H, KVH, D, scale, NCW, pairs);                    \
     }                                                                                                         \
     extern "C" __global__ void paged_decode_tc_rows_##SUFFIX(const u16* q, const u16* k, const u16* v,       \
                                                              const unsigned* slots, const unsigned* starts,   \
