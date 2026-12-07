@@ -1438,7 +1438,11 @@ pub fn set_prefill_workspace(chunk_tokens: usize, bytes_per_token: usize) {
 /// Device memory kept free for activations and allocator slack (prefill chunks, MoE uploads,
 /// attention scratch): 1.5 GiB plus 5% of the card, or what the prefill chunk's temporaries
 /// need plus 0.75 GiB when that is more (chunks beyond about 16k tokens on a 32 GiB card).
+/// CARBON_WORKSPACE_GIB overrides it: on small cards every GiB is room for ~450 offloaded experts.
 pub fn workspace_reserve(device: &Device) -> usize {
+    if let Some(g) = std::env::var("CARBON_WORKSPACE_GIB").ok().and_then(|v| v.parse::<f64>().ok()) {
+        return (g.max(0.0) * (1u64 << 30) as f64) as usize;
+    }
     let total = total_memory(device).unwrap_or(0);
     let prefill = PREFILL_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     ((3usize << 29) + total / 20).max((3usize << 28) + prefill)

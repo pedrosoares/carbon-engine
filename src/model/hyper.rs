@@ -13,6 +13,7 @@
 //! The tables are tens of GiB, so rows are gathered from the memory-mapped checkpoint on the
 //! host instead of being loaded.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use super::layers::{load_linear, Placement};
 use crate::config::{ModelConfig, Qwen38Config};
 use crate::weights::{RowReader, WeightSource};
@@ -287,6 +288,9 @@ pub struct PleTable {
     rows_per_part: u64,
     cols: usize,
     scale: f32,
+    /// The disk is slow at random reads (measured by `PlePrefetch::warm`): rows are requested in
+    /// file order from one thread, 4-6x faster on a SATA SSD than in token order.
+    slow_disk: AtomicBool,
 }
 
 impl PleTable {
@@ -340,7 +344,20 @@ impl PleTable {
             rows_per_part: rows as u64,
             cols,
             scale,
+            slow_disk: AtomicBool::new(false),
         })
+    }
+
+    /// [`Self::prefetch`] in the order that suits the disk.
+    fn request(&self, ids: &[u64]) {
+        use rayon::prelude::*;
+        if self.slow_disk.load(Ordering::Relaxed) {
+            let mut ids = ids.to_vec();
+            ids.sort_unstable();
+            self.prefetch(&ids);
+        } else {
+            ids.par_chunks(1024).for_each(|c| self.prefetch(c));
+        }
     }
 
     /// Start reading the mapped rows `ids` from disk (returns before they arrive).
@@ -360,7 +377,7 @@ impl PleTable {
         // all reads requested up front: the disk serves them at queue depth (~5x faster on NVMe
         // than one fault per worker thread at a time)
         if ids.len() > 1 {
-            ids.par_chunks(1024).for_each(|c| self.prefetch(c));
+            self.request(ids);
         }
         let mut out = vec![0f32; ids.len() * self.cols];
         let row = |id: u64, dst: &mut [f32]| -> Result<()> {
@@ -401,11 +418,41 @@ pub struct PlePrefetch {
 }
 
 impl PlePrefetch {
+    /// Read up to `budget` bytes of the table into the page cache (blocks), the heads of the
+    /// longest n-grams first: those repeat least, so they gain least from being cached on use.
+    pub fn warm(&self, budget: usize) -> usize {
+        let t0 = std::time::Instant::now();
+        let mut done = 0;
+        for p in self.table.parts.iter().rev() {
+            if let Part::Mapped(m) = p {
+                done += m.warm(budget.saturating_sub(done));
+            }
+            if done >= budget {
+                break;
+            }
+        }
+        // below 1 GB/s sequential it is a SATA disk or worse (cached pages only read faster)
+        if done > 256 << 20 && (done as f64) < 1e9 * t0.elapsed().as_secs_f64() {
+            self.table.slow_disk.store(true, Ordering::Relaxed);
+        }
+        done
+    }
+
+    /// Whether rows are read from a slow disk.
+    pub fn slow_disk(&self) -> bool {
+        self.table.slow_disk.load(Ordering::Relaxed)
+    }
+
+    /// Bytes of the table that are mapped from disk.
+    pub fn mapped_bytes(&self) -> usize {
+        self.table.parts.iter().map(|p| if let Part::Mapped(m) = p { m.bytes() } else { 0 }).sum()
+    }
+
     /// Request the rows of `tokens` (following `prev`) from disk.
     pub fn run(&self, prev: &[u32], tokens: &[u32]) {
         let mut ids = Vec::with_capacity(tokens.len() * self.hasher.head_sizes.len());
         self.hasher.rows(prev, tokens, &mut ids);
-        self.table.prefetch(&ids);
+        self.table.request(&ids);
     }
 }
 

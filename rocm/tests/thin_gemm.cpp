@@ -1,6 +1,9 @@
 // The shim's thin GEMM kernel against a CPU reference, over operations, types, strides and batches.
 //   g++ -D__HIP_PLATFORM_AMD__ rocm/tests/thin_gemm.cpp -Ltarget/rocm-toolkit/lib64 -lcublas -lcuda -lnvrtc -lamdhip64 -o /tmp/tg
 #include <hip/hip_runtime.h>
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -19,7 +22,7 @@ int main() {
     cuInit(0); cuDevicePrimaryCtxRetain(&ctx, 0); cuCtxSetCurrent(ctx); cublasCreate_v2(&h); cublasSetStream_v2(h, (hipStream_t)2);
     std::mt19937 rng(1); std::normal_distribution<float> N;
     int bad = 0, n_cases = 0;
-    int dims[][3] = {{4, 1, 8192}, {256, 1, 8192}, {8192, 1, 256}, {1, 1, 2048}, {3, 70, 33}, {65, 4, 100}, {1, 200, 7}, {2, 2, 1}};
+    int dims[][3] = {{4, 1, 8192}, {256, 1, 8192}, {8192, 1, 256}, {1, 1, 2048}, {3, 70, 33}, {65, 4, 100}, {1, 200, 7}, {2, 2, 1}, {512, 9, 2048}, {2048, 14, 512}, {512, 64, 2048}, {100, 17, 65}, {33, 8, 3}};
     for (auto& d : dims) for (int ta : {0, 1}) for (int tb : {0, 1}) for (int type : {0, 14}) for (int batch : {1, 3}) for (float beta : {0.f, 0.5f}) {
         int m = d[0], n = d[1], k = d[2], lda = (ta ? k : m) + 3, ldb = (tb ? n : k) + 2, ldc = m + 1;
         long sa = (long)lda * (ta ? m : k), sb = (long)ldb * (tb ? k : n), sc = (long)ldc * n;
@@ -47,6 +50,17 @@ int main() {
         for (size_t o = 0; o < C.size(); ++o) if (!inside[o] && G[o] != C[o]) worst = 1e9;  // padding untouched
         ++n_cases;
         if (r || worst > 1) { ++bad; printf("BAD ta %d tb %d m %d n %d k %d type %d batch %d beta %g: rc %d err %g\n", ta, tb, m, n, k, type, batch, beta, r, worst); }
+        (void)hipFree(a); (void)hipFree(b); (void)hipFree(c);
+    }
+    for (auto& d : {std::array<int, 3>{512, 10, 2048}, {2048, 10, 512}, {512, 32, 2048}, {512, 64, 2048}, {2048, 64, 512}}) {  // speed, bf16
+        int m = d[0], n = d[1], k = d[2]; float one = 1, zero = 0; void *a, *b, *c;
+        (void)hipMalloc(&a, 2l * m * k); (void)hipMalloc(&b, 2l * n * k); (void)hipMalloc(&c, 2l * m * n);
+        for (int r = 0; r < 2; ++r) {
+            (void)hipDeviceSynchronize(); auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 200; ++i) cublasGemmStridedBatchedEx(h, 1, 0, m, n, k, &one, a, 14, k, 0, b, 14, k, 0, &zero, c, 14, m, 0, 1, 68, 0);
+            (void)hipDeviceSynchronize();
+            if (r) printf("m %d n %d k %d: %.3f ms\n", m, n, k, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 200);
+        }
         (void)hipFree(a); (void)hipFree(b); (void)hipFree(c);
     }
     printf("%d cases, %d bad\n", n_cases, bad);

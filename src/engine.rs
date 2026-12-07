@@ -470,6 +470,36 @@ impl Engine {
             tracing::info!("{line}");
         }
         let prefetchers: Vec<_> = stages.iter().flat_map(|s| s.ple_prefetchers()).collect();
+        // With offloaded experts the page cache is full of expert data that now also sits in
+        // pinned memory, while every token needs rows from random places of the PLE table: fill
+        // the memory left with the table (CARBON_PLE_PRELOAD=0: only cache rows as they are used)
+        let offloads = stages.iter().any(|s| s.expert_bank().is_some());
+        if offloads && !prefetchers.is_empty() && !std::env::var("CARBON_PLE_PRELOAD").is_ok_and(|v| v == "0") {
+            let p = prefetchers.clone();
+            std::thread::Builder::new()
+                .name("ple-warm".into())
+                .spawn(move || {
+                    const KEEP: usize = 1 << 29; // page cache is given back under pressure anyway
+                    let t0 = std::time::Instant::now();
+                    let total: usize = p.iter().map(|x| x.mapped_bytes()).sum();
+                    // hand freed load-time buffers back first: the table gets that memory
+                    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                    {
+                        // SAFETY: glibc, callable from any thread
+                        unsafe { libc::malloc_trim(0) };
+                    }
+                    let mut left = crate::device::host_available_memory().unwrap_or(0).saturating_sub(KEEP);
+                    let mut done = 0;
+                    for x in &p {
+                        let n = x.warm(left);
+                        left = left.saturating_sub(n);
+                        done += n;
+                    }
+                    let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
+                    tracing::info!("PLE table: {:.1} of {:.1} GiB read into memory in {:.0} s", gib(done), gib(total), t0.elapsed().as_secs_f64());
+                })
+                .expect("spawning the PLE preload thread");
+        }
         let ple_prefetch = (!prefetchers.is_empty()).then(|| {
             let (tx, rx) = std::sync::mpsc::channel::<(Vec<u32>, Vec<u32>)>();
             std::thread::Builder::new()
@@ -477,8 +507,10 @@ impl Engine {
                 .spawn(move || {
                     for (prev, tokens) in rx {
                         // in prefill order, so the next chunk's rows are requested first
-                        for (i, part) in tokens.chunks(1024).enumerate() {
-                            let before = if i == 0 { &prev[..] } else { &tokens[i * 1024 - 2..i * 1024] };
+                        // (on a slow disk the whole prompt in one sweep over the file)
+                        let n = if prefetchers.iter().any(|p| p.slow_disk()) { 1 << 15 } else { 1024 };
+                        for (i, part) in tokens.chunks(n).enumerate() {
+                            let before = if i == 0 { &prev[..] } else { &tokens[i * n - 2..i * n] };
                             prefetchers.iter().for_each(|p| p.run(before, part));
                         }
                     }

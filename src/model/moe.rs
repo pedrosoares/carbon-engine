@@ -921,8 +921,8 @@ impl MoeBlock {
             while b < pairs && rt[order[b] as usize] == e {
                 b += 1;
             }
-            for r0 in (a..b).step_by(k::MOE_TILE) {
-                tl.extend([e, r0 as u32, k::MOE_TILE.min(b - r0) as u32]);
+            for r0 in (a..b).step_by(k::moe_tile(dev)) {
+                tl.extend([e, r0 as u32, k::moe_tile(dev).min(b - r0) as u32]);
             }
             a = b;
         }
@@ -1013,8 +1013,8 @@ impl MoeBlock {
                 let mut tl = Vec::new();
                 for i in pick {
                     let (e, a, b) = runs[i];
-                    for r0 in (a..b).step_by(k::MOE_TILE) {
-                        tl.extend([e as u32, r0 as u32, (k::MOE_TILE.min(b - r0)) as u32]);
+                    for r0 in (a..b).step_by(k::moe_tile(dev)) {
+                        tl.extend([e as u32, r0 as u32, (k::moe_tile(dev).min(b - r0)) as u32]);
                     }
                 }
                 let n = tl.len() / 3;

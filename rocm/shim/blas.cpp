@@ -73,6 +73,40 @@ template <class D> __device__ __forceinline__ void thin(const typename D::T* a, 
         *y = D::st(v);
     }
 }
+// The same product, one block per row of A and 8 columns of B: A's row is read once for the 8.
+template <class D> __device__ __forceinline__ void wide(const typename D::T* a, const typename D::T* b, typename D::T* c, long ai, long al,
+                                        long sa, long bj, long bl, long sb, long ldc, long sc, int m, int n, int k, float alpha, float beta) {
+    __shared__ float part[8][8];
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, nt = blockDim.x;
+    const long i = blockIdx.x, j0 = (long)blockIdx.y * 8, z = blockIdx.z;
+    const int cols = n - j0 < 8 ? (int)(n - j0) : 8;
+    a += z * sa + i * ai;
+    b += z * sb + j0 * bj;
+    float v[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int l = threadIdx.x; l < k; l += nt) {
+        const float x = D::ld(a[l * al]);
+        for (int q = 0; q < cols; ++q) v[q] += x * D::ld(b[q * bj + l * bl]);
+    }
+    for (int q = 0; q < cols; ++q) {
+        for (int off = 16; off > 0; off >>= 1) v[q] += __shfl_xor_sync(0xffffffff, v[q], off);
+        if (lane == 0) part[warp][q] = v[q];
+    }
+    __syncthreads();
+    const int q = threadIdx.x;
+    if (q < cols) {
+        float s = 0;
+        for (int w = 0; w < nt / 32; ++w) s += part[w][q];
+        typename D::T* y = c + z * sc + i + (j0 + q) * ldc;
+        s *= alpha;
+        if (beta != 0.0f) s += beta * D::ld(*y);
+        *y = D::st(s);
+    }
+}
+#define WIDE(name, D) extern "C" __global__ void name(const D::T* a, const D::T* b, D::T* c, long ai, long al, long sa, long bj, long bl, \
+    long sb, long ldc, long sc, int m, int n, int k, float alpha, float beta) { wide<D>(a, b, c, ai, al, sa, bj, bl, sb, ldc, sc, m, n, k, alpha, beta); }
+WIDE(wide_f32, F32)
+WIDE(wide_f16, F16)
+WIDE(wide_bf16, BF16)
 #define DEF(name, D) extern "C" __global__ void name(const D::T* a, const D::T* b, D::T* c, long ai, long al, long sa, long bj, long bl, \
     long sb, long ldc, long sc, int m, int k, float alpha, float beta) { thin<D>(a, b, c, ai, al, sa, bj, bl, sb, ldc, sc, m, k, alpha, beta); }
 DEF(thin_f32, F32)
@@ -90,8 +124,8 @@ int cuModuleLoadData(hipModule_t*, const void*);
 int cuModuleGetFunction(hipFunction_t*, hipModule_t, const char*);
 int cuLaunchKernel(hipFunction_t, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, hipStream_t, void**, void**);
 }
-struct Thin { bool tried = false; hipFunction_t f[3] = {}; };
-static hipFunction_t thin_kernel(int type) {
+struct Thin { bool tried = false; hipFunction_t f[6] = {}; };
+static hipFunction_t thin_kernel(int type, bool wide) {
     static std::mutex mu;
     static Thin dev[64];
     int d = 0;
@@ -108,14 +142,14 @@ static hipFunction_t thin_kernel(int type) {
             std::vector<char> ptx(n);
             nvrtcGetPTX(p, ptx.data());
             if (cuModuleLoadData(&m, ptx.data()) == 0) {
-                const char* names[3] = {"thin_f32", "thin_f16", "thin_bf16"};
-                for (int i = 0; i < 3; ++i)
+                const char* names[6] = {"thin_f32", "thin_f16", "thin_bf16", "wide_f32", "wide_f16", "wide_bf16"};
+                for (int i = 0; i < 6; ++i)
                     if (cuModuleGetFunction(&t.f[i], m, names[i]) != 0) t.f[i] = nullptr;
             }
         } else fprintf(stderr, "[carbon-hip] the thin GEMM kernel did not compile: using rocBLAS\n");
         if (p) nvrtcDestroyProgram(&p);
     }
-    return t.f[type == 0 ? 0 : type == 2 ? 1 : 2];
+    return t.f[(type == 0 ? 0 : type == 2 ? 1 : 2) + (wide ? 3 : 0)];
 }
 
 API int cublasCreate_v2(rocblas_handle* h) {
@@ -155,15 +189,19 @@ API int cublasGemmStridedBatchedEx(rocblas_handle h, int ta, int tb, int m, int 
     if (profile) { (void)hipDeviceSynchronize(); t0 = C::now(); }
     int r = -1;
     static const bool no_thin = getenv("CARBON_HIP_THIN_GEMM") && !strcmp(getenv("CARBON_HIP_THIN_GEMM"), "0");
-    if (!no_thin && (m <= 4 || n <= 4) && m > 0 && n > 0 && k > 0 && batch > 0 && at == bt && bt == ct && (at == 0 || at == 2 || at == 14) &&
+    if (!no_thin && (m <= 4 || n <= 28) && m > 0 && n > 0 && k > 0 && batch > 0 && at == bt && bt == ct && (at == 0 || at == 2 || at == 14) &&
         comp == rocblas_datatype_f32_r) {
-        if (hipFunction_t f = thin_kernel(at)) {
+        const bool wide = m > 4 && n > 4;
+        if (hipFunction_t f = thin_kernel(at, wide)) {
             long ai = ta ? lda : 1, al = ta ? 1 : lda, bj = tb ? 1 : ldb, bl = tb ? ldb : 1, a_s = sa, b_s = sb, c_s = sc, lc = ldc;
             float al_ = *(const float*)alpha, be = *(const float*)beta;
-            void* args[] = {&a, &b, &c, &ai, &al, &a_s, &bj, &bl, &b_s, &lc, &c_s, &m, &k, &al_, &be};
+            void* targs[] = {&a, &b, &c, &ai, &al, &a_s, &bj, &bl, &b_s, &lc, &c_s, &m, &k, &al_, &be};
+            void* wargs[] = {&a, &b, &c, &ai, &al, &a_s, &bj, &bl, &b_s, &lc, &c_s, &m, &n, &k, &al_, &be};
+            const unsigned nt = k <= 64 ? 32 : k <= 512 ? 64 : 256;
             hipStream_t q;
             if (rocblas_get_stream(h, &q) == rocblas_status_success)
-                r = cuLaunchKernel(f, (unsigned)m * (unsigned)n, batch, 1, k <= 64 ? 32 : k <= 512 ? 64 : 256, 1, 1, 0, q, args, nullptr) ? 14 : 0;
+                r = (wide ? cuLaunchKernel(f, m, (n + 7) / 8, batch, nt, 1, 1, 0, q, wargs, nullptr)
+                          : cuLaunchKernel(f, (unsigned)m * (unsigned)n, batch, 1, nt, 1, 1, 0, q, targs, nullptr)) ? 14 : 0;
         }
     }
     if (r < 0)

@@ -330,6 +330,11 @@ impl RowReader {
         }
     }
 
+    /// Bytes of all rows.
+    pub fn bytes(&self) -> usize {
+        self.shape[0] * self.row_bytes()
+    }
+
     /// Rows `start..start + n` as a host tensor in the stored dtype `[n, cols]` (one copy out of
     /// the mapping; the range is read ahead first).
     pub fn rows_tensor(&self, start: usize, n: usize) -> Result<Tensor> {
@@ -361,6 +366,27 @@ impl RowReader {
         let start = self.offset + r * rb;
         let a = start & !4095;
         let _ = self.map.advise_range(memmap2::Advice::WillNeed, a, start + rb - a);
+    }
+
+    /// Read rows into the page cache, last rows first, at most `budget` bytes (blocks; large
+    /// sequential reads). Returns the bytes read.
+    pub fn warm(&self, budget: usize) -> usize {
+        const PIECE: usize = 8 << 20;
+        let start = self.offset & !4095;
+        let mut end = self.offset + self.shape[0] * self.row_bytes();
+        let mut done = 0;
+        while end > start && done < budget {
+            let a = end.saturating_sub(PIECE).max(start) & !4095;
+            // this piece and the next one: the disk stays busy while the pages are touched
+            let ahead = a.saturating_sub(PIECE).max(start) & !4095;
+            let _ = self.map.advise_range(memmap2::Advice::WillNeed, a, end - a);
+            let _ = self.map.advise_range(memmap2::Advice::WillNeed, ahead, a - ahead);
+            let sum = self.map[a..end].iter().step_by(4096).fold(0u8, |x, b| x.wrapping_add(*b));
+            std::hint::black_box(sum);
+            done += end - a;
+            end = a;
+        }
+        done
     }
 
     /// Append row `r` as f32 to `out`.

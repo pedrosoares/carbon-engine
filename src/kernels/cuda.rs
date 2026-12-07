@@ -2292,11 +2292,21 @@ fn moe_tc_ptx() -> CResult<&'static str> {
     .map_err(|e| candle_core::Error::Msg(format!("NVRTC failed to compile carbon grouped moe: {e}")))
 }
 
-/// Pairs per tile of [`moe_grouped`] (MT_M in moe_tc.cu).
-pub const MOE_TILE: usize = 64;
+fn has_tensor_cores(d: &candle_core::CudaDevice) -> bool {
+    d.cuda_stream().context().compute_capability().is_ok_and(|(major, _)| major >= 8)
+}
 
-/// Whether prefill MoE over `table`'s experts runs as grouped tensor-core GEMMs: NVFP4 experts,
-/// bf16 activations, dims multiples of 32, compute capability 8.0+, `CARBON_MOE_TC` not `0`.
+/// Most pairs per tile of [`moe_grouped`] on `dev`: MT_M in moe_tc.cu, GKP_T in moe.cu.
+pub fn moe_tile(dev: &candle_core::Device) -> usize {
+    match dev {
+        candle_core::Device::Cuda(d) if !has_tensor_cores(d) => 8,
+        _ => 64,
+    }
+}
+
+/// Whether prefill MoE over `table`'s experts runs as grouped GEMMs: NVFP4 (dims multiples of 32)
+/// or K-quant experts, bf16 activations, `CARBON_MOE_TC` not `0`. Without tensor cores (compute
+/// capability below 8.0) only K-quants, in moe.cu's portable kernels.
 pub fn moe_grouped_supported(table: &MoeTable, dtype: DType, dev: &candle_core::Device) -> bool {
     static ENV: OnceLock<bool> = OnceLock::new();
     let on = *ENV.get_or_init(|| std::env::var("CARBON_MOE_TC").map_or(true, |v| v != "0"));
@@ -2309,7 +2319,8 @@ pub fn moe_grouped_supported(table: &MoeTable, dtype: DType, dev: &candle_core::
     };
     on && fmt_ok
         && dtype == DType::BF16
-        && d.cuda_stream().context().compute_capability().is_ok_and(|(major, _)| major >= 8)
+        // (the portable kernels hold 8 bf16 inputs in shared memory: 48 KiB)
+        && (has_tensor_cores(d) || (table.fname == "kq" && table.hidden.max(table.inter) <= 3072))
 }
 
 /// Grouped prefill MoE for the `ntiles` tiles of `tiles` (u32 `[n, 3]`: expert, first pair,
@@ -2337,7 +2348,22 @@ pub fn moe_grouped(
     let (px, pw, pt, pa, py) = (raw_ptr(xs)?, raw_ptr(wts)?, raw_ptr(tiles)?, raw_ptr(act)?, raw_ptr(y)?);
     if table.fname == "kq" {
         let (kgu, kdn) = (table.geo_gu[0], table.geo_dn[0]);
-        let f = dev.get_or_load_custom_func("moe_grouped_gate_up_kq_bf16", "carbon_moe_tc", moe_tc_ptx()?)?;
+        // moe.cu's kernels: KQV_ROWS rows per block, 256 threads, GKP_T inputs in shared memory
+        let tc = has_tensor_cores(dev);
+        let load = |up: bool| {
+            Ok::<_, candle_core::Error>(match (tc, up) {
+                (true, true) => dev.get_or_load_custom_func("moe_grouped_gate_up_kq_bf16", "carbon_moe_tc", moe_tc_ptx()?)?,
+                (true, false) => dev.get_or_load_custom_func("moe_grouped_down_kq_bf16", "carbon_moe_tc", moe_tc_ptx()?)?,
+                (false, true) => dev.get_or_load_custom_func("moe_grouped_gate_up_kqp_bf16", "carbon_moe", moe_ptx()?)?,
+                (false, false) => dev.get_or_load_custom_func("moe_grouped_down_kqp_bf16", "carbon_moe", moe_ptx()?)?,
+            })
+        };
+        let cfg = |rows: usize, cols: usize| LaunchConfig {
+            grid_dim: (ntiles as u32, (rows as u32).div_ceil(if tc { 64 } else { 16 }), 1),
+            block_dim: (if tc { 128 } else { 256 }, 1, 1),
+            shared_mem_bytes: if tc { 0 } else { (8 * cols * 2) as u32 },
+        };
+        let f = load(true)?;
         let mut b = stream.launch_builder(&f);
         b.arg(&tab);
         b.arg(&px);
@@ -2346,13 +2372,8 @@ pub fn moe_grouped(
         b.arg(&i);
         b.arg(&h);
         b.arg(&kgu);
-        let cfg = LaunchConfig {
-            grid_dim: (ntiles as u32, (table.inter as u32).div_ceil(64), 1),
-            block_dim: (128, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        unsafe { b.launch(cfg) }.w()?;
-        let f = dev.get_or_load_custom_func("moe_grouped_down_kq_bf16", "carbon_moe_tc", moe_tc_ptx()?)?;
+        unsafe { b.launch(cfg(table.inter, table.hidden)) }.w()?;
+        let f = load(false)?;
         let mut b = stream.launch_builder(&f);
         b.arg(&tab);
         b.arg(&pa);
@@ -2362,12 +2383,7 @@ pub fn moe_grouped(
         b.arg(&i);
         b.arg(&h);
         b.arg(&kdn);
-        let cfg = LaunchConfig {
-            grid_dim: (ntiles as u32, (table.hidden as u32).div_ceil(64), 1),
-            block_dim: (128, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        unsafe { b.launch(cfg) }.w()?;
+        unsafe { b.launch(cfg(table.hidden, table.inter)) }.w()?;
         return Ok(());
     }
     let f = dev.get_or_load_custom_func("moe_grouped_gate_up_bf16", "carbon_moe_tc", moe_tc_ptx()?)?;
