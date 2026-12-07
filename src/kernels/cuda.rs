@@ -2050,7 +2050,7 @@ pub struct SlotState<'a> {
 struct SlotEnsure<'a> {
     state: &'a SlotState<'a>,
     table: &'a MoeTable,
-    /// u64 (as i64) `[18]`: src[6], dst[6], bytes[6].
+    /// u64 (as i64) `[24]`: src[6], dst[6], bytes[6], slot stride[6].
     desc: &'a Tensor,
     row: usize,
     pairs: usize,

@@ -1,0 +1,7 @@
+# ROCm toolchain for building and running carbon-engine on AMD GPUs.
+#   podman build -t carbon-rocm -f docker/rocm/Containerfile docker/rocm
+FROM registry.fedoraproject.org/fedora:44
+RUN dnf -y install --setopt=install_weak_deps=False \
+      rocm-hip-devel hipcc rocm-comgr-devel rocblas-devel hipblas-devel rocminfo rocm-smi \
+      gcc gcc-c++ clang cmake make git rust cargo openssl-devel pkgconf-pkg-config which \
+      python3 python3-numpy procps-ng && dnf clean all

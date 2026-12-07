@@ -951,11 +951,17 @@ fn cuda_graphs_match_eager() {
         let captured: usize = stages.iter().map(|s| s.cuda_graphs).sum();
         if std::env::var("CARBON_TEST_DEVICE").as_deref() == Ok("cuda") {
             let why: Vec<_> = stages.iter().filter_map(|s| s.cuda_graphs_disabled.clone()).collect();
-            assert!(captured > 0, "{name}: no decode step was captured; graphs disabled: {why:?}");
+            assert!(captured > 0 || no_graphs(), "{name}: no decode step was captured; graphs disabled: {why:?}");
         } else {
             assert_eq!(captured, 0, "{name}");
         }
     }
+}
+
+/// `CARBON_TEST_NO_GRAPHS=1`: the device cannot capture graphs (the ROCm build); outputs are still
+/// compared, only the "something was captured" checks are skipped.
+fn no_graphs() -> bool {
+    std::env::var("CARBON_TEST_NO_GRAPHS").is_ok_and(|v| v == "1")
 }
 
 /// Prefill in 3-token chunks takes the multi-token decode path on CUDA (one decode row per
@@ -981,7 +987,7 @@ fn multi_token_steps_match_prefill() {
         assert_eq!(tokens(out), whole, "{arch} with cuda graphs");
         if std::env::var("CARBON_TEST_DEVICE").as_deref() == Ok("cuda") {
             let why: Vec<_> = stages.iter().filter_map(|s| s.cuda_graphs_disabled.clone()).collect();
-            assert!(stages.iter().any(|s| s.cuda_graphs > 0), "{arch}: nothing captured: {why:?}");
+            assert!(stages.iter().any(|s| s.cuda_graphs > 0) || no_graphs(), "{arch}: nothing captured: {why:?}");
         }
     }
 }

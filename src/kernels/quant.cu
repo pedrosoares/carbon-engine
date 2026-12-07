@@ -31,7 +31,10 @@ __device__ __forceinline__ u16 f32_to_bf16(float f) {
     u += 0x7fff + ((u >> 16) & 1);  // round to nearest even
     return (u16)(u >> 16);
 }
-#ifndef CARBON_HOST_TEST
+#if defined(CARBON_HIP)
+__device__ __forceinline__ float f16_to_f32(u16 h) { union { u16 h; _Float16 f; } x; x.h = h; return (float)x.f; }
+__device__ __forceinline__ u16 f32_to_f16(float f) { union { u16 h; _Float16 f; } x; x.f = (_Float16)f; return x.h; }
+#elif !defined(CARBON_HOST_TEST)
 __device__ __forceinline__ float f16_to_f32(u16 h) {
     float f;
     asm("{ cvt.f32.f16 %0, %1; }" : "=f"(f) : "h"(h));
@@ -306,7 +309,10 @@ __device__ void kq_gemv(const u8* data, const typename D::T* x, typename D::T* y
 
 #define KQ_PREP_STRIDE(k) ((k) / 4 + (k) / 32 + (k) / 16)
 
-#ifndef CARBON_HOST_TEST
+#if defined(CARBON_HIP)  // rocm/include/carbon_hip.h
+__device__ __forceinline__ int kq_dp4a(unsigned w, int x, int acc) { return carbon_usdot4(w, x, acc); }
+__device__ __forceinline__ int kq_dp4a_s(unsigned w, int x, int acc) { return carbon_sdot4((int)w, x, acc); }
+#elif !defined(CARBON_HOST_TEST)
 __device__ __forceinline__ int kq_dp4a(unsigned w, int x, int acc) {
     int r;
     asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(w), "r"(x), "r"(acc));

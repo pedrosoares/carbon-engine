@@ -488,7 +488,8 @@ DEFINE_MOE_ALL(f16, F16)
 //                    mapping) into their slots; its grid is fixed, the queue length is read on
 //                    the device, so a decode step stays capturable as a CUDA graph.
 // `desc` holds per layer: src[6] (host addresses of the layer's component arrays, expert-major),
-// dst[6] (bank base addresses, slot-major) and bytes[6] (one expert's component; 0 = absent).
+// dst[6] (bank base addresses, slot-major), bytes[6] (one expert's component; 0 = absent) and
+// stride[6] (bytes from one slot to the next: layers of different k-quant types share the slots).
 
 // One block of MOE_ENSURE_THREADS threads. `route` = ids [P] then weights [P] (moe_topk's layout).
 #define MOE_ENSURE_THREADS 1024
@@ -599,7 +600,7 @@ extern "C" __global__ void moe_slot_ensure(const unsigned* route, int P, int E, 
         int s = so[e];
         for (int c = 0; c < 6; ++c) {
             u64 nb = desc[12 + c];
-            tab[(long)e * 6 + c] = (nb && s >= 0) ? desc[6 + c] + (u64)s * nb : 0;
+            tab[(long)e * 6 + c] = (nb && s >= 0) ? desc[6 + c] + (u64)s * desc[18 + c] : 0;
         }
     }
 }
@@ -626,7 +627,7 @@ __device__ void slot_copy(unsigned n, const unsigned* copy_slot, const unsigned*
             if (lo >= hi) continue;
             u64 nb = desc[12 + c];
             const char* s = (const char*)desc[c] + e * nb + (lo - off[c]);
-            char* d = (char*)desc[6 + c] + slot * nb + (lo - off[c]);
+            char* d = (char*)desc[6 + c] + slot * desc[18 + c] + (lo - off[c]);
             u64 len = hi - lo;
             if ((((u64)s | (u64)d | len) & 15) == 0) {
                 const uint4* s4 = (const uint4*)s;

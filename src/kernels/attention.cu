@@ -10,7 +10,10 @@
 typedef unsigned char u8;
 typedef unsigned short u16;
 
-#ifndef CARBON_HOST_TEST
+#if defined(CARBON_HIP)
+__device__ __forceinline__ float f16_to_f32_a(u16 h) { union { u16 h; _Float16 f; } x; x.h = h; return (float)x.f; }
+__device__ __forceinline__ u16 f32_to_f16_a(float f) { union { u16 h; _Float16 f; } x; x.f = (_Float16)f; return x.h; }
+#elif !defined(CARBON_HOST_TEST)
 __device__ __forceinline__ float f16_to_f32_a(u16 h) {
     float f;
     asm("{ cvt.f32.f16 %0, %1; }" : "=f"(f) : "h"(h));

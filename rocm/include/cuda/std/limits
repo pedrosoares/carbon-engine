@@ -1,0 +1,3 @@
+#pragma once
+#include <limits>
+namespace cuda { namespace std { using ::std::numeric_limits; } }

@@ -1,0 +1,194 @@
+// Copyright 2026 Carbonis Fundatus
+// SPDX-License-Identifier: Apache-2.0
+//
+// libcublas.so on rocBLAS: the GEMMs candle calls.
+#include <hip/hip_runtime.h>
+#include <rocblas/rocblas.h>
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
+#include <cstdlib>
+#include <cstring>
+
+#define API extern "C" __attribute__((visibility("default")))
+extern "C" hipStream_t carbon_hip_stream(hipStream_t);  // driver.cpp
+static int rc(rocblas_status s, const char* what) {
+    if (s == rocblas_status_success || s == rocblas_status_size_unchanged || s == rocblas_status_size_increased) return 0;
+    if (getenv("CARBON_HIP_TRACE")) fprintf(stderr, "[carbon-hip] %s: %s\n", what, rocblas_status_to_string(s));
+    return 14;  // CUBLAS_STATUS_INTERNAL_ERROR
+}
+static rocblas_operation op(int o) {
+    return o == 0 ? rocblas_operation_none : o == 1 ? rocblas_operation_transpose : rocblas_operation_conjugate_transpose;
+}
+static rocblas_datatype dt(int t) {  // cudaDataType_t
+    switch (t) {
+    case 0: return rocblas_datatype_f32_r;
+    case 1: return rocblas_datatype_f64_r;
+    case 2: return rocblas_datatype_f16_r;
+    case 14: return rocblas_datatype_bf16_r;
+    default: return rocblas_datatype_invalid;
+    }
+}
+
+// rocBLAS takes ~1 ms for a bf16 matrix-vector product on RDNA2 whatever its size, and decode steps
+// run dozens. Products with few columns or rows go to this kernel instead: one block per output
+// element, f32 accumulation, one rounding.
+static const char THIN_SRC[] = R"SRC(
+typedef unsigned short u16;
+struct F32 { typedef float T; static __device__ float ld(float v) { return v; } static __device__ float st(float v) { return v; } };
+struct F16 { typedef u16 T;
+    static __device__ float ld(u16 h) { union { u16 h; _Float16 f; } x; x.h = h; return (float)x.f; }
+    static __device__ u16 st(float f) { union { u16 h; _Float16 f; } x; x.f = (_Float16)f; return x.h; } };
+struct BF16 { typedef u16 T;
+    static __device__ float ld(u16 h) { return __int_as_float((int)((unsigned)h << 16)); }
+    static __device__ u16 st(float f) {
+        unsigned u = (unsigned)__float_as_int(f);
+        if ((u & 0x7fffffffu) > 0x7f800000u) return (u16)((u >> 16) | 0x40);
+        u += 0x7fff + ((u >> 16) & 1);
+        return (u16)(u >> 16);
+    } };
+// c[i + j ldc] = alpha sum_l a[i ai + l al] b[j bj + l bl] + beta c, per batch entry
+template <class D> __device__ __forceinline__ void thin(const typename D::T* a, const typename D::T* b, typename D::T* c, long ai, long al,
+                                        long sa, long bj, long bl, long sb, long ldc, long sc, int m, int k, float alpha, float beta) {
+    __shared__ float part[8];
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, nt = blockDim.x;
+    const long o = blockIdx.x, i = o % m, j = o / m, z = blockIdx.y;
+    a += z * sa + i * ai;
+    b += z * sb + j * bj;
+    float v = 0;
+    for (int l = threadIdx.x; l < k; l += nt) v += D::ld(a[l * al]) * D::ld(b[l * bl]);
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffff, v, off);
+    if (lane == 0) part[warp] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        v = 0;
+        for (int w = 0; w < nt / 32; ++w) v += part[w];
+        typename D::T* y = c + z * sc + i + j * ldc;
+        v *= alpha;
+        if (beta != 0.0f) v += beta * D::ld(*y);
+        *y = D::st(v);
+    }
+}
+#define DEF(name, D) extern "C" __global__ void name(const D::T* a, const D::T* b, D::T* c, long ai, long al, long sa, long bj, long bl, \
+    long sb, long ldc, long sc, int m, int k, float alpha, float beta) { thin<D>(a, b, c, ai, al, sa, bj, bl, sb, ldc, sc, m, k, alpha, beta); }
+DEF(thin_f32, F32)
+DEF(thin_f16, F16)
+DEF(thin_bf16, BF16)
+)SRC";
+
+extern "C" {  // the other shims
+int nvrtcCreateProgram(void**, const char*, const char*, int, const char* const*, const char* const*);
+int nvrtcCompileProgram(void*, int, const char* const*);
+int nvrtcGetPTXSize(void*, size_t*);
+int nvrtcGetPTX(void*, char*);
+int nvrtcDestroyProgram(void**);
+int cuModuleLoadData(hipModule_t*, const void*);
+int cuModuleGetFunction(hipFunction_t*, hipModule_t, const char*);
+int cuLaunchKernel(hipFunction_t, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, hipStream_t, void**, void**);
+}
+struct Thin { bool tried = false; hipFunction_t f[3] = {}; };
+static hipFunction_t thin_kernel(int type) {
+    static std::mutex mu;
+    static Thin dev[64];
+    int d = 0;
+    if (hipGetDevice(&d) != hipSuccess) return nullptr;
+    std::lock_guard<std::mutex> l(mu);
+    Thin& t = dev[d];
+    if (!t.tried) {
+        t.tried = true;
+        void* p = nullptr;
+        hipModule_t m;
+        size_t n = 0;
+        if (nvrtcCreateProgram(&p, THIN_SRC, "thin_gemm.cu", 0, nullptr, nullptr) == 0 && nvrtcCompileProgram(p, 0, nullptr) == 0 &&
+            nvrtcGetPTXSize(p, &n) == 0) {
+            std::vector<char> ptx(n);
+            nvrtcGetPTX(p, ptx.data());
+            if (cuModuleLoadData(&m, ptx.data()) == 0) {
+                const char* names[3] = {"thin_f32", "thin_f16", "thin_bf16"};
+                for (int i = 0; i < 3; ++i)
+                    if (cuModuleGetFunction(&t.f[i], m, names[i]) != 0) t.f[i] = nullptr;
+            }
+        } else fprintf(stderr, "[carbon-hip] the thin GEMM kernel did not compile: using rocBLAS\n");
+        if (p) nvrtcDestroyProgram(&p);
+    }
+    return t.f[type == 0 ? 0 : type == 2 ? 1 : 2];
+}
+
+API int cublasCreate_v2(rocblas_handle* h) {
+    int r = rc(rocblas_create_handle(h), "rocblas_create_handle");
+    if (!r) rocblas_set_pointer_mode(*h, rocblas_pointer_mode_host);
+    return r;
+}
+extern "C" bool carbon_hip_exiting();  // driver.cpp
+API int cublasDestroy_v2(rocblas_handle h) { if (carbon_hip_exiting()) return 0; return rc(rocblas_destroy_handle(h), "rocblas_destroy_handle"); }
+API int cublasSetStream_v2(rocblas_handle h, hipStream_t s) { return rc(rocblas_set_stream(h, carbon_hip_stream(s)), "rocblas_set_stream"); }
+API int cublasSetPointerMode_v2(rocblas_handle h, int m) {
+    return rc(rocblas_set_pointer_mode(h, m ? rocblas_pointer_mode_device : rocblas_pointer_mode_host), "set_pointer_mode");
+}
+API const char* cublasGetErrorString(int) { return "rocBLAS error (set CARBON_HIP_TRACE=1 for details)"; }
+
+API int cublasDgemmStridedBatched(rocblas_handle h, int ta, int tb, int m, int n, int k, const double* alpha, const double* a,
+                                  int lda, long long sa, const double* b, int ldb, long long sb, const double* beta, double* c,
+                                  int ldc, long long sc, int batch) {
+    return rc(rocblas_dgemm_strided_batched(h, op(ta), op(tb), m, n, k, alpha, a, lda, sa, b, ldb, sb, beta, c, ldc, sc, batch),
+              "rocblas_dgemm_strided_batched");
+}
+API int cublasGemmStridedBatchedEx(rocblas_handle h, int ta, int tb, int m, int n, int k, const void* alpha, const void* a,
+                                   int at, int lda, long long sa, const void* b, int bt, int ldb, long long sb,
+                                   const void* beta, void* c, int ct, int ldc, long long sc, int batch, int compute, int) {
+    // 64/65: 16F (alpha, beta are f16); 70/71: 64F; everything else computes in f32
+    rocblas_datatype comp = compute == 64 || compute == 65   ? rocblas_datatype_f16_r
+                            : compute == 70 || compute == 71 ? rocblas_datatype_f64_r
+                                                             : rocblas_datatype_f32_r;
+    static const char* t = getenv("CARBON_HIP_TRACE");
+    static const bool trace = t && !strcmp(t, "kernels");
+    if (trace)
+        fprintf(stderr, "[carbon-hip] gemm op %d,%d m %d n %d k %d a %p type %d ld %d stride %lld b %p type %d ld %d stride %lld c %p type %d ld %d stride %lld batch %d compute %d\n",
+                ta, tb, m, n, k, a, at, lda, sa, b, bt, ldb, sb, c, ct, ldc, sc, batch, compute);
+    static const bool profile = t && !strcmp(t, "profile");  // wait for every GEMM, time per shape
+    typedef std::chrono::steady_clock C;
+    C::time_point t0;
+    if (profile) { (void)hipDeviceSynchronize(); t0 = C::now(); }
+    int r = -1;
+    static const bool no_thin = getenv("CARBON_HIP_THIN_GEMM") && !strcmp(getenv("CARBON_HIP_THIN_GEMM"), "0");
+    if (!no_thin && (m <= 4 || n <= 4) && m > 0 && n > 0 && k > 0 && batch > 0 && at == bt && bt == ct && (at == 0 || at == 2 || at == 14) &&
+        comp == rocblas_datatype_f32_r) {
+        if (hipFunction_t f = thin_kernel(at)) {
+            long ai = ta ? lda : 1, al = ta ? 1 : lda, bj = tb ? 1 : ldb, bl = tb ? ldb : 1, a_s = sa, b_s = sb, c_s = sc, lc = ldc;
+            float al_ = *(const float*)alpha, be = *(const float*)beta;
+            void* args[] = {&a, &b, &c, &ai, &al, &a_s, &bj, &bl, &b_s, &lc, &c_s, &m, &k, &al_, &be};
+            hipStream_t q;
+            if (rocblas_get_stream(h, &q) == rocblas_status_success)
+                r = cuLaunchKernel(f, (unsigned)m * (unsigned)n, batch, 1, k <= 64 ? 32 : k <= 512 ? 64 : 256, 1, 1, 0, q, args, nullptr) ? 14 : 0;
+        }
+    }
+    if (r < 0)
+        r = rc(rocblas_gemm_strided_batched_ex(h, op(ta), op(tb), m, n, k, alpha, a, dt(at), lda, sa, b, dt(bt), ldb, sb, beta, c,
+                                              dt(ct), ldc, sc, c, dt(ct), ldc, sc, batch, comp, rocblas_gemm_algo_standard, 0, 0),
+              "rocblas_gemm_strided_batched_ex");
+    if (profile) {
+        (void)hipDeviceSynchronize();
+        static std::map<std::string, std::pair<double, long>> sum;
+        static C::time_point last = C::now();
+        char key[128];
+        snprintf(key, sizeof key, "gemm op %d%d m %d n %d k %d batch %d types %d,%d,%d", ta, tb, m, n, k, batch, at, bt, ct);
+        C::time_point t1 = C::now();
+        auto& x = sum[key];
+        x.first += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        x.second++;
+        if (t1 - last > std::chrono::seconds(10)) {
+            std::vector<std::pair<double, std::string>> v;
+            for (auto& q : sum) v.push_back({q.second.first, q.first});
+            std::sort(v.rbegin(), v.rend());
+            for (size_t q = 0; q < v.size() && q < 8; ++q)
+                fprintf(stderr, "[carbon-hip]   %8.1f ms %6ld x %s\n", v[q].first, sum[v[q].second].second, v[q].second.c_str());
+            sum.clear();
+            last = t1;
+        }
+    }
+    return r;
+}

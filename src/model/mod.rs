@@ -639,7 +639,12 @@ impl LayerStack {
             let need = banked * moe.num_experts * expert_bytes;
             let avail = crate::device::host_available_memory().unwrap_or(usize::MAX);
             // keep room for the rest of the process and the page cache of mapped weights
-            let keep = (8usize << 30).max(avail / 10);
+            // (CARBON_MOE_HOST_KEEP_GIB overrides it on machines where the experts barely fit)
+            let keep = std::env::var("CARBON_MOE_HOST_KEEP_GIB")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .map(|g| (g.max(0.0) * (1u64 << 30) as f64) as usize)
+                .unwrap_or((8usize << 30).max(avail / 10));
             if need + keep > avail {
                 tracing::warn!(
                     "offload: {:.1} GiB of experts cannot be pinned ({:.1} GiB available): using the host-routed expert cache",
