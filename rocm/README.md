@@ -8,35 +8,42 @@ rocBLAS, and `rocm/bin/nvcc` compiles candle's kernels with AMD's clang. The eng
     rocm/run.sh rocm/build.sh                                   # -> target/rocm/release/carbon
     rocm/run.sh target/rocm/release/carbon devices --selftest
 
-`run.sh` mounts `$CARBON_MODELS` (default `~/carbon-models`) as `/models`. Qwen4-35B-A3B (UD-Q4_K_XL) on an
-8 GB card with 32 GB of RAM, experts in pinned host memory:
+`run.sh` mounts `$CARBON_MODELS` (default `~/carbon-models`) as `/models`. Qwen4-35B-A3B on an 8 GB card with
+32 GB of RAM, experts in pinned host memory (both files of unsloth's UD-Q2_K_XL in `Qwen4-35B-A3B-Q2-GGUF`; the
+second one, the per-layer embedding table, is the same file in UD-Q4_K_XL):
 
     CARBON_MOE_HOST_KEEP_GIB=4 CARBON_WORKSPACE_GIB=1.25 rocm/run.sh target/rocm/release/carbon serve \
-      --model /models/Qwen4-35B-A3B-GGUF --text-only --moe-strategy offload --max-seq-len 8192 \
-      --max-running-requests 1 --state-snapshots 1 --max-prefill-tokens 512 [--mtp --mtp-drafts 1]
+      --model /models/Qwen4-35B-A3B-Q2-GGUF --text-only --moe-strategy offload --max-seq-len 8192 \
+      --max-running-requests 1 --state-snapshots 1 --max-prefill-tokens 1024 --mtp --mtp-drafts 1
 
 Measured on an RX 6600 with a SATA SSD (2026-12-07, greedy, one request, after the preload below):
 
 | | story (200 tok) | code (250 tok) | 2609-token prompt, then 160 tok |
 |---|---|---|---|
-| first ROCm version | 11.4 tok/s | 11.5 tok/s | first token 95 s, 12.1 tok/s |
-| plain | 16.5 tok/s | 16.2 tok/s | first token 22 s, 16.1 tok/s |
-| `--mtp --mtp-drafts 1` | 15.4 tok/s | 17.0 tok/s | first token 23 s, 17.0 tok/s |
+| UD-Q4_K_XL, first ROCm version | 11.4 tok/s | 11.5 tok/s | first token 95 s, 12.1 tok/s |
+| UD-Q4_K_XL, plain | 16.5 tok/s | 16.2 tok/s | first token 22 s, 16.1 tok/s |
+| UD-Q4_K_XL, `--mtp --mtp-drafts 1` | 15.4 tok/s | 17.0 tok/s | first token 23 s, 17.0 tok/s |
+| UD-Q2_K_XL, plain | 26.6 tok/s | 25.5 tok/s | first token 14 s, 21.5 tok/s |
+| UD-Q2_K_XL, `--mtp --mtp-drafts 1` | 31.6 tok/s | 30.1 tok/s | first token 14.5 s, 26.8 tok/s |
+| the same, `--max-prefill-tokens 1024` | 31.6 tok/s | 30.1 tok/s | first token 12.6 s, 27.4 tok/s |
 
-Runs of the same setup differ by up to ~7% (a repeat of the MTP row gave 14.3 / 16.1 / 16.1 tok/s, 25 s), so
-MTP is break-even here (70-87% of drafts accepted): its head takes the VRAM of 426 expert slots and
-each verified token needs its own table rows. `--mtp-drafts 2` was slower.
+The other rows used 512-token prefill chunks. Two drafts gave 30.6 / 29.3 / 26.8 tok/s, three were slower. Runs
+of the UD-Q4_K_XL setups differ by up to ~14%.
+
+UD-Q2_K_XL's experts are IQ3_XXS (gate, up) and IQ3_S or IQ4_XS (down), 12.6 GiB instead of 20.2 GiB, so the
+whole table fits in memory and twice as many experts in VRAM. Both quants answered 24 of 24 short arithmetic,
+code-reading and fact questions correctly, too easy a set to show a difference.
 
 What limits speed on this machine:
 
-- Every token reads 16 rows of 72 bytes from random places of the 10.7 GiB per-layer embedding table. The
-  SSD takes ~2.4 ms per cold row. With offloaded experts carbon reads as much of the table as fits into
-  memory after loading (log line `PLE table: ...`, ~30 s; `CARBON_PLE_PRELOAD=0` turns it off) and, on slow
-  disks, requests rows in file order. With every row in memory decode was 19.6-19.8 tok/s and the first token of the
-  long prompt came after 17 s: more RAM or an NVMe disk is the cheapest speedup.
-- Experts that miss the slot cache cross PCIe (~2.2 MB each). `CARBON_WORKSPACE_GIB` is the VRAM kept free for
-  activations (default 1.9 GiB on 8 GB); 1.25 worked with 512-token prefill chunks, 1.0 filled the card, and
-  3072-token chunks failed at 1.0.
+- Every token reads 16 rows of 72 bytes from random places of the 10.7 GiB per-layer embedding table, and the
+  SSD takes ~2.4 ms per cold row. With offloaded experts carbon drops the loaded weight files from the page
+  cache, then reads as much of the table as fits into memory (log line `PLE table: ...`, 25-45 s;
+  `CARBON_PLE_PRELOAD=0` turns both off) and, on slow disks, requests rows in file order. If other programs need
+  the memory, the kernel takes table pages back and decode slows down.
+- Experts that miss the slot cache cross PCIe (1.3 MB each in UD-Q2_K_XL, 2.2 MB in UD-Q4_K_XL).
+  `CARBON_WORKSPACE_GIB` is the VRAM kept free for activations (default 1.9 GiB on 8 GB); 1.25 worked with
+  1024-token prefill chunks, 1.0 filled the card, and 3072-token chunks failed at 1.0.
 
 ## Tests
 

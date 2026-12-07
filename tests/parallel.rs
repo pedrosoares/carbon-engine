@@ -1537,7 +1537,7 @@ fn grouped_kquant_moe_matches_reference() {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (seed >> 33) as u32
     };
-    for (gu, dn) in [(KKind::Q4K, KKind::Q6K), (KKind::Q5K, KKind::Q5K), (KKind::Q6K, KKind::Q8), (KKind::Q8, KKind::Q4K)] {
+    for (gu, dn) in [(KKind::Q4K, KKind::Q6K), (KKind::Q5K, KKind::Q5K), (KKind::Q6K, KKind::Q8), (KKind::Q8, KKind::Q4K), (KKind::Iq3Xxs, KKind::Iq3S), (KKind::Iq3S, KKind::Iq4Xs), (KKind::Iq4Xs, KKind::Iq3Xxs)] {
         // random codes and sub-scales; only the f16 block scales need sane values (~0.002)
         let mut proj = |n: usize, k: usize, kind: KKind| {
             let bb = kind.block_bytes();
@@ -1546,6 +1546,7 @@ fn grouped_kquant_moe_matches_reference() {
                 let at: &[usize] = match kind {
                     KKind::Q4K | KKind::Q5K => &[0, 2],
                     KKind::Q6K => &[208],
+                    KKind::Iq4Xs | KKind::Iq3Xxs | KKind::Iq3S => &[0],
                     KKind::Q8 => &[0, 2, 4, 6, 8, 10, 12, 14],
                 };
                 for &o in at {

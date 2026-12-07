@@ -714,7 +714,7 @@ pub fn kquant_expect_multi_token(on: bool) {
 /// with every row); without it dp4a is about 10% faster. A warp of the GEMM walks its 16 weight
 /// rows' columns serially, so small weights stay on dp4a either way.
 /// `CARBON_KQ_TC_ROWS=N` sets the smallest weight (rows) for the GEMM regardless of the mode.
-pub fn kquant_use_tc(_kind: crate::gguf::KKind, n: usize, _t: usize) -> bool {
+pub fn kquant_use_tc(kind: crate::gguf::KKind, n: usize, _t: usize) -> bool {
     static MIN: OnceLock<Option<usize>> = OnceLock::new();
     let forced = *MIN.get_or_init(|| std::env::var("CARBON_KQ_TC_ROWS").ok().and_then(|v| v.parse().ok()));
     let min = match forced {
@@ -722,7 +722,8 @@ pub fn kquant_use_tc(_kind: crate::gguf::KKind, n: usize, _t: usize) -> bool {
         None if KQ_MULTI_TOKEN.load(std::sync::atomic::Ordering::Relaxed) => 4096,
         None => return false,
     };
-    n >= min && kquant_tc_enabled()
+    // (kquant_tc.cu does not read the code book formats)
+    n >= min && !kind.is_iq() && kquant_tc_enabled()
 }
 
 /// Activations `x [T <= 8, cols]` quantized to 8 bits per 32 inputs, for [`kquant_gemv_prepared`].
@@ -883,7 +884,7 @@ impl candle_core::CustomOp1 for KqMulti<'_> {
 pub fn kquant_gemv_multi(prep: &Tensor, ws: &[&crate::gguf::KQuant], dtype: DType) -> CResult<Vec<Tensor>> {
     let t = prep.dim(0)?;
     // one kernel for the group whatever the number of rows (see `kquant_use_tc`)
-    let tc = ws.iter().any(|q| kquant_use_tc(q.kind, q.rows, t));
+    let tc = ws.iter().any(|q| kquant_use_tc(q.kind, q.rows, t)) && !ws.iter().any(|q| q.kind.is_iq());
     let flat = prep.apply_op1_no_bwd(&KqMulti { weights: ws, dtype, tc })?;
     let mut out = Vec::with_capacity(ws.len());
     let mut before = 0;

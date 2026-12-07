@@ -476,6 +476,9 @@ impl Engine {
         let offloads = stages.iter().any(|s| s.expert_bank().is_some());
         if offloads && !prefetchers.is_empty() && !std::env::var("CARBON_PLE_PRELOAD").is_ok_and(|v| v == "0") {
             let p = prefetchers.clone();
+            if let Some(g) = src.gguf() {
+                g.release_loaded_files();
+            }
             std::thread::Builder::new()
                 .name("ple-warm".into())
                 .spawn(move || {

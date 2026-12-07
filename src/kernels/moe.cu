@@ -20,7 +20,7 @@ typedef unsigned long long u64;
 #define FMT_KQ 3
 
 // FP8 scale grid: columns, block rows, block cols. K-quant experts (FMT_KQ): sc = the kind
-// (0 Q4_K, 1 Q6_K, 2 Q5_K; quant.cu's encoding), the rest unused.
+// (quant.cu's encoding), the rest unused.
 struct Geo { int sc, b0, b1; };
 
 template <class T>
@@ -42,7 +42,16 @@ template <class X>
 __device__ __forceinline__ float kq_row_dot(const u8* w, long row, int k, int kind, const typename X::T* x) {
     const int lane = threadIdx.x % 32, units = k / 64;
     float acc = 0.0f;
-    if (kind == 3) {
+    if (kind >= 4) {
+        const u8* rp = w + row * (long)(k / 256) * KQ_BLOCK(kind);
+        for (int c = lane; c < k / 16; c += 32) {
+            unsigned q[4];
+            const float f = iq_chunk(rp + (long)(c >> 4) * KQ_BLOCK(kind), kind, c & 15, q);
+            float a = 0.0f;
+            for (int j = 0; j < 16; ++j) a += iq_code(q, j) * X::load(x, 16 * c + j);
+            acc += f * a;
+        }
+    } else if (kind == 3) {
         const u8* rp = w + row * (long)(k / 256) * Q8B_BLOCK;
         for (int u = lane; u < units; u += 32) {
             const u8* b = rp + (long)(u >> 2) * Q8B_BLOCK;
@@ -304,6 +313,12 @@ __device__ __forceinline__ float kq_dot4s(unsigned v, float4 x) {
 __device__ __forceinline__ float kq_chunk_dot(const u8* rp, int kind, int c, const float* xs) {
     const int blk = c >> 4, ci = c & 15;
     const float* xb = xs + blk * 256;
+    if (kind >= 4) {
+        unsigned q[4];
+        const float f = iq_chunk(rp + (long)blk * KQ_BLOCK(kind), kind, ci, q);
+        const float4* xq = (const float4*)(xb + 16 * ci);
+        return f * (kq_dot4s(q[0], xq[0]) + kq_dot4s(q[1], xq[1]) + kq_dot4s(q[2], xq[2]) + kq_dot4s(q[3], xq[3]));
+    }
     if (kind == 3) {
         const u8* b = rp + (long)blk * Q8B_BLOCK;
         const uint4 q = *(const uint4*)(b + 16 + 16 * ci);
@@ -447,7 +462,12 @@ DEFINE_MOE_KQV(f16, F16)
 __device__ __forceinline__ void kq_chunk16(const u8* rp, int kind, int c, float* v) {
     const int sb = (c & 15) >> 1, h = c & 1;
     const u8* b = rp + (long)(c >> 4) * KQ_BLOCK(kind);
-    if (kind == 3) {
+    if (kind >= 4) {
+        unsigned q[4];
+        const float f = iq_chunk(b, kind, c & 15, q);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) v[j] = f * iq_code(q, j);
+    } else if (kind == 3) {
         const float d = kq_half(b + 2 * sb);
         const signed char* q = (const signed char*)(b + 16) + 16 * (c & 15);
 #pragma unroll

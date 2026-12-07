@@ -5,7 +5,7 @@
 //! tokenizer, its tensors are served under the HF names the model loaders ask for.
 //!
 //! Supported: architectures `qwen35` (dense Qwen3.5 / 3.6 / 3.8) and `lfm2` (LFM2 / LFM2.5),
-//! tensors stored F32 / F16 / BF16 / Q8_0 / Q4_K / Q6_K. K-quant projections stay packed
+//! tensors stored F32 / F16 / BF16 / Q8_0 / Q4_K / Q5_K / Q6_K / IQ3_XXS / IQ3_S / IQ4_XS. K-quant projections stay packed
 //! (`WeightSource::load_kquant`) and are decoded per GEMM by the kernels; `load_raw` decodes any
 //! tensor to f32 on the CPU (Q8_0 projections are served that way, as dense weights).
 //!
@@ -52,8 +52,88 @@ pub const Q8B_BLOCK: usize = 272;
 const QK4_NL: usize = 32;
 /// Bytes of an IQ4_NL block: f16 `d`, 16 bytes of 4-bit indices.
 const IQ4_NL_BLOCK: usize = 18;
+/// Bytes of an IQ4_XS super-block: f16 `d`, 16 high scale-bit pairs (u16), 4 bytes of low scale
+/// nibbles, 128 bytes of 4-bit indices into IQ4_NL's code book.
+pub const IQ4XS_BLOCK: usize = 136;
+/// Bytes of an IQ3_XXS super-block in the file: f16 `d`, 64 code book indices (4 weights each),
+/// 8 u32 (per 32 weights: 4 x 7 sign bits, 4 scale bits).
+const IQ3XXS_FILE_BLOCK: usize = 98;
+/// In memory 2 bytes of padding follow `d`, so the kernels read aligned words.
+pub const IQ3XXS_BLOCK: usize = 100;
+/// Bytes of an IQ3_S super-block in the file: f16 `d`, 64 low index bytes, 8 bytes of ninth index
+/// bits, 32 bytes of signs, 4 bytes of scale nibbles.
+const IQ3S_FILE_BLOCK: usize = 110;
+/// As [`IQ3XXS_BLOCK`], 2 bytes of padding after `d`.
+pub const IQ3S_BLOCK: usize = 112;
 /// IQ4_NL's code book (llama.cpp `kvalues_iq4nl`).
 const IQ4_NL_VALUES: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+/// The magnitudes IQ3_XXS's and IQ3_S's grids choose from.
+const IQ3XXS_VALUES: [u8; 8] = [4, 12, 20, 28, 36, 44, 52, 62];
+const IQ3S_VALUES: [u8; 8] = [1, 3, 5, 7, 9, 11, 13, 15];
+/// llama.cpp's `iq3xxs_grid` and `iq3xs_grid`: four magnitudes per entry, a nibble each (the
+/// kernels' copies in quant.cu hold the magnitudes themselves).
+#[rustfmt::skip]
+const IQ3XXS_GRID: [u16; 256] = [
+    0x0000, 0x0002, 0x0004, 0x0011, 0x0013, 0x0017, 0x0020, 0x0022, 0x0031, 0x0042, 0x0073, 0x0075, 0x0101, 0x0103,
+    0x0110, 0x0112, 0x0121, 0x0125, 0x0130, 0x0132, 0x0141, 0x0154, 0x0170, 0x0200, 0x0202, 0x0204, 0x0211, 0x0220,
+    0x0222, 0x0231, 0x0233, 0x0237, 0x0251, 0x0257, 0x0275, 0x0301, 0x0307, 0x0310, 0x0312, 0x0325, 0x0370, 0x0413,
+    0x0437, 0x0444, 0x0457, 0x0473, 0x0475, 0x0501, 0x0507, 0x0532, 0x0552, 0x0635, 0x0664, 0x0710, 0x0714, 0x0716,
+    0x0743, 0x0761, 0x1001, 0x1003, 0x1010, 0x1012, 0x1021, 0x1023, 0x1030, 0x1032, 0x1034, 0x1047, 0x1050, 0x1100,
+    0x1102, 0x1111, 0x1120, 0x1122, 0x1201, 0x1203, 0x1210, 0x1212, 0x1221, 0x1230, 0x1272, 0x1300, 0x1302, 0x1320,
+    0x1331, 0x1346, 0x1366, 0x1401, 0x1405, 0x1450, 0x1520, 0x1524, 0x1546, 0x1571, 0x1605, 0x1722, 0x1740, 0x2000,
+    0x2002, 0x2011, 0x2013, 0x2020, 0x2022, 0x2026, 0x2031, 0x2042, 0x2101, 0x2103, 0x2105, 0x2110, 0x2112, 0x2121,
+    0x2130, 0x2163, 0x2167, 0x2170, 0x2200, 0x2202, 0x2211, 0x2217, 0x2220, 0x2222, 0x2237, 0x2240, 0x2255, 0x2301,
+    0x2310, 0x2314, 0x2370, 0x2374, 0x2435, 0x2453, 0x2503, 0x2527, 0x2541, 0x2574, 0x2701, 0x2703, 0x2716, 0x2745,
+    0x3001, 0x3010, 0x3012, 0x3021, 0x3023, 0x3050, 0x3065, 0x3072, 0x3100, 0x3102, 0x3120, 0x3131, 0x3144, 0x3146,
+    0x3201, 0x3203, 0x3210, 0x3225, 0x3252, 0x3272, 0x3311, 0x3333, 0x3430, 0x3447, 0x3472, 0x3500, 0x3506, 0x3522,
+    0x3555, 0x3614, 0x3636, 0x3663, 0x3733, 0x3760, 0x4004, 0x4017, 0x4035, 0x4037, 0x4053, 0x4057, 0x4174, 0x4220,
+    0x4237, 0x4240, 0x4260, 0x4266, 0x4307, 0x4345, 0x4404, 0x4451, 0x4464, 0x4525, 0x4543, 0x4570, 0x4705, 0x4710,
+    0x4712, 0x4730, 0x5012, 0x5041, 0x5070, 0x5100, 0x5106, 0x5126, 0x5155, 0x5214, 0x5232, 0x5272, 0x5302, 0x5353,
+    0x5410, 0x5423, 0x5427, 0x5472, 0x5502, 0x5531, 0x5650, 0x5724, 0x5742, 0x6024, 0x6044, 0x6046, 0x6064, 0x6121,
+    0x6161, 0x6217, 0x6264, 0x6330, 0x6336, 0x6444, 0x6505, 0x6552, 0x6633, 0x6703, 0x6721, 0x7003, 0x7005, 0x7007,
+    0x7010, 0x7032, 0x7052, 0x7126, 0x7140, 0x7212, 0x7245, 0x7252, 0x7300, 0x7315, 0x7333, 0x7360, 0x7421, 0x7441,
+    0x7500, 0x7502, 0x7524, 0x7630,
+];
+#[rustfmt::skip]
+const IQ3S_GRID: [u16; 512] = [
+    0x0000, 0x0001, 0x0002, 0x0005, 0x0007, 0x0010, 0x0011, 0x0012, 0x0014, 0x0016, 0x0020, 0x0021, 0x0025, 0x0033,
+    0x0040, 0x0042, 0x0045, 0x0047, 0x0051, 0x0053, 0x0060, 0x0062, 0x0071, 0x0074, 0x0077, 0x0100, 0x0101, 0x0102,
+    0x0104, 0x0110, 0x0111, 0x0115, 0x0120, 0x0123, 0x0127, 0x0131, 0x0135, 0x0144, 0x0161, 0x0165, 0x0172, 0x0200,
+    0x0201, 0x0205, 0x0207, 0x0210, 0x0213, 0x0216, 0x0221, 0x0225, 0x0230, 0x0234, 0x0242, 0x0245, 0x0247, 0x0251,
+    0x0253, 0x0270, 0x0273, 0x0303, 0x0311, 0x0315, 0x0320, 0x0322, 0x0331, 0x0333, 0x0336, 0x0344, 0x0350, 0x0352,
+    0x0367, 0x0371, 0x0375, 0x0400, 0x0413, 0x0417, 0x0421, 0x0424, 0x0432, 0x0440, 0x0443, 0x0451, 0x0470, 0x0502,
+    0x0504, 0x0520, 0x0522, 0x0526, 0x0533, 0x0541, 0x0545, 0x0547, 0x0566, 0x0573, 0x0606, 0x0611, 0x0613, 0x0631,
+    0x0652, 0x0671, 0x0700, 0x0702, 0x0704, 0x0720, 0x0722, 0x0726, 0x0733, 0x0750, 0x0754, 0x1000, 0x1001, 0x1002,
+    0x1004, 0x1010, 0x1011, 0x1013, 0x1015, 0x1017, 0x1020, 0x1022, 0x1031, 0x1034, 0x1036, 0x1054, 0x1056, 0x1061,
+    0x1072, 0x1100, 0x1101, 0x1103, 0x1106, 0x1110, 0x1114, 0x1121, 0x1130, 0x1133, 0x1141, 0x1150, 0x1152, 0x1170,
+    0x1176, 0x1200, 0x1212, 0x1215, 0x1217, 0x1220, 0x1224, 0x1232, 0x1240, 0x1243, 0x1255, 0x1260, 0x1272, 0x1301,
+    0x1304, 0x1307, 0x1310, 0x1313, 0x1321, 0x1327, 0x1330, 0x1334, 0x1341, 0x1362, 0x1370, 0x1403, 0x1405, 0x1412,
+    0x1414, 0x1431, 0x1433, 0x1442, 0x1446, 0x1450, 0x1454, 0x1501, 0x1510, 0x1513, 0x1521, 0x1530, 0x1532, 0x1551,
+    0x1620, 0x1624, 0x1627, 0x1644, 0x1646, 0x1701, 0x1703, 0x1710, 0x1712, 0x1721, 0x1735, 0x1741, 0x1762, 0x1770,
+    0x2000, 0x2001, 0x2003, 0x2005, 0x2007, 0x2010, 0x2012, 0x2014, 0x2016, 0x2021, 0x2023, 0x2027, 0x2030, 0x2032,
+    0x2041, 0x2043, 0x2045, 0x2050, 0x2052, 0x2067, 0x2070, 0x2073, 0x2075, 0x2100, 0x2102, 0x2110, 0x2113, 0x2117,
+    0x2122, 0x2125, 0x2131, 0x2134, 0x2142, 0x2151, 0x2201, 0x2204, 0x2207, 0x2221, 0x2223, 0x2230, 0x2237, 0x2241,
+    0x2253, 0x2257, 0x2271, 0x2274, 0x2300, 0x2302, 0x2305, 0x2311, 0x2322, 0x2324, 0x2331, 0x2333, 0x2342, 0x2350,
+    0x2366, 0x2401, 0x2407, 0x2420, 0x2423, 0x2432, 0x2435, 0x2441, 0x2472, 0x2475, 0x2504, 0x2511, 0x2522, 0x2537,
+    0x2540, 0x2553, 0x2570, 0x2600, 0x2602, 0x2607, 0x2621, 0x2655, 0x2661, 0x2705, 0x2711, 0x2726, 0x2730, 0x2743,
+    0x2750, 0x3002, 0x3011, 0x3013, 0x3015, 0x3017, 0x3022, 0x3031, 0x3033, 0x3035, 0x3042, 0x3044, 0x3047, 0x3051,
+    0x3063, 0x3071, 0x3101, 0x3103, 0x3105, 0x3114, 0x3121, 0x3123, 0x3140, 0x3160, 0x3172, 0x3176, 0x3200, 0x3212,
+    0x3220, 0x3232, 0x3234, 0x3250, 0x3301, 0x3310, 0x3314, 0x3321, 0x3323, 0x3327, 0x3330, 0x3341, 0x3343, 0x3347,
+    0x3355, 0x3373, 0x3403, 0x3411, 0x3416, 0x3422, 0x3431, 0x3452, 0x3460, 0x3464, 0x3501, 0x3510, 0x3512, 0x3525,
+    0x3532, 0x3544, 0x3556, 0x3573, 0x3616, 0x3641, 0x3701, 0x3703, 0x3720, 0x3722, 0x3735, 0x4000, 0x4004, 0x4012,
+    0x4020, 0x4024, 0x4027, 0x4032, 0x4041, 0x4050, 0x4070, 0x4102, 0x4107, 0x4111, 0x4113, 0x4122, 0x4130, 0x4135,
+    0x4143, 0x4151, 0x4155, 0x4201, 0x4203, 0x4210, 0x4215, 0x4221, 0x4233, 0x4240, 0x4257, 0x4262, 0x4270, 0x4304,
+    0x4311, 0x4313, 0x4320, 0x4322, 0x4331, 0x4335, 0x4400, 0x4402, 0x4424, 0x4437, 0x4440, 0x4471, 0x4505, 0x4507,
+    0x4521, 0x4562, 0x4613, 0x4634, 0x4660, 0x4710, 0x4715, 0x4730, 0x4743, 0x4751, 0x5002, 0x5010, 0x5014, 0x5022,
+    0x5040, 0x5044, 0x5047, 0x5052, 0x5066, 0x5074, 0x5101, 0x5103, 0x5105, 0x5112, 0x5121, 0x5132, 0x5172, 0x5200,
+    0x5211, 0x5223, 0x5230, 0x5236, 0x5253, 0x5302, 0x5307, 0x5310, 0x5327, 0x5344, 0x5351, 0x5365, 0x5373, 0x5401,
+    0x5404, 0x5420, 0x5432, 0x5446, 0x5512, 0x5526, 0x5551, 0x5553, 0x5642, 0x5702, 0x5704, 0x5722, 0x6011, 0x6013,
+    0x6015, 0x6031, 0x6033, 0x6060, 0x6100, 0x6120, 0x6127, 0x6164, 0x6212, 0x6234, 0x6242, 0x6255, 0x6262, 0x6270,
+    0x6300, 0x6314, 0x6321, 0x6340, 0x6425, 0x6443, 0x6462, 0x6500, 0x6503, 0x6534, 0x6560, 0x6605, 0x6640, 0x6711,
+    0x6713, 0x7000, 0x7004, 0x7007, 0x7020, 0x7022, 0x7036, 0x7040, 0x7054, 0x7062, 0x7102, 0x7111, 0x7124, 0x7143,
+    0x7145, 0x7201, 0x7204, 0x7210, 0x7216, 0x7221, 0x7230, 0x7251, 0x7302, 0x7332, 0x7335, 0x7353, 0x7401, 0x7405,
+    0x7413, 0x7420, 0x7450, 0x7522, 0x7542, 0x7602, 0x7631, 0x7700,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GgmlType {
@@ -66,6 +146,9 @@ pub enum GgmlType {
     Q6K,
     /// IQ4_NL blocks of 32: f16 `d`, 16 bytes of 4-bit indices into a fixed non-linear table.
     Iq4Nl,
+    Iq4Xs,
+    Iq3Xxs,
+    Iq3S,
     /// NVFP4 blocks of 64: four UE4M3 scales (one per 16 values) then 32 bytes of E2M1 codes
     /// (byte `j` of a 16-value group holds values `j` and `j + 8`).
     Nvfp4,
@@ -96,7 +179,10 @@ impl GgmlType {
             12 => Self::Q4K,
             13 => Self::Q5K,
             14 => Self::Q6K,
+            18 => Self::Iq3Xxs,
             20 => Self::Iq4Nl,
+            21 => Self::Iq3S,
+            23 => Self::Iq4Xs,
             40 => Self::Nvfp4,
             _ => return None,
         })
@@ -112,6 +198,9 @@ impl GgmlType {
             Self::Q5K => n / QK_K * Q5K_BLOCK,
             Self::Q6K => n / QK_K * Q6K_FILE_BLOCK,
             Self::Iq4Nl => n / QK4_NL * IQ4_NL_BLOCK,
+            Self::Iq4Xs => n / QK_K * IQ4XS_BLOCK,
+            Self::Iq3Xxs => n / QK_K * IQ3XXS_FILE_BLOCK,
+            Self::Iq3S => n / QK_K * IQ3S_FILE_BLOCK,
             Self::Nvfp4 => n / QK_NVFP4 * NVFP4_BLOCK,
         }
     }
@@ -125,6 +214,9 @@ pub enum KKind {
     Q5K = 2,
     /// GGUF Q8_0, repacked per 256 weights (see [`Q8B_BLOCK`]).
     Q8 = 3,
+    Iq4Xs = 4,
+    Iq3Xxs = 5,
+    Iq3S = 6,
 }
 
 impl KKind {
@@ -134,7 +226,15 @@ impl KKind {
             Self::Q5K => Q5K_BLOCK,
             Self::Q6K => Q6K_BLOCK,
             Self::Q8 => Q8B_BLOCK,
+            Self::Iq4Xs => IQ4XS_BLOCK,
+            Self::Iq3Xxs => IQ3XXS_BLOCK,
+            Self::Iq3S => IQ3S_BLOCK,
         }
+    }
+
+    /// Code book formats (signed codes, one scale per 32 weights).
+    pub fn is_iq(self) -> bool {
+        matches!(self, Self::Iq4Xs | Self::Iq3Xxs | Self::Iq3S)
     }
 
     /// Stored bytes per weight.
@@ -144,7 +244,7 @@ impl KKind {
 }
 
 /// A packed K-quant weight `[rows, cols]`: `data` is U8 `[rows, cols / 256 * block_bytes]`
-/// (Q4_K blocks as in the file, Q6_K blocks padded to 224 bytes).
+/// (Q4_K blocks as in the file, Q6_K and the IQ3 blocks padded).
 #[derive(Clone, Debug)]
 pub struct KQuant {
     pub kind: KKind,
@@ -585,7 +685,7 @@ impl Gguf {
         let mut tensors = HashMap::with_capacity(nt);
         for (name, shape, ty, off) in infos {
             let ty = GgmlType::from_id(ty).with_context(|| {
-                format!("tensor '{name}' has GGML type {ty}: only F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL and NVFP4 are supported")
+                format!("tensor '{name}' has GGML type {ty}: only F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL and NVFP4 are supported")
             })?;
             let info = TensorInfo { shape, ty, offset: base + off, file: file_index };
             if info.offset + ty.bytes(info.elems()) > map.len() {
@@ -618,6 +718,25 @@ impl Gguf {
     /// The mapping of file `i` of the checkpoint (row access to large tables).
     pub fn mapping(&self, i: usize) -> Arc<memmap2::Mmap> {
         self.maps[i].clone()
+    }
+
+    /// Give back the page cache of the checkpoint's files that no row reader holds (see
+    /// [`Self::mapping`]): their tensors are loaded, and the kernel would otherwise keep them at
+    /// the expense of a table that is still read. Reading them again goes to the disk.
+    pub fn release_loaded_files(&self) {
+        #[cfg(target_os = "linux")]
+        for (map, path) in self.maps.iter().zip(split_siblings(&self.path, self.maps.len())) {
+            if Arc::strong_count(map) > 1 {
+                continue;
+            }
+            // SAFETY: a read-only file mapping; dropped pages are read from the file again
+            let unmapped = unsafe { map.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+            if let (Ok(()), Ok(f)) = (unmapped, std::fs::File::open(&path)) {
+                use std::os::fd::AsRawFd;
+                // SAFETY: advice on an open descriptor
+                unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+            }
+        }
     }
 
     /// MTP (NextN) blocks stored after the decoder layers.
@@ -1412,11 +1531,72 @@ pub fn dequant_iq4nl(src: &[u8], dst: &mut [f32]) {
     }
 }
 
+/// Decode super-blocks of an IQ kind into `dst`: as stored in a file (`file`) or in memory.
+fn dequant_iq(kind: KKind, file: bool, src: &[u8], dst: &mut [f32]) {
+    let (stride, at) = match kind {
+        KKind::Iq4Xs => (IQ4XS_BLOCK, 4),
+        KKind::Iq3Xxs if file => (IQ3XXS_FILE_BLOCK, 2),
+        KKind::Iq3S if file => (IQ3S_FILE_BLOCK, 2),
+        _ => (kind.block_bytes(), 4),
+    };
+    // weights `4g..4g + 4` of a sub-block: a grid entry and its 4 sign bits
+    let put = |o: &mut [f32], s: f32, entry: u16, values: &[u8; 8], signs: u8| {
+        for (j, v) in o.iter_mut().enumerate() {
+            let m = values[(entry >> (4 * j)) as usize & 7] as f32;
+            *v = s * if signs >> j & 1 == 1 { -m } else { m };
+        }
+    };
+    for (blk, out) in src.chunks_exact(stride).zip(dst.chunks_exact_mut(QK_K)) {
+        let d = f16_at(blk, 0);
+        let b = &blk[at..];
+        for (sb, o) in out.chunks_exact_mut(32).enumerate() {
+            let nibble = |bytes: &[u8]| bytes[sb / 2] >> (4 * (sb % 2)) & 15;
+            match kind {
+                KKind::Iq4Xs => {
+                    let high = u16::from_le_bytes([blk[2], blk[3]]) >> (2 * sb) & 3;
+                    let s = d * (nibble(b) as i32 + 16 * high as i32 - 32) as f32;
+                    for (j, &q) in b[4 + 16 * sb..][..16].iter().enumerate() {
+                        o[j] = s * IQ4_NL_VALUES[(q & 15) as usize] as f32;
+                        o[j + 16] = s * IQ4_NL_VALUES[(q >> 4) as usize] as f32;
+                    }
+                }
+                KKind::Iq3Xxs => {
+                    let aux = u32::from_le_bytes(b[64 + 4 * sb..][..4].try_into().unwrap());
+                    let s = d * (0.5 + (aux >> 28) as f32) * 0.5;
+                    for (g, o) in o.chunks_exact_mut(4).enumerate() {
+                        // seven stored signs per 8 weights, the eighth makes their number even
+                        let s7 = (aux >> (7 * (g / 2)) & 127) as u8;
+                        let signs = s7 | ((s7.count_ones() as u8 & 1) << 7);
+                        put(o, s, IQ3XXS_GRID[b[8 * sb + g] as usize], &IQ3XXS_VALUES, signs >> (4 * (g % 2)));
+                    }
+                }
+                _ => {
+                    let s = d * (1 + 2 * nibble(&b[104..])) as f32;
+                    for (g, o) in o.chunks_exact_mut(4).enumerate() {
+                        let i = b[8 * sb + g] as usize | (b[64 + sb] as usize >> g & 1) << 8;
+                        put(o, s, IQ3S_GRID[i], &IQ3S_VALUES, b[72 + 4 * sb + g / 2] >> (4 * (g % 2)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// IQ3 blocks as stored in a file with 2 bytes of padding after `d`.
+fn pad_iq3(file: &[u8], block: usize) -> Vec<u8> {
+    let mut out = vec![0u8; file.len() / (block - 2) * block];
+    out.par_chunks_mut(block).zip(file.par_chunks(block - 2)).for_each(|(o, s)| {
+        o[..2].copy_from_slice(&s[..2]);
+        o[4..].copy_from_slice(&s[2..]);
+    });
+    out
+}
+
 /// Decode `n` values of type `ty` stored in `bytes` (one row or a whole tensor) into `dst`.
 pub fn decode_into(ty: GgmlType, bytes: &[u8], dst: &mut [f32]) -> Result<()> {
     let n = dst.len();
     let block = match ty {
-        GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => QK_K,
+        GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Iq4Xs | GgmlType::Iq3Xxs | GgmlType::Iq3S => QK_K,
         GgmlType::Q8_0 | GgmlType::Iq4Nl => 32,
         GgmlType::Nvfp4 => QK_NVFP4,
         _ => 1,
@@ -1433,6 +1613,9 @@ pub fn decode_into(ty: GgmlType, bytes: &[u8], dst: &mut [f32]) -> Result<()> {
         GgmlType::Q5K => dequant_q5k(bytes, dst),
         GgmlType::Q6K => dequant_q6k(bytes, dst, Q6K_FILE_BLOCK),
         GgmlType::Iq4Nl => dequant_iq4nl(bytes, dst),
+        GgmlType::Iq4Xs => dequant_iq(KKind::Iq4Xs, true, bytes, dst),
+        GgmlType::Iq3Xxs => dequant_iq(KKind::Iq3Xxs, true, bytes, dst),
+        GgmlType::Iq3S => dequant_iq(KKind::Iq3S, true, bytes, dst),
         GgmlType::Nvfp4 => dequant_nvfp4(bytes, dst),
     }
     Ok(())
@@ -1480,6 +1663,7 @@ fn dequant_rows(kind: KKind, data: &[u8], rows: usize, cols: usize, stride: usiz
         KKind::Q5K => dequant_q5k(s, o),
         KKind::Q6K => dequant_q6k(s, o, stride),
         KKind::Q8 => dequant_q8b(s, o),
+        KKind::Iq4Xs | KKind::Iq3Xxs | KKind::Iq3S => dequant_iq(kind, false, s, o),
     });
     out
 }
@@ -1746,6 +1930,9 @@ impl GgufSource {
             GgmlType::Q4K => Some(KKind::Q4K),
             GgmlType::Q5K => Some(KKind::Q5K),
             GgmlType::Q6K => Some(KKind::Q6K),
+            GgmlType::Iq4Xs => Some(KKind::Iq4Xs),
+            GgmlType::Iq3Xxs => Some(KKind::Iq3Xxs),
+            GgmlType::Iq3S => Some(KKind::Iq3S),
             // CARBON_GGUF_Q8_DENSE=1: serve Q8_0 projections as dense (bf16) weights
             GgmlType::Q8_0 if !q8_dense() => Some(KKind::Q8),
             _ => None,
@@ -1792,7 +1979,7 @@ fn plain_f32(bytes: &[u8], ty: GgmlType) -> Result<Vec<f32>> {
         GgmlType::F32 => bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
         GgmlType::F16 => bytes.chunks_exact(2).map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32()).collect(),
         GgmlType::Bf16 => bytes.chunks_exact(2).map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect(),
-        GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Iq4Nl | GgmlType::Nvfp4 => {
+        _ => {
             bail!("quantized projector tensors are not supported")
         }
     })
@@ -1825,7 +2012,7 @@ impl WeightSource for GgufSource {
         let bytes = self.gguf.bytes(info);
         let n = info.elems();
         let mut data: Vec<f32> = match info.ty {
-            GgmlType::Q5K | GgmlType::Iq4Nl => {
+            GgmlType::Q5K | GgmlType::Iq4Nl | GgmlType::Iq4Xs | GgmlType::Iq3Xxs | GgmlType::Iq3S => {
                 let g = &self.names[name];
                 let cols = *info.shape.last().context("scalar tensor")?;
                 let mut v = self.decode_rows(g, 0, n / cols)?.0;
@@ -1879,6 +2066,7 @@ impl WeightSource for GgufSource {
         let row_bytes = cols / QK_K * kind.block_bytes();
         let data = match kind {
             KKind::Q6K => Tensor::from_vec(pad_q6k(bytes), (rows, row_bytes), &Device::Cpu)?,
+            KKind::Iq3Xxs | KKind::Iq3S => Tensor::from_vec(pad_iq3(bytes, kind.block_bytes()), (rows, row_bytes), &Device::Cpu)?,
             KKind::Q8 => Tensor::from_vec(repack_q8_0(bytes, rows, cols), (rows, row_bytes), &Device::Cpu)?,
             _ => Tensor::from_slice(bytes, (rows, row_bytes), &Device::Cpu)?,
         };
@@ -2087,6 +2275,35 @@ mod tests {
         dequant_q4k(&q, &mut back);
         let err = w.iter().zip(&back).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         assert!(err < 4e-3, "max error {err}");
+    }
+
+    /// Pseudo-random blocks against hashes of what llama.cpp's gguf-py decodes them to, read as
+    /// stored in a file and repacked as the kernels read them.
+    #[test]
+    fn iq_blocks_decode_as_llama_cpp() {
+        for (ty, kind, want) in [
+            (GgmlType::Iq4Xs, KKind::Iq4Xs, 0x684e92ac7f22be29u64),
+            (GgmlType::Iq3Xxs, KKind::Iq3Xxs, 0xadb557970dd838c9),
+            (GgmlType::Iq3S, KKind::Iq3S, 0xda18b726b925c265),
+        ] {
+            let n = 64 * QK_K;
+            let mut s = 1u64;
+            let mut file: Vec<u8> = (0..ty.bytes(n))
+                .map(|_| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    (s >> 33) as u8
+                })
+                .collect();
+            for b in file.chunks_exact_mut(ty.bytes(QK_K)) {
+                b[..2].copy_from_slice(&half::f16::from_f32(0.0078125).to_le_bytes());
+            }
+            let mut w = vec![0f32; n];
+            decode_into(ty, &file, &mut w).unwrap();
+            let hash = w.iter().fold(0xcbf29ce484222325u64, |h, v| (h ^ (v * 512.0) as i64 as u64).wrapping_mul(0x100000001b3));
+            assert_eq!(hash, want, "{ty:?}");
+            let packed = if kind == KKind::Iq4Xs { file } else { pad_iq3(&file, kind.block_bytes()) };
+            assert_eq!(dequant_kquant(kind, &packed, 64, QK_K), w, "{kind:?} repacked");
+        }
     }
 
     #[test]

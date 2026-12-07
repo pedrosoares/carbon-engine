@@ -372,12 +372,21 @@ pub fn kernel_selftest(device: &Device, dtype: DType) -> Vec<(&'static str, Resu
                 "carbon q8_0 kernels (gemv + dequant vs cpu)",
                 Box::new(move || check_kquant_kernels(d, dtype, crate::gguf::KKind::Q8)),
             ));
+            for (name, kind) in [
+                ("carbon iq4_xs kernels (gemv + dequant vs cpu)", crate::gguf::KKind::Iq4Xs),
+                ("carbon iq3_xxs kernels (gemv + dequant vs cpu)", crate::gguf::KKind::Iq3Xxs),
+                ("carbon iq3_s kernels (gemv + dequant vs cpu)", crate::gguf::KKind::Iq3S),
+            ] {
+                ops.push((name, Box::new(move || check_kquant_kernels(d, dtype, kind))));
+            }
             for (name, fmt) in [
                 ("carbon moe kernels, dense experts (vs cpu)", 0),
                 ("carbon moe kernels, fp8 experts (vs cpu)", 1),
                 ("carbon moe kernels, nvfp4 experts (vs cpu)", 2),
                 ("carbon moe kernels, q5_k / q6_k experts (vs cpu)", 3),
                 ("carbon moe kernels, q4_k / q5_k experts (vs cpu)", 4),
+                ("carbon moe kernels, iq3_xxs / iq3_s experts (vs cpu)", 6),
+                ("carbon moe kernels, iq3_xxs / iq4_xs experts (vs cpu)", 7),
                 ("carbon moe kernels, q6_k / q8_0 experts (vs cpu)", 5),
             ] {
                 ops.push((name, Box::new(move || check_moe_kernels(d, dtype, fmt))));
@@ -559,6 +568,7 @@ fn check_kquant_kernels(d: &Device, dtype: DType, kind: crate::gguf::KKind) -> c
                 b[2..4].copy_from_slice(&half::f16::from_f32(0.002).to_le_bytes());
             }
             KKind::Q6K => b[208..210].copy_from_slice(&d16),
+            KKind::Iq4Xs | KKind::Iq3Xxs | KKind::Iq3S => b[0..2].copy_from_slice(&d16),
             KKind::Q8 => {
                 for g in 0..8 {
                     b[2 * g..2 * g + 2].copy_from_slice(&half::f16::from_f32(0.001 + 0.0002 * g as f32).to_le_bytes());
@@ -600,7 +610,7 @@ fn check_kquant_kernels(d: &Device, dtype: DType, kind: crate::gguf::KKind) -> c
         if es > tol {
             candle_core::bail!("fused silu * up prep ({t} rows): rel err {es:.2e}");
         }
-        if k::kquant_tc_enabled() {
+        if k::kquant_tc_enabled() && !kind.is_iq() {
             let prep = k::kquant_prep(&xd)?;
             let a = k::kquant_gemv_prepared(&prep, &q, DType::F32)?.to_device(&cpu)?;
             let et = rel(&k::kquant_gemm_tc(&prep, &q, DType::F32)?, &a)?;
@@ -636,6 +646,8 @@ fn check_moe_kernels(d: &Device, dtype: DType, fmt: u8) -> candle_core::Result<(
                 }
                 // Q6_K scales are random i8 up to 127: a smaller d keeps f16 outputs finite
                 KKind::Q6K => b[208..210].copy_from_slice(&half::f16::from_f32(0.0002).to_le_bytes()),
+                KKind::Iq4Xs => b[0..2].copy_from_slice(&half::f16::from_f32(0.0002).to_le_bytes()),
+                KKind::Iq3Xxs | KKind::Iq3S => b[0..2].copy_from_slice(&d16),
                 KKind::Q8 => {
                     for g in 0..8 {
                         b[2 * g..2 * g + 2].copy_from_slice(&d16);
@@ -655,6 +667,8 @@ fn check_moe_kernels(d: &Device, dtype: DType, fmt: u8) -> candle_core::Result<(
             3 => kq(n, kk, if down { KKind::Q6K } else { KKind::Q5K })?,
             4 => kq(n, kk, if down { KKind::Q5K } else { KKind::Q4K })?,
             5 => kq(n, kk, if down { KKind::Q8 } else { KKind::Q6K })?,
+            6 => kq(n, kk, if down { KKind::Iq3S } else { KKind::Iq3Xxs })?,
+            7 => kq(n, kk, if down { KKind::Iq4Xs } else { KKind::Iq3Xxs })?,
             0 => {
                 let w = (Tensor::rand(-1f32, 1.0, (n, kk), &cpu)? * 0.2)?.to_dtype(dtype)?;
                 (ExpertProj::Dense(w.to_device(d)?), w.to_dtype(DType::F32)?)
