@@ -20,7 +20,7 @@ typedef unsigned long long u64;
 #define FMT_KQ 3
 
 // FP8 scale grid: columns, block rows, block cols. K-quant experts (FMT_KQ): sc = the kind
-// (0 Q4_K, 1 Q6_K, 2 Q5_K; quant.cu's encoding), the rest unused.
+// (quant.cu's encoding), the rest unused.
 struct Geo { int sc, b0, b1; };
 
 template <class T>
@@ -42,7 +42,16 @@ template <class X>
 __device__ __forceinline__ float kq_row_dot(const u8* w, long row, int k, int kind, const typename X::T* x) {
     const int lane = threadIdx.x % 32, units = k / 64;
     float acc = 0.0f;
-    if (kind == 3) {
+    if (kind >= 4) {
+        const u8* rp = w + row * (long)(k / 256) * KQ_BLOCK(kind);
+        for (int c = lane; c < k / 16; c += 32) {
+            unsigned q[4];
+            const float f = iq_chunk(rp + (long)(c >> 4) * KQ_BLOCK(kind), kind, c & 15, q);
+            float a = 0.0f;
+            for (int j = 0; j < 16; ++j) a += iq_code(q, j) * X::load(x, 16 * c + j);
+            acc += f * a;
+        }
+    } else if (kind == 3) {
         const u8* rp = w + row * (long)(k / 256) * Q8B_BLOCK;
         for (int u = lane; u < units; u += 32) {
             const u8* b = rp + (long)(u >> 2) * Q8B_BLOCK;
@@ -304,6 +313,12 @@ __device__ __forceinline__ float kq_dot4s(unsigned v, float4 x) {
 __device__ __forceinline__ float kq_chunk_dot(const u8* rp, int kind, int c, const float* xs) {
     const int blk = c >> 4, ci = c & 15;
     const float* xb = xs + blk * 256;
+    if (kind >= 4) {
+        unsigned q[4];
+        const float f = iq_chunk(rp + (long)blk * KQ_BLOCK(kind), kind, ci, q);
+        const float4* xq = (const float4*)(xb + 16 * ci);
+        return f * (kq_dot4s(q[0], xq[0]) + kq_dot4s(q[1], xq[1]) + kq_dot4s(q[2], xq[2]) + kq_dot4s(q[3], xq[3]));
+    }
     if (kind == 3) {
         const u8* b = rp + (long)blk * Q8B_BLOCK;
         const uint4 q = *(const uint4*)(b + 16 + 16 * ci);
@@ -437,6 +452,129 @@ DEFINE_MOE_KQV(f32, F32)
 DEFINE_MOE_KQV(bf16, BF16)
 DEFINE_MOE_KQV(f16, F16)
 
+// ---- Grouped prefill without tensor cores: each weight is decoded once for up to GKP_T pairs ----
+//
+// Interface of moe_tc.cu's kernels: `tiles` = (expert, first pair, pairs) triples over the
+// expert-sorted pairs. 256 threads, KQV_ROWS rows per block, shared GKP_T * K bf16 inputs.
+#define GKP_T 8
+
+// Weights of chunk c (16 columns) of K-quant row `rp`.
+__device__ __forceinline__ void kq_chunk16(const u8* rp, int kind, int c, float* v) {
+    const int sb = (c & 15) >> 1, h = c & 1;
+    const u8* b = rp + (long)(c >> 4) * KQ_BLOCK(kind);
+    if (kind >= 4) {
+        unsigned q[4];
+        const float f = iq_chunk(b, kind, c & 15, q);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) v[j] = f * iq_code(q, j);
+    } else if (kind == 3) {
+        const float d = kq_half(b + 2 * sb);
+        const signed char* q = (const signed char*)(b + 16) + 16 * (c & 15);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) v[j] = d * (float)q[j];
+    } else if (kind == 1) {
+        const int half = sb >> 2, w = sb & 3;
+        const unsigned* L = (const unsigned*)(b + 64 * half + 32 * (w & 1) + 16 * h);
+        const unsigned* H = (const unsigned*)(b + 128 + 32 * half + 16 * h);
+        const float d = kq_half(b + 208) * (float)(signed char)b[192 + 8 * half + h + 2 * w];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned q = ((L[i] >> (w >= 2 ? 4 : 0)) & 0x0F0F0F0Fu) | (((H[i] >> (2 * w)) & 0x03030303u) << 4);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) v[4 * i + j] = d * (float)((int)((q >> (8 * j)) & 255u) - 32);
+        }
+    } else {
+        float s, m;
+        q4k_scale_min(sb, b + 4, kq_half(b), kq_half(b + 2), &s, &m);
+        const unsigned* Q = (const unsigned*)(b + KQ_QS(kind) + 32 * (sb >> 1) + 16 * h);
+        const unsigned* H = (const unsigned*)(b + 16 + 16 * h);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            unsigned q = (Q[i] >> (sb & 1 ? 4 : 0)) & 0x0F0F0F0Fu;
+            if (kind == 2) q |= ((H[i] >> sb) & 0x01010101u) << 4;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) v[4 * i + j] = s * (float)((q >> (8 * j)) & 255u) - m;
+        }
+    }
+}
+
+__device__ __forceinline__ void gkp_load(const u16* src, int r0, int nr, int K, u16* sx) {
+    const unsigned* s = (const unsigned*)(src + (long)r0 * K);
+    for (int i = threadIdx.x; i < nr * K / 2; i += blockDim.x) ((unsigned*)sx)[i] = s[i];
+    __syncthreads();
+}
+
+// grid (tiles, ceil(I / KQV_ROWS))
+extern "C" __global__ void moe_grouped_gate_up_kqp_bf16(const u64* tab, const u16* xs, const unsigned* tiles, u16* act,
+                                                        int I, int H, int kind) {
+    extern __shared__ u16 sx[];
+    const unsigned* tl = tiles + 3 * blockIdx.x;
+    const int e = tl[0], r0 = tl[1], nr = tl[2];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, nw = blockDim.x / 32;
+    gkp_load(xs, r0, nr, H, sx);
+    const u64* te = tab + (long)e * 6;
+    const u8 *G = (const u8*)te[0], *U = (const u8*)te[2];
+    const long rb = (long)(H / 256) * KQ_BLOCK(kind);
+    for (int n = blockIdx.y * KQV_ROWS + warp; n < min(I, (int)(blockIdx.y + 1) * KQV_ROWS); n += nw) {
+        float g[GKP_T], u[GKP_T];
+#pragma unroll
+        for (int t = 0; t < GKP_T; ++t) g[t] = u[t] = 0.0f;
+        for (int c = lane; c < H / 16; c += 32) {
+            float gw[16], uw[16];
+            kq_chunk16(G + n * rb, kind, c, gw);
+            kq_chunk16(U + n * rb, kind, c, uw);
+            for (int t = 0; t < nr; ++t) {
+                const u16* x = sx + t * H + 16 * c;
+                float a = 0.0f, b = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const float v = bf16_to_f32(x[j]);
+                    a += gw[j] * v;
+                    b += uw[j] * v;
+                }
+                g[t] += a;
+                u[t] += b;
+            }
+        }
+        for (int t = 0; t < nr; ++t) {
+            const float a = warp_sum(g[t]), b = warp_sum(u[t]);
+            if (lane == 0) act[(long)(r0 + t) * I + n] = f32_to_bf16(a / (1.0f + expf(-a)) * b);
+        }
+    }
+}
+
+// grid (tiles, ceil(H / KQV_ROWS))
+extern "C" __global__ void moe_grouped_down_kqp_bf16(const u64* tab, const u16* act, const float* wts,
+                                                     const unsigned* tiles, u16* y, int I, int H, int kind) {
+    extern __shared__ u16 sx[];
+    const unsigned* tl = tiles + 3 * blockIdx.x;
+    const int e = tl[0], r0 = tl[1], nr = tl[2];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, nw = blockDim.x / 32;
+    gkp_load(act, r0, nr, I, sx);
+    const u8* W = (const u8*)tab[(long)e * 6 + 4];
+    const long rb = (long)(I / 256) * KQ_BLOCK(kind);
+    for (int n = blockIdx.y * KQV_ROWS + warp; n < min(H, (int)(blockIdx.y + 1) * KQV_ROWS); n += nw) {
+        float d[GKP_T];
+#pragma unroll
+        for (int t = 0; t < GKP_T; ++t) d[t] = 0.0f;
+        for (int c = lane; c < I / 16; c += 32) {
+            float w[16];
+            kq_chunk16(W + n * rb, kind, c, w);
+            for (int t = 0; t < nr; ++t) {
+                const u16* x = sx + t * I + 16 * c;
+                float a = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 16; ++j) a += w[j] * bf16_to_f32(x[j]);
+                d[t] += a;
+            }
+        }
+        for (int t = 0; t < nr; ++t) {
+            const float a = warp_sum(d[t]);
+            if (lane == 0) y[(long)(r0 + t) * H + n] = f32_to_bf16(a * wts[r0 + t]);
+        }
+    }
+}
+
 #define DEFINE_MOE_V(SUFFIX, D)                                                                                \
     extern "C" __global__ void moe_gate_up_nvfp4v_##SUFFIX(const u64* tab, const float* glob, const D::T* x,  \
                                                             const unsigned* ids, float* act, int K, int I,     \
@@ -488,7 +626,15 @@ DEFINE_MOE_ALL(f16, F16)
 //                    mapping) into their slots; its grid is fixed, the queue length is read on
 //                    the device, so a decode step stays capturable as a CUDA graph.
 // `desc` holds per layer: src[6] (host addresses of the layer's component arrays, expert-major),
-// dst[6] (bank base addresses, slot-major) and bytes[6] (one expert's component; 0 = absent).
+// dst[6] (bank base addresses, slot-major), bytes[6] (one expert's component; 0 = absent) and
+// stride[6] (bytes from one slot to the next: layers of different k-quant types share the slots).
+
+// After a prefill chunk: list [n] = slot | 1 << 31 for the experts worth keeping (they count as just
+// used) and slot alone for the others, which then go first.
+extern "C" __global__ void moe_slot_retain(const unsigned* list, int n, u64* usage, const u64* step) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        usage[list[i] & 0x7fffffffu] = list[i] >> 31 ? *step : 1;
+}
 
 // One block of MOE_ENSURE_THREADS threads. `route` = ids [P] then weights [P] (moe_topk's layout).
 #define MOE_ENSURE_THREADS 1024
@@ -599,7 +745,7 @@ extern "C" __global__ void moe_slot_ensure(const unsigned* route, int P, int E, 
         int s = so[e];
         for (int c = 0; c < 6; ++c) {
             u64 nb = desc[12 + c];
-            tab[(long)e * 6 + c] = (nb && s >= 0) ? desc[6 + c] + (u64)s * nb : 0;
+            tab[(long)e * 6 + c] = (nb && s >= 0) ? desc[6 + c] + (u64)s * desc[18 + c] : 0;
         }
     }
 }
@@ -626,7 +772,7 @@ __device__ void slot_copy(unsigned n, const unsigned* copy_slot, const unsigned*
             if (lo >= hi) continue;
             u64 nb = desc[12 + c];
             const char* s = (const char*)desc[c] + e * nb + (lo - off[c]);
-            char* d = (char*)desc[6 + c] + slot * nb + (lo - off[c]);
+            char* d = (char*)desc[6 + c] + slot * desc[18 + c] + (lo - off[c]);
             u64 len = hi - lo;
             if ((((u64)s | (u64)d | len) & 15) == 0) {
                 const uint4* s4 = (const uint4*)s;

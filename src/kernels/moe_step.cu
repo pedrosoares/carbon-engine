@@ -1,0 +1,467 @@
+// Copyright 2026 Carbonis Fundatus
+// SPDX-License-Identifier: Apache-2.0
+
+// A decode step's K-quant MoE block, compiled after quant.cu: routing, the routed experts and the
+// shared expert (as one more expert) in three launches next to the slot cache's two.
+//   moe_router       gate logits, softmax top-k and the shared expert's gate, one block per token
+//   moe_gate_up_kqi  silu(gate x) * (up x) of every (token, expert) pair, quantized for the next
+//   moe_down_kqi     the weighted sum of the experts' down projections
+// Inputs are 8-bit activations (kq_prep's layout) and the weights' codes stay integers: 4 products
+// per instruction. The IQ3 code books sit in shared memory, where lanes looking up different
+// entries do not queue on a cache line (both as Strata does it on RDNA2; our own code).
+
+typedef unsigned long long u64;
+
+// Weights [32 j, 32 j + 32) of a super-block, decoded: codes, and the scale(s) that go with them.
+struct KuW {
+    unsigned w[8];
+    float d, e;  // scale and minimum (Q4_K, Q5_K), both halves' scales (Q6_K), or the scale
+};
+
+template <int KIND>
+__device__ __forceinline__ void ku_decode(const unsigned* b, int j, const unsigned* grid, KuW& o) {
+    unsigned* w = o.w;
+    o.e = 0.0f;
+    if (KIND == 0 || KIND == 2) {
+        const unsigned h0 = b[0], b1 = b[1], b2 = b[2], b3 = b[3];
+        const int jj = 8 * (j & 3);
+        unsigned sc, mn;
+        if (j < 4) {
+            sc = (b1 >> jj) & 63u;
+            mn = (b2 >> jj) & 63u;
+        } else {
+            sc = ((b3 >> jj) & 15u) | (((b1 >> (jj + 6)) & 3u) << 4);
+            mn = ((b3 >> (jj + 4)) & 15u) | (((b2 >> (jj + 6)) & 3u) << 4);
+        }
+        o.d = f16_to_f32((u16)(h0 & 0xffff)) * (float)sc;
+        o.e = f16_to_f32((u16)(h0 >> 16)) * (float)mn;
+        const unsigned* q = b + KQ_QS(KIND) / 4 + 8 * (j >> 1);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            w[i] = (q[i] >> (4 * (j & 1))) & 0x0F0F0F0Fu;
+            if (KIND == 2) w[i] |= ((b[4 + i] >> j) & 0x01010101u) << 4;
+        }
+    } else if (KIND == 1) {
+        const int half = j >> 2, wh = j & 3;
+        const unsigned *ql = b + 16 * half + 8 * (wh & 1), *qh = b + 32 + 8 * half;
+        const float d = f16_to_f32((u16)(b[52] & 0xffff));
+        const unsigned sc = b[48 + 2 * half + (wh >> 1)] >> (16 * (wh & 1));
+        o.d = d * (float)(signed char)(sc & 255u);
+        o.e = d * (float)(signed char)((sc >> 8) & 255u);
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            w[i] = ((ql[i] >> (wh >= 2 ? 4 : 0)) & 0x0F0F0F0Fu) | (((qh[i] >> (2 * wh)) & 0x03030303u) << 4);
+    } else if (KIND == 3) {
+        o.d = f16_to_f32((u16)(b[j >> 1] >> (16 * (j & 1))));
+#pragma unroll
+        for (int i = 0; i < 8; ++i) w[i] = b[4 + 8 * j + i];
+    } else if (KIND == 4) {
+        o.d = f16_to_f32((u16)(b[0] & 0xffff)) *
+            (float)((int)(((b[1] >> (4 * j)) & 15u) | (((b[0] >> (16 + 2 * j)) & 3u) << 4)) - 32);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned q = b[2 + 4 * j + i];
+            w[i] = iq4_codes(q & 0x0F0F0F0Fu);
+            w[4 + i] = iq4_codes((q >> 4) & 0x0F0F0F0Fu);
+        }
+    } else if (KIND == 5) {
+        const unsigned i0 = b[1 + 2 * j], i1 = b[2 + 2 * j], aux = b[17 + j];
+        o.d = f16_to_f32((u16)(b[0] & 0xffff)) * (0.5f + (float)(aux >> 28)) * 0.5f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned s = iq_sign8((aux >> (7 * i)) & 127u);
+            const unsigned ix = i < 2 ? i0 : i1;
+            w[2 * i] = iq_sign(grid[(ix >> (16 * (i & 1))) & 255u], s);
+            w[2 * i + 1] = iq_sign(grid[(ix >> (16 * (i & 1) + 8)) & 255u], s >> 4);
+        }
+    } else {
+        const unsigned i0 = b[1 + 2 * j], i1 = b[2 + 2 * j], hi = b[17 + (j >> 2)] >> (8 * (j & 3)), s = b[19 + j];
+        o.d = f16_to_f32((u16)(b[0] & 0xffff)) * (float)(1u + 2u * ((b[27] >> (4 * j)) & 15u));
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const unsigned ix = ((i < 4 ? i0 : i1) >> (8 * (i & 3))) & 255u;
+            w[i] = iq_sign(grid[ix | (((hi >> i) & 1u) << 8)], s >> (4 * i));
+        }
+    }
+}
+
+// The decoded weights times x ~ xs * xq; sm = the sums of x's two halves.
+template <int KIND>
+__device__ __forceinline__ float ku_apply(const KuW& o, const uint4* xq, float xs, const float* sm) {
+    const uint4 xa = xq[0], xb = xq[1];
+    const int x[8] = {(int)xa.x, (int)xa.y, (int)xa.z, (int)xa.w, (int)xb.x, (int)xb.y, (int)xb.z, (int)xb.w};
+    int a = 0, c = 0;
+    if (KIND == 0 || KIND == 2) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) a = kq_dp4a(o.w[i], x[i], a);
+        return kq_term_q4k(o.d, o.e, xs, sm[0] + sm[1], a);
+    }
+    if (KIND == 1) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            a = kq_dp4a(o.w[i], x[i], a);
+            c = kq_dp4a(o.w[4 + i], x[4 + i], c);
+        }
+        return kq_term_q6k(o.d, xs, sm[0], a) + kq_term_q6k(o.e, xs, sm[1], c);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) a = kq_dp4a_s(o.w[i], x[i], a);
+    return kq_term_q8(o.d, xs, a);
+}
+
+template <int KIND>
+__device__ __forceinline__ float ku_dot(const unsigned* b, int j, const uint4* xq, float xs, const float* sm,
+                                        const unsigned* grid) {
+    KuW w;
+    ku_decode<KIND>(b, j, grid, w);
+    return ku_apply<KIND>(w, xq, xs, sm);
+}
+
+// A whole super-block (256 inputs from `c`) of prepared activations `sp` (length k, shared memory).
+template <int KIND>
+__device__ __forceinline__ float ku_block(const u8* b, const uint4* sp, int k, int c, const unsigned* grid) {
+    const float* xs = (const float*)sp + k / 4 + c / 32;
+    const float* sm = (const float*)sp + k / 4 + k / 32 + c / 16;
+    float acc = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc += ku_dot<KIND>((const unsigned*)b, j, sp + (c + 32 * j) / 16, xs[j], sm + 2 * j, grid);
+    return acc;
+}
+
+__device__ __forceinline__ void ku_stage_grid(int kind, unsigned* grid) {
+    if (kind == 5)
+        for (int i = threadIdx.x; i < 256; i += blockDim.x) grid[i] = IQ3XXS_GRID[i];
+    else if (kind == 6)
+        for (int i = threadIdx.x; i < 512; i += blockDim.x) grid[i] = IQ3S_GRID[i];
+}
+
+#define KU_SWITCH(kind, CALL)      \
+    switch (kind) {                \
+        case 0: CALL(0); break;    \
+        case 1: CALL(1); break;    \
+        case 2: CALL(2); break;    \
+        case 3: CALL(3); break;    \
+        case 4: CALL(4); break;    \
+        case 5: CALL(5); break;    \
+        default: CALL(6); break;   \
+    }
+
+// The gate and up dot products of one feature; 8 lanes per feature, a super-block each.
+template <int KIND>
+__device__ void ku_gate_up(const u8* G, const u8* U, long f, const uint4* sp, int H, const unsigned* grid, float* g, float* u) {
+    const long rb = (long)(H / 256) * KQ_BLOCK(KIND);
+    for (int s = threadIdx.x & 7; s < H / 256; s += 8) {
+        *g += ku_block<KIND>(G + f * rb + s * KQ_BLOCK(KIND), sp, H, 256 * s, grid);
+        *u += ku_block<KIND>(U + f * rb + s * KQ_BLOCK(KIND), sp, H, 256 * s, grid);
+    }
+}
+
+// grid (I / 32, T * KT), 256 threads, shared KQ_PREP_STRIDE(H) words. KT = K, or K + 1 with a shared
+// expert (pair K of a token). act: [T * KT] rows of prepared activations of length I.
+extern "C" __global__ void moe_gate_up_kqi(const u64* tab, const float* prep, const unsigned* ids, const u8* shg,
+                                           const u8* shu, float* act, int K, int KT, int I, int H, int kind,
+                                           int skind) {
+    extern __shared__ uint4 sp[];
+    __shared__ unsigned grid[512];
+    __shared__ float so[32];
+    const int tid = threadIdx.x, p = blockIdx.y, t = p / KT, r = p % KT, lane = tid & 31;
+    const int kd = r == K ? skind : kind;
+    const uint4* src = (const uint4*)(prep + (long)t * KQ_PREP_STRIDE(H));
+    for (int i = tid; i < KQ_PREP_STRIDE(H) / 4; i += 256) sp[i] = src[i];
+    ku_stage_grid(kd, grid);
+    const u8 *G = shg, *U = shu;
+    if (r < K) {
+        const u64* te = tab + (long)ids[t * K + r] * 6;
+        G = (const u8*)te[0];
+        U = (const u8*)te[2];
+    }
+    __syncthreads();
+    const long f = blockIdx.x * 32 + (tid >> 3);
+    float g = 0.0f, u = 0.0f;
+    if (G) {
+#define KU_CALL(N) ku_gate_up<N>(G, U, f, sp, H, grid, &g, &u)
+        KU_SWITCH(kd, KU_CALL)
+#undef KU_CALL
+    }
+#pragma unroll
+    for (int off = 1; off < 8; off <<= 1) {
+        g += __shfl_xor_sync(0xffffffff, g, off);
+        u += __shfl_xor_sync(0xffffffff, u, off);
+    }
+    if ((tid & 7) == 0) so[tid >> 3] = g / (1.0f + expf(-g)) * u;
+    __syncthreads();
+    if (tid < 32) kq_prep_warp(so[lane], act + (long)p * KQ_PREP_STRIDE(I), I, blockIdx.x);
+}
+
+template <int KIND>
+__device__ float ku_down(const u64* sW, const float* sw, long h, const uint4* sp, int K, int I, const unsigned* grid) {
+    const int nb = I / 256;
+    const long rb = (long)nb * KQ_BLOCK(KIND);
+    float acc = 0.0f;
+    for (int s = threadIdx.x & 15; s < K * nb; s += 16) {
+        const int r = s / nb, b = s % nb;
+        const u8* W = (const u8*)sW[r];
+        if (W) acc += sw[r] * ku_block<KIND>(W + h * rb + b * KQ_BLOCK(KIND), sp + r * (KQ_PREP_STRIDE(I) / 4), I, 256 * b, grid);
+    }
+    return acc;
+}
+
+// The shared expert's part of row h: its 32-weight groups spread over the same 16 lanes.
+template <int KIND>
+__device__ float ku_down_shared(const u8* W, long h, const uint4* sp, int I, const unsigned* grid) {
+    float acc = 0.0f;
+    for (int c = threadIdx.x & 15; c < I / 32; c += 16) {
+        const unsigned* b = (const unsigned*)(W + (h * (I / 256) + (c >> 3)) * KQ_BLOCK(KIND));
+        acc += ku_dot<KIND>(b, c & 7, sp + 2 * c, ((const float*)sp)[I / 4 + c], (const float*)sp + I / 4 + I / 32 + 2 * c, grid);
+    }
+    return acc;
+}
+
+// grid (H / 16, T), 256 threads (16 lanes per row), shared KT * KQ_PREP_STRIDE(I) words. shw: the
+// shared expert's gate per token.
+template <class D>
+__device__ void moe_down_kqi(const u64* tab, const float* act, const unsigned* ids, const float* wts, const float* shw,
+                             const u8* shd, typename D::T* y, int K, int KT, int I, int H, int kind, int skind) {
+    extern __shared__ uint4 sp[];
+    __shared__ unsigned grid[512], sgrid[512];
+    __shared__ u64 sW[16];
+    __shared__ float sw[16];
+    const int tid = threadIdx.x, t = blockIdx.y, n = KQ_PREP_STRIDE(I) / 4;
+    const uint4* src = (const uint4*)(act + (long)t * KT * KQ_PREP_STRIDE(I));
+    for (int i = tid; i < KT * n; i += 256) sp[i] = src[i];
+    ku_stage_grid(kind, grid);
+    if (KT > K) ku_stage_grid(skind, sgrid);
+    if (tid < K) {
+        sW[tid] = tab[(long)ids[t * K + tid] * 6 + 4];
+        sw[tid] = wts[t * K + tid];
+    }
+    __syncthreads();
+    const long h = blockIdx.x * 16 + (tid >> 4);
+    float acc = 0.0f;
+#define KU_CALL(N) acc = ku_down<N>(sW, sw, h, sp, K, I, grid)
+    KU_SWITCH(kind, KU_CALL)
+#undef KU_CALL
+    if (KT > K) {
+        float a = 0.0f;
+#define KU_CALL(N) a = ku_down_shared<N>(shd, h, sp + K * n, I, sgrid)
+        KU_SWITCH(skind, KU_CALL)
+#undef KU_CALL
+        acc += shw[t] * a;
+    }
+#pragma unroll
+    for (int off = 1; off < 16; off <<= 1) acc += __shfl_xor_sync(0xffffffff, acc, off);
+    if ((tid & 15) == 0) D::store(y, (long)t * H + h, acc);
+}
+
+// ---- prefill: each weight is decoded once for up to KUG_T of the expert-sorted pairs ----
+//
+// `tiles` = (expert, first pair, pairs) triples, as moe_tc.cu's kernels take them. `xs` and `act`
+// are rows of prepared activations, one per pair.
+#ifndef KUG_T
+#define KUG_T 8
+#endif
+
+// decoded weights of group c (32 columns) of a row against the tile's inputs
+template <int KIND>
+__device__ __forceinline__ void kug_group(const u8* row, int c, const uint4* sp, int k, int nr, const unsigned* grid, float* acc) {
+    KuW w;
+    ku_decode<KIND>((const unsigned*)(row + (long)(c >> 3) * KQ_BLOCK(KIND)), c & 7, grid, w);
+    const int st = KQ_PREP_STRIDE(k) / 4;
+#pragma unroll
+    for (int t = 0; t < KUG_T; ++t)
+        if (t < nr) {
+            const uint4* x = sp + t * st;
+            const float* f = (const float*)x + k / 4;
+            acc[t] += ku_apply<KIND>(w, x + 2 * c, f[c], f + k / 32 + 2 * c);
+        }
+}
+
+template <int KIND>
+__device__ void kug_rows(const u8* W, long n, const uint4* sp, int k, int nr, const unsigned* grid, int lanes, float* acc) {
+    const u8* row = W + n * (long)(k / 256) * KQ_BLOCK(KIND);
+    for (int c = threadIdx.x & (lanes - 1); c < k / 32; c += lanes) kug_group<KIND>(row, c, sp, k, nr, grid, acc);
+}
+
+// grid (tiles, I / 32), 256 threads (8 lanes per feature), shared KUG_T * KQ_PREP_STRIDE(H) words
+extern "C" __global__ void moe_grouped_gate_up_kqi(const u64* tab, const float* xs, const unsigned* tiles, float* act,
+                                                   int I, int H, int kind) {
+    extern __shared__ uint4 sp[];
+    __shared__ unsigned grid[512];
+    __shared__ float so[KUG_T][32];
+    const unsigned* tl = tiles + 3 * blockIdx.x;
+    const int e = tl[0], r0 = tl[1], nr = tl[2], tid = threadIdx.x, st = KQ_PREP_STRIDE(H);
+    const uint4* src = (const uint4*)(xs + (long)r0 * st);
+    for (int i = tid; i < nr * st / 4; i += 256) sp[i] = src[i];
+    ku_stage_grid(kind, grid);
+    __syncthreads();
+    const u64* te = tab + (long)e * 6;
+    const long f = blockIdx.y * 32 + (tid >> 3);
+    float g[KUG_T], u[KUG_T];
+#pragma unroll
+    for (int t = 0; t < KUG_T; ++t) g[t] = u[t] = 0.0f;
+#define KU_CALL(N)                                                      \
+    kug_rows<N>((const u8*)te[0], f, sp, H, nr, grid, 8, g);            \
+    kug_rows<N>((const u8*)te[2], f, sp, H, nr, grid, 8, u)
+    KU_SWITCH(kind, KU_CALL)
+#undef KU_CALL
+#pragma unroll
+    for (int t = 0; t < KUG_T; ++t) {
+#pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            g[t] += __shfl_xor_sync(0xffffffff, g[t], off);
+            u[t] += __shfl_xor_sync(0xffffffff, u[t], off);
+        }
+        if ((tid & 7) == 0) so[t][tid >> 3] = g[t] / (1.0f + expf(-g[t])) * u[t];
+    }
+    __syncthreads();
+    for (int t = tid >> 5; t < nr; t += 8)
+        kq_prep_warp(so[t][tid & 31], act + (long)(r0 + t) * KQ_PREP_STRIDE(I), I, blockIdx.y);
+}
+
+// grid (tiles, H / 16), 256 threads (16 lanes per row), shared KUG_T * KQ_PREP_STRIDE(I) words
+extern "C" __global__ void moe_grouped_down_kqi_bf16(const u64* tab, const float* act, const float* wts,
+                                                     const unsigned* tiles, u16* y, int I, int H, int kind) {
+    extern __shared__ uint4 sp[];
+    __shared__ unsigned grid[512];
+    const unsigned* tl = tiles + 3 * blockIdx.x;
+    const int e = tl[0], r0 = tl[1], nr = tl[2], tid = threadIdx.x, st = KQ_PREP_STRIDE(I);
+    const uint4* src = (const uint4*)(act + (long)r0 * st);
+    for (int i = tid; i < nr * st / 4; i += 256) sp[i] = src[i];
+    ku_stage_grid(kind, grid);
+    __syncthreads();
+    const u8* W = (const u8*)tab[(long)e * 6 + 4];
+    const long h = blockIdx.y * 16 + (tid >> 4);
+    float d[KUG_T];
+#pragma unroll
+    for (int t = 0; t < KUG_T; ++t) d[t] = 0.0f;
+#define KU_CALL(N) kug_rows<N>(W, h, sp, I, nr, grid, 16, d)
+    KU_SWITCH(kind, KU_CALL)
+#undef KU_CALL
+#pragma unroll
+    for (int t = 0; t < KUG_T; ++t) {
+#pragma unroll
+        for (int off = 1; off < 16; off <<= 1) d[t] += __shfl_xor_sync(0xffffffff, d[t], off);
+        if ((tid & 15) == 0 && t < nr) BF16::store(y, (long)(r0 + t) * H + h, d[t] * wts[r0 + t]);
+    }
+}
+
+// grid (ceil((E + 1) / MR_WARPS), T), 256 threads, shared H floats (H a multiple of 256, weights
+// 16-byte aligned): a warp per gate row. The block that finishes a token last picks its experts, so
+// routing is one launch and nothing waits; `count` [T] starts at 0 and is left at 0. `logits`
+// [T, E + 1] is scratch. ids / wts [T, K] as moe_topk gives them (ties go to the lower expert),
+// shw [T] = sigmoid(shared gate x). E <= 1024.
+#define MR_WARPS 8
+// eight consecutive weights
+template <class D> struct MrLoad {  // 16-bit types
+    uint4 w;
+    __device__ __forceinline__ void load(const typename D::T* p) { w = *(const uint4*)p; }
+    __device__ __forceinline__ float dot(const float* x) const {
+        const unsigned u[4] = {w.x, w.y, w.z, w.w};
+        float a = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const u16 h[2] = {(u16)(u[i] & 0xffff), (u16)(u[i] >> 16)};
+            a += D::load(h, 0) * x[2 * i] + D::load(h, 1) * x[2 * i + 1];
+        }
+        return a;
+    }
+};
+template <> struct MrLoad<F32> {
+    float4 a, b;
+    __device__ __forceinline__ void load(const float* p) { a = *(const float4*)p; b = *(const float4*)(p + 4); }
+    __device__ __forceinline__ float dot(const float* x) const {
+        return a.x * x[0] + a.y * x[1] + a.z * x[2] + a.w * x[3] + b.x * x[4] + b.y * x[5] + b.z * x[6] + b.w * x[7];
+    }
+};
+template <class D>
+__device__ void moe_router(const typename D::T* x, const typename D::T* gate, const typename D::T* shg, float* logits,
+                           int* count, unsigned* ids, float* wts, float* shw, int E, int K, int H, int norm) {
+    extern __shared__ float xs[];
+    __shared__ float lg[1025];
+    __shared__ int last;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, t = blockIdx.y, rows = E + 1;
+    for (int c = tid; c < H; c += 32 * MR_WARPS) xs[c] = D::load(x, (long)t * H + c);
+    __syncthreads();
+    float* out = logits + (long)t * rows;
+    const int r = blockIdx.x * MR_WARPS + warp;
+    if (r < E || (r == E && shg)) {
+        const typename D::T* w = r < E ? gate + (long)r * H : shg;
+        float a = 0.0f;
+        // 8 weights per lane and 8 such loads in flight: one block has to pull the whole gate
+        // through one compute unit, and waiting for each load would dominate
+        for (int c0 = 0; c0 < H; c0 += 2048) {
+            MrLoad<D> v[8];
+            const int n = min(H - c0, 2048) / 256;
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                if (j < n) v[j].load(w + c0 + 256 * j + 8 * lane);
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                if (j < n) a += v[j].dot(xs + c0 + 256 * j + 8 * lane);
+        }
+        for (int off = 16; off > 0; off >>= 1) a += __shfl_xor_sync(0xffffffff, a, off);
+        a = D::round(a);
+        if (lane == 0) {
+            if (r < E) out[r] = a;
+            else shw[t] = D::round(1.0f / (1.0f + expf(-a)));
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) last = atomicAdd(&count[t], 1) == (int)gridDim.x - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    if (tid == 0) count[t] = 0;
+    for (int j = tid; j < E; j += 32 * MR_WARPS) lg[j] = *(volatile float*)(out + j);
+    __syncthreads();
+    if (warp != 0) return;
+    float mx = -3.4e38f, sum = 0.0f, topsum = 0.0f;
+    for (int j = lane; j < E; j += 32) mx = fmaxf(mx, lg[j]);
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, off));
+    for (int j = lane; j < E; j += 32) {
+        lg[j] = expf(lg[j] - mx);
+        sum += lg[j];
+    }
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, off);
+    __syncwarp();
+    for (int r = 0; r < K; ++r) {
+        float best = -2.0f;
+        int bi = 0x7fffffff;
+        for (int j = lane; j < E; j += 32)
+            if (lg[j] > best) { best = lg[j]; bi = j; }
+        const int mine = bi;
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffff, best, off);
+            const int oi = __shfl_xor_sync(0xffffffff, bi, off);
+            if (ov > best || (ov == best && oi < bi)) { best = ov; bi = oi; }
+        }
+        if (lane == 0) {
+            ids[(long)t * K + r] = (unsigned)bi;
+            wts[(long)t * K + r] = best;
+        }
+        if (mine == bi) lg[bi] = -1.0f;  // taken
+        topsum += best;
+        __syncwarp();
+    }
+    if (lane == 0) {
+        const float inv = 1.0f / (norm ? topsum : sum);
+        for (int r = 0; r < K; ++r) wts[(long)t * K + r] *= inv;
+    }
+}
+
+#define DEFINE_MOE_STEP(SUFFIX, D)                                                                                \
+    extern "C" __global__ void moe_down_kqi_##SUFFIX(const u64* tab, const float* act, const unsigned* ids,       \
+                                                     const float* wts, const float* shw, const u8* shd, D::T* y,  \
+                                                     int K, int KT, int I, int H, int kind, int skind) {          \
+        moe_down_kqi<D>(tab, act, ids, wts, shw, shd, y, K, KT, I, H, kind, skind);                               \
+    }                                                                                                             \
+    extern "C" __global__ void moe_router_##SUFFIX(const D::T* x, const D::T* gate, const D::T* shg,              \
+                                                   float* lg, int* cnt, unsigned* ids, float* wts, float* shw,    \
+                                                   int E, int K, int H, int norm) {                               \
+        moe_router<D>(x, gate, shg, lg, cnt, ids, wts, shw, E, K, H, norm);                                                \
+    }
+
+DEFINE_MOE_STEP(f32, F32)
+DEFINE_MOE_STEP(bf16, BF16)
+DEFINE_MOE_STEP(f16, F16)

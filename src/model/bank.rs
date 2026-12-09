@@ -27,7 +27,7 @@ use std::sync::Arc;
 /// Pieces of one expert as the kernels read them: gate, up, down (weight, scale) each.
 const COMPONENTS: usize = 6;
 
-/// One expert component's per-expert shape and type (identical for every banked layer).
+/// One expert component's per-expert shape and type.
 #[derive(Clone, Debug, PartialEq)]
 struct Component {
     dtype: DType,
@@ -40,6 +40,7 @@ impl Component {
     }
 }
 
+/// The format of one layer's experts. Layers may differ in k-quant type (mixed GGUF files).
 #[derive(Clone, Debug, PartialEq)]
 struct Schema {
     fmt: &'static str,
@@ -52,9 +53,22 @@ impl Schema {
     fn bytes(&self, c: usize) -> usize {
         self.comps[c].as_ref().map_or(0, Component::bytes)
     }
-    fn expert_bytes(&self) -> usize {
-        (0..COMPONENTS).map(|c| self.bytes(c)).sum()
+    /// Whether experts of both formats can share slots (bytes sized to the larger).
+    fn shares_slots(&self, o: &Schema) -> bool {
+        self == o
+            || (self.fmt == "kq"
+                && o.fmt == "kq"
+                && self.comps.iter().zip(&o.comps).all(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => a.dtype == DType::U8 && b.dtype == DType::U8 && a.shape[0] == b.shape[0],
+                    (None, None) => true,
+                    _ => false,
+                }))
     }
+}
+
+/// Bytes of component `c` in a slot: the largest among the layers.
+fn slot_bytes(layers: &[Schema]) -> [usize; COMPONENTS] {
+    std::array::from_fn(|c| layers.iter().map(|s| s.bytes(c)).max().unwrap_or(0))
 }
 
 /// An expert's projections split into components; FP8 scales become f32, as the kernels read them.
@@ -126,6 +140,7 @@ struct HostLayer {
     mem: PinnedHost,
     off: [usize; COMPONENTS],
     globals: Vec<[f32; 3]>,
+    schema: Schema,
 }
 
 /// The device side, (re)allocated by `set_capacity`.
@@ -140,7 +155,7 @@ struct DeviceSide {
     copy_n: Tensor,
     copy_slot: Tensor,
     copy_exp: Tensor,
-    /// Per layer row: src[6], dst[6], bytes[6] as i64.
+    /// Per layer row: src[6], dst[6], bytes[6], slot stride[6] as i64.
     descs: Vec<Tensor>,
     copy_blocks: u32,
     /// Prefill copies run here, in batches, while the layer computes the experts it has.
@@ -158,7 +173,8 @@ pub struct ExpertBank {
     device: Device,
     cuda: candle_core::CudaDevice,
     num_experts: usize,
-    schema: Mutex<Option<Schema>>,
+    /// One per registered layer.
+    schemas: Mutex<Vec<Schema>>,
     layers: Mutex<Vec<Arc<HostLayer>>>,
     side: Mutex<Option<DeviceSide>>,
     capacity: AtomicUsize,
@@ -176,7 +192,7 @@ impl ExpertBank {
             device: device.clone(),
             cuda: cuda.clone(),
             num_experts,
-            schema: Mutex::new(None),
+            schemas: Mutex::new(Vec::new()),
             layers: Mutex::new(Vec::new()),
             side: Mutex::new(None),
             capacity: AtomicUsize::new(0),
@@ -190,15 +206,15 @@ impl ExpertBank {
 
     /// The banked experts' format ("nvfp4", "fp8", "dense") and, for dense ones, their dtype.
     pub fn format(&self) -> Option<(&'static str, DType)> {
-        self.schema
+        self.schemas
             .lock()
-            .as_ref()
+            .first()
             .and_then(|s| s.comps[0].as_ref().map(|c| (s.fmt, c.dtype)))
     }
 
-    /// Bytes one expert takes in a slot.
+    /// Bytes of one slot (the largest expert).
     pub fn expert_bytes(&self) -> usize {
-        self.schema.lock().as_ref().map_or(0, Schema::expert_bytes)
+        slot_bytes(&self.schemas.lock()).iter().sum()
     }
 
     /// Copy a layer's host experts (`None` = not local) into pinned memory; returns its row and
@@ -247,12 +263,11 @@ impl ExpertBank {
             bail!("experts of a layer differ in shape or type");
         }
         {
-            let mut s = self.schema.lock();
-            match &*s {
-                Some(prev) if *prev != schema => bail!("MoE layers differ in expert shape or format"),
-                Some(_) => {}
-                None => *s = Some(schema.clone()),
+            let mut s = self.schemas.lock();
+            if s.first().is_some_and(|f| !f.shares_slots(&schema)) {
+                bail!("MoE layers differ in expert shape or format");
             }
+            s.push(schema.clone());
         }
         // component arrays, each 256-byte aligned
         let mut off = [0usize; COMPONENTS];
@@ -275,7 +290,7 @@ impl ExpertBank {
         }
         let table = MoeTable::for_slots(&projs[0], &globals, &self.device)?;
         let mut layers = self.layers.lock();
-        layers.push(Arc::new(HostLayer { mem, off, globals }));
+        layers.push(Arc::new(HostLayer { mem, off, globals, schema }));
         if self.side.lock().is_some() {
             drop(layers);
             // a layer added after sizing: rebuild the device side so it gets a descriptor
@@ -292,15 +307,17 @@ impl ExpertBank {
     /// Allocate (or reallocate, emptying it) the device bank with `slots` slots; at least one
     /// layer's worth, so a prefill chunk that routes to every expert still fits.
     pub fn set_capacity(&self, slots: usize) -> Result<()> {
-        let schema = self.schema.lock().clone().context("no banked MoE layer")?;
+        let schemas = self.schemas.lock().clone();
+        let schema = schemas.first().context("no banked MoE layer")?;
+        let stride = slot_bytes(&schemas);
         let slots = slots.max(self.num_experts);
         let dev = &self.device;
         let mut side = self.side.lock();
         *side = None; // free the old bank first
         let mut banks: [Option<Tensor>; COMPONENTS] = Default::default();
-        for (b, comp) in banks.iter_mut().zip(&schema.comps) {
+        for (c, (b, comp)) in banks.iter_mut().zip(&schema.comps).enumerate() {
             if let Some(comp) = comp {
-                let elems = comp.shape.iter().product::<usize>();
+                let elems = stride[c] / comp.dtype.size_in_bytes();
                 *b = Some(Tensor::zeros((slots, elems), comp.dtype, dev)?);
             }
         }
@@ -308,15 +325,16 @@ impl ExpertBank {
         let rows = layers.len();
         let mut descs = Vec::with_capacity(rows);
         for l in layers.iter() {
-            let mut d = [0i64; 18];
+            let mut d = [0i64; 24];
             for c in 0..COMPONENTS {
                 if let Some(b) = &banks[c] {
                     d[c] = (l.mem.dptr + l.off[c] as u64) as i64;
                     d[6 + c] = k::device_address(b)? as i64;
-                    d[12 + c] = schema.bytes(c) as i64;
+                    d[12 + c] = l.schema.bytes(c) as i64;
+                    d[18 + c] = stride[c] as i64;
                 }
             }
-            descs.push(Tensor::from_vec(d.to_vec(), 18, dev)?);
+            descs.push(Tensor::from_vec(d.to_vec(), 24, dev)?);
         }
         let e = self.num_experts;
         let sms = self
@@ -353,6 +371,20 @@ impl ExpertBank {
     /// Assign slots for `route` (misses queued, not yet copied).
     pub fn assign(&self, row: usize, table: &MoeTable, route: &Tensor, pairs: usize) -> Result<()> {
         self.run(row, table, route, pairs, Step::Assign)
+    }
+
+    /// After a prefill chunk of layer `row`: a chunk routes to most of a layer's experts, so under
+    /// plain LRU every layer evicts the others' and a decode step then starts with a cold cache.
+    /// The layer's share of the slots goes to the experts most tokens chose (`counts`, per expert);
+    /// the rest are the next layer's victims.
+    pub fn retain(&self, slots: &[i32], counts: &[u32]) -> Result<()> {
+        let side = self.side.lock();
+        let s = side.as_ref().context("the expert slot cache is not allocated")?;
+        let mut used: Vec<usize> = (0..slots.len()).filter(|&e| slots[e] >= 0 && counts[e] > 0).collect();
+        used.sort_by_key(|&e| (std::cmp::Reverse(counts[e]), e));
+        let quota = s.slots.saturating_sub(slots.len()) / s.descs.len().max(1);
+        let list: Vec<(u32, bool)> = used.iter().enumerate().map(|(i, &e)| (slots[e] as u32, i < quota)).collect();
+        Ok(crate::kernels::step::moe_slot_retain(&list, &s.usage, &s.step)?)
     }
 
     /// Copy the misses the last `assign` queued.
@@ -428,13 +460,16 @@ impl ExpertBank {
     /// Expert `e` of layer `row` as an MLP over views of slot `slot` (valid until the slot is
     /// reused by a later `ensure`).
     pub fn expert(&self, row: usize, e: usize, slot: usize, act: &str) -> Result<Mlp> {
-        let schema = self.schema.lock().clone().context("no banked MoE layer")?;
-        let globals = self.layers.lock()[row].globals[e];
+        let layer = self.layers.lock()[row].clone();
+        let (schema, globals) = (&layer.schema, layer.globals[e]);
         let side = self.side.lock();
         let s = side.as_ref().context("the expert slot cache is not allocated")?;
         let view = |c: usize| -> Result<Option<Tensor>> {
             match (&s.banks[c], &schema.comps[c]) {
-                (Some(b), Some(comp)) => Ok(Some(b.get(slot)?.reshape(comp.shape.as_slice())?)),
+                (Some(b), Some(comp)) => {
+                    let elems = comp.shape.iter().product::<usize>();
+                    Ok(Some(b.get(slot)?.narrow(0, 0, elems)?.reshape(comp.shape.as_slice())?))
+                }
                 _ => Ok(None),
             }
         };

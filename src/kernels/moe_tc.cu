@@ -183,7 +183,12 @@ __device__ __forceinline__ void mt_load_w_kq(const u8* w, int kind, int N, int K
         }
         const u8* b = w + n * rb + (long)blk * KQ_BLOCK(kind);
         float v[16];
-        if (kind == 3) {
+        if (kind >= 4) {
+            unsigned q[4];
+            const float f = iq_chunk(b, kind, 2 * sb + h, q);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) v[j] = f * iq_code(q, j);
+        } else if (kind == 3) {
             const float dd = kq_half(b + 2 * sb);
             const signed char* q = (const signed char*)(b + 16) + 32 * sb + 16 * h;
 #pragma unroll

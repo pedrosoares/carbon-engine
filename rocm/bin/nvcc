@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Copyright 2026 Carbonis Fundatus
+# SPDX-License-Identifier: Apache-2.0
+#
+# The nvcc calls candle-kernels' build script makes, on AMD's clang: --ptx writes a code object
+# as text (shim/codeobj.h); -c / --lib produce an empty library, because the kernels built that
+# way (candle's GGUF tensor-core kernels) are never used by carbon.
+set -euo pipefail
+root=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+arch=${CARBON_HIP_ARCH:-gfx1030}
+if [[ " $* " == *" --version "* ]]; then
+  printf 'nvcc: carbon HIP wrapper\n\n\nCuda compilation tools, release 13.0, V13.0.0\n'; exit 0
+fi
+mode=ptx outdir=. out= srcs=() flags=()
+while (($#)); do
+  case $1 in
+    --ptx) mode=ptx ;;
+    -c) mode=obj ;;
+    --lib) mode=lib ;;
+    -o) out=$2; shift ;;
+    --output-directory) outdir=$2; shift ;;
+    --default-stream|-Xcompiler|-ccbin) shift ;;
+    -D*|-I*|-std=*|-O*) flags+=("$1") ;;
+    *.cu|*.o) srcs+=("$1") ;;
+  esac
+  shift
+done
+case $mode in
+  obj) echo 'static int carbon_unused;' | cc -x c -fPIC -c -o "$out" - ;;
+  lib) rm -f "$out"; ar crs "$out" "${srcs[@]}" ;;
+  ptx)
+    for s in "${srcs[@]}"; do
+      stem=$(basename "${s%.cu}") tmp=$(mktemp -d)
+      # candle's own GGUF kernels: carbon has its own and never loads these
+      [[ $stem == quantized ]] && { echo > "$tmp/$stem.cu"; s=$tmp/$stem.cu; }
+      "${HIPCXX:-hipcc}" -x hip --offload-device-only --no-gpu-bundle-output --offload-arch="$arch" -O3 -std=c++17 \
+        -Wno-everything -D__CUDA_ARCH__=800 "${flags[@]}" -include "$root/include/carbon_hip.h" -I"$root/include" -I"$(dirname "$s")" \
+        -o "$tmp/out.co" "$s"
+      { printf '//CARBON-HIP-CODE-OBJECT\n'; base64 -w0 "$tmp/out.co"; } > "$outdir/$stem.ptx"
+      rm -rf "$tmp"
+    done ;;
+esac

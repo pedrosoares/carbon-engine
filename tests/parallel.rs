@@ -951,11 +951,17 @@ fn cuda_graphs_match_eager() {
         let captured: usize = stages.iter().map(|s| s.cuda_graphs).sum();
         if std::env::var("CARBON_TEST_DEVICE").as_deref() == Ok("cuda") {
             let why: Vec<_> = stages.iter().filter_map(|s| s.cuda_graphs_disabled.clone()).collect();
-            assert!(captured > 0, "{name}: no decode step was captured; graphs disabled: {why:?}");
+            assert!(captured > 0 || no_graphs(), "{name}: no decode step was captured; graphs disabled: {why:?}");
         } else {
             assert_eq!(captured, 0, "{name}");
         }
     }
+}
+
+/// `CARBON_TEST_NO_GRAPHS=1`: the device cannot capture graphs (the ROCm build); outputs are still
+/// compared, only the "something was captured" checks are skipped.
+fn no_graphs() -> bool {
+    std::env::var("CARBON_TEST_NO_GRAPHS").is_ok_and(|v| v == "1")
 }
 
 /// Prefill in 3-token chunks takes the multi-token decode path on CUDA (one decode row per
@@ -981,7 +987,7 @@ fn multi_token_steps_match_prefill() {
         assert_eq!(tokens(out), whole, "{arch} with cuda graphs");
         if std::env::var("CARBON_TEST_DEVICE").as_deref() == Ok("cuda") {
             let why: Vec<_> = stages.iter().filter_map(|s| s.cuda_graphs_disabled.clone()).collect();
-            assert!(stages.iter().any(|s| s.cuda_graphs > 0), "{arch}: nothing captured: {why:?}");
+            assert!(stages.iter().any(|s| s.cuda_graphs > 0) || no_graphs(), "{arch}: nothing captured: {why:?}");
         }
     }
 }
@@ -1510,6 +1516,96 @@ fn grouped_nvfp4_moe_matches_reference() {
         }
     }
     assert!(worst < 2e-2, "grouped moe differs from the reference by {worst}");
+}
+
+/// The grouped K-quant kernels (tensor-core or portable, whichever the device runs) against
+/// dequantized weights, per packed type, with runs shorter and longer than a tile.
+#[cfg(feature = "cuda")]
+#[test]
+fn grouped_kquant_moe_matches_reference() {
+    use candle_core::{DType, Device, Tensor};
+    use carbon_engine::gguf::{KKind, KQuant};
+    use carbon_engine::kernels::cuda::{kquant_dequant, moe_grouped, moe_grouped_supported, moe_tile, ExpertProj, MoeTable};
+    if std::env::var("CARBON_TEST_DEVICE").as_deref() != Ok("cuda") {
+        return;
+    }
+    let dev = Device::new_cuda(0).unwrap();
+    let (h, inter) = (512usize, 256usize);
+    let mut top = 0f32;
+    let mut seed = 7u64;
+    let mut rnd = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    for (gu, dn) in [(KKind::Q4K, KKind::Q6K), (KKind::Q5K, KKind::Q5K), (KKind::Q6K, KKind::Q8), (KKind::Q8, KKind::Q4K), (KKind::Iq3Xxs, KKind::Iq3S), (KKind::Iq3S, KKind::Iq4Xs), (KKind::Iq4Xs, KKind::Iq3Xxs)] {
+        // random codes and sub-scales; only the f16 block scales need sane values (~0.002)
+        let mut proj = |n: usize, k: usize, kind: KKind| {
+            let bb = kind.block_bytes();
+            let mut data: Vec<u8> = (0..n * k / 256 * bb).map(|_| rnd() as u8).collect();
+            for b in data.chunks_mut(bb) {
+                let at: &[usize] = match kind {
+                    KKind::Q4K | KKind::Q5K => &[0, 2],
+                    KKind::Q6K => &[208],
+                    KKind::Iq4Xs | KKind::Iq3Xxs | KKind::Iq3S => &[0],
+                    KKind::Q8 => &[0, 2, 4, 6, 8, 10, 12, 14],
+                };
+                for &o in at {
+                    b[o..o + 2].copy_from_slice(&half::f16::from_f32(0.001 + (rnd() % 100) as f32 * 2e-5).to_le_bytes());
+                }
+            }
+            KQuant { kind, data: Tensor::from_vec(data, (n, k / 256 * bb), &dev).unwrap(), rows: n, cols: k }
+        };
+        let qs: Vec<[KQuant; 3]> = (0..3).map(|_| [proj(inter, h, gu), proj(inter, h, gu), proj(h, inter, dn)]).collect();
+        let experts: Vec<Option<[ExpertProj; 3]>> = qs.iter().map(|e| Some(e.clone().map(ExpertProj::KQuant))).collect();
+        let table = MoeTable::build(&experts, &dev).unwrap();
+        assert!(moe_grouped_supported(&table, DType::BF16, &dev));
+        let runs = [(0usize, 70usize), (1, 130), (2, 10)];
+        let pairs: usize = runs.iter().map(|r| r.1).sum();
+        let mut x_rnd = 12345u64;
+        let xs: Vec<f32> = (0..pairs * h)
+            .map(|_| {
+                x_rnd = x_rnd.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((x_rnd >> 33) % 2001) as f32 / 1000.0 - 1.0
+            })
+            .collect();
+        let xs = Tensor::from_vec(xs, (pairs, h), &dev).unwrap().to_dtype(DType::BF16).unwrap();
+        let wts: Vec<f32> = (0..pairs).map(|p| (p % 17) as f32 / 16.0).collect();
+        let tile = moe_tile(&dev);
+        // the tensor-core kernels round the weights to bf16, the portable ones do not
+        let w_dtype = if tile == 64 { DType::BF16 } else { DType::F32 };
+        let (mut tiles, mut a) = (vec![], 0usize);
+        for &(e, n) in &runs {
+            for r0 in (a..a + n).step_by(tile) {
+                tiles.extend([e as u32, r0 as u32, tile.min(a + n - r0) as u32]);
+            }
+            a += n;
+        }
+        let nt = tiles.len() / 3;
+        let tiles = Tensor::from_vec(tiles, 3 * nt, &dev).unwrap();
+        let act = Tensor::zeros((pairs, inter), DType::BF16, &dev).unwrap();
+        let y = Tensor::zeros((pairs, h), DType::BF16, &dev).unwrap();
+        moe_grouped(&table, &xs, &Tensor::from_vec(wts.clone(), pairs, &dev).unwrap(), &tiles, nt, &act, &y).unwrap();
+        let cpu = |t: &Tensor| t.to_device(&Device::Cpu).unwrap().to_dtype(DType::F32).unwrap();
+        let got = cpu(&y);
+        let mut a = 0;
+        for &(e, n) in &runs {
+            let [g, u, d] = [0, 1, 2].map(|i| cpu(&kquant_dequant(&qs[e][i], w_dtype).unwrap()));
+            let x = cpu(&xs).narrow(0, a, n).unwrap();
+            let act = (candle_nn::ops::silu(&x.matmul(&g.t().unwrap()).unwrap()).unwrap() * x.matmul(&u.t().unwrap()).unwrap()).unwrap();
+            let act = act.to_dtype(DType::BF16).unwrap().to_dtype(DType::F32).unwrap();
+            let w = Tensor::from_vec(wts[a..a + n].to_vec(), (n, 1), &Device::Cpu).unwrap();
+            let want: Vec<Vec<f32>> = act.matmul(&d.t().unwrap()).unwrap().broadcast_mul(&w).unwrap().to_vec2().unwrap();
+            let got: Vec<Vec<f32>> = got.narrow(0, a, n).unwrap().to_vec2().unwrap();
+            for (p, (gr, wr)) in got.iter().zip(&want).enumerate() {
+                let scale = wr.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-3);
+                let worst = gr.iter().zip(wr).fold(0f32, |m, (x, y)| m.max((x - y).abs() / scale));
+                top = top.max(worst);
+                assert!(worst < 2e-2, "{gu:?}/{dn:?} expert {e} pair {p}: off by {worst}");
+            }
+            a += n;
+        }
+    }
+    println!("largest relative error {top}");
 }
 
 /// `cargo test --release --features cuda --test parallel grouped_moe_bench -- --ignored --nocapture`

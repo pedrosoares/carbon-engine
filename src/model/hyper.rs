@@ -13,7 +13,8 @@
 //! The tables are tens of GiB, so rows are gathered from the memory-mapped checkpoint on the
 //! host instead of being loaded.
 
-use super::layers::{load_linear, Placement};
+use std::sync::atomic::{AtomicBool, Ordering};
+use super::layers::{load_linear, Placement, QLinear};
 use crate::config::{ModelConfig, Qwen38Config};
 use crate::weights::{RowReader, WeightSource};
 use anyhow::{bail, Context, Result};
@@ -80,9 +81,9 @@ impl GroupedNorm {
 /// per-stream weights its output is added back with.
 pub struct GatedResidual {
     norm: GroupedNorm,
-    down: Linear,
-    up: Linear,
-    inject: Option<Linear>,
+    down: QLinear,
+    up: QLinear,
+    inject: Option<QLinear>,
     hc: usize,
     hidden: usize,
 }
@@ -90,22 +91,92 @@ pub struct GatedResidual {
 impl GatedResidual {
     pub fn load(src: &dyn WeightSource, prefix: &str, cfg: &ModelConfig, p: &Placement, inject: bool) -> Result<Self> {
         let q = cfg.qwen38.as_ref().context("qwen4_exp config")?;
+        let names = ["input_mix_weight_down", "input_mix_weight_up", "block_inject_weight"];
+        // Q8 weights stay packed for the fused kernels (half the bytes to keep and to read); other
+        // types become dense
+        let packed = Self::keeps_q8(p)
+            && names[..if inject { 3 } else { 2 }]
+                .iter()
+                .all(|n| src.kquant_bytes_per_weight(&format!("{prefix}.{n}.weight")) == Some(crate::gguf::KKind::Q8.bytes_per_weight()));
+        let load = |n: &str| -> Result<QLinear> {
+            let n = format!("{prefix}.{n}");
+            if packed {
+                QLinear::load(src, &n, true, p)
+            } else {
+                Ok(QLinear::Dense(load_linear(src, &n, p)?))
+            }
+        };
         Ok(Self {
             norm: GroupedNorm::load(src, &format!("{prefix}.hc_norm.weight"), cfg.hidden_size, cfg, p)?,
-            down: load_linear(src, &format!("{prefix}.input_mix_weight_down"), p)?,
-            up: load_linear(src, &format!("{prefix}.input_mix_weight_up"), p)?,
-            inject: if inject {
-                Some(load_linear(src, &format!("{prefix}.block_inject_weight"), p)?)
-            } else {
-                None
-            },
+            down: load(names[0])?,
+            up: load(names[1])?,
+            inject: if inject { Some(load(names[2])?) } else { None },
             hc: q.hc_count,
             hidden: cfg.hidden_size,
         })
     }
 
+    /// The fused kernels that read packed weights will run (one GPU, not switched off).
+    fn keeps_q8(p: &Placement) -> bool {
+        #[cfg(feature = "cuda")]
+        return p.world == 1 && crate::kernels::step::hc_read_enabled(&p.device) && crate::kernels::cuda::hc_fused_enabled();
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = p;
+            false
+        }
+    }
+
+    /// The weights for the fused decode read; `None` when it does not take this step.
+    #[cfg(feature = "cuda")]
+    fn fused_weights(&self, x: &Tensor) -> Result<Option<crate::kernels::step::HcWeights<'_>>> {
+        fn part(q: &QLinear, dtype: DType) -> Option<(&Tensor, bool, usize)> {
+            match q {
+                QLinear::Dense(l) if l.bias().is_none() && l.weight().dtype() == dtype => Some((l.weight(), false, l.weight().dim(0).ok()?)),
+                QLinear::KQuant(q) if q.kind == crate::gguf::KKind::Q8 => Some((&q.data, true, q.rows)),
+                _ => None,
+            }
+        }
+        let (t, c) = x.dims2()?;
+        let (Some((down, q8, rank)), Some((up, q8u, _))) = (part(&self.down, x.dtype()), part(&self.up, x.dtype())) else {
+            return Ok(None);
+        };
+        let inject = match &self.inject {
+            None => None,
+            Some(i) => match part(i, x.dtype()) {
+                Some((w, q, _)) if q == q8 => Some(w),
+                _ => return Ok(None),
+            },
+        };
+        if q8 != q8u || !fused(x) || !crate::kernels::step::hc_read_supported(t, c, self.hc, rank) || !crate::kernels::step::hc_read_enabled(x.device()) {
+            return Ok(None);
+        }
+        Ok(Some(crate::kernels::step::HcWeights { norm: &self.norm.weight, down, up, inject, q8, eps: self.norm.eps as f32 }))
+    }
+
+    /// `combine` of the previous block (`prev` = its output and injection weights), then `mix`:
+    /// (streams, block input, injection weights). Decode steps fuse the two.
+    pub fn read(&self, x: &Tensor, prev: Option<(Tensor, Tensor)>) -> Result<(Tensor, Tensor, Option<Tensor>)> {
+        #[cfg(feature = "cuda")]
+        if let Some(w) = self.fused_weights(x)? {
+            let o = crate::kernels::step::hc_read(x, prev.as_ref().map(|(y, i)| (y, i)), &w)?;
+            return Ok((o.x, o.mixed, o.inject));
+        }
+        let x = match &prev {
+            Some((y, inj)) => self.combine(x, y, inj)?,
+            None => x.clone(),
+        };
+        let (h, inj) = self.mix_parts(&x)?;
+        Ok((x, h, inj))
+    }
+
     /// `x: [T, hc*hidden]` -> (block input `[T, hidden]`, injection weights `[T, hc]`).
     pub fn mix(&self, x: &Tensor) -> Result<(Tensor, Option<Tensor>)> {
+        let (_, h, inj) = self.read(x, None)?;
+        Ok((h, inj))
+    }
+
+    fn mix_parts(&self, x: &Tensor) -> Result<(Tensor, Option<Tensor>)> {
         let t = x.dim(0)?;
         let hc = self.hc as f64;
         let n = self.norm.forward(x)?;
@@ -287,6 +358,9 @@ pub struct PleTable {
     rows_per_part: u64,
     cols: usize,
     scale: f32,
+    /// The disk is slow at random reads (measured by `PlePrefetch::warm`): rows are requested in
+    /// file order from one thread, 4-6x faster on a SATA SSD than in token order.
+    slow_disk: AtomicBool,
 }
 
 impl PleTable {
@@ -340,7 +414,20 @@ impl PleTable {
             rows_per_part: rows as u64,
             cols,
             scale,
+            slow_disk: AtomicBool::new(false),
         })
+    }
+
+    /// [`Self::prefetch`] in the order that suits the disk.
+    fn request(&self, ids: &[u64]) {
+        use rayon::prelude::*;
+        if self.slow_disk.load(Ordering::Relaxed) {
+            let mut ids = ids.to_vec();
+            ids.sort_unstable();
+            self.prefetch(&ids);
+        } else {
+            ids.par_chunks(1024).for_each(|c| self.prefetch(c));
+        }
     }
 
     /// Start reading the mapped rows `ids` from disk (returns before they arrive).
@@ -360,7 +447,7 @@ impl PleTable {
         // all reads requested up front: the disk serves them at queue depth (~5x faster on NVMe
         // than one fault per worker thread at a time)
         if ids.len() > 1 {
-            ids.par_chunks(1024).for_each(|c| self.prefetch(c));
+            self.request(ids);
         }
         let mut out = vec![0f32; ids.len() * self.cols];
         let row = |id: u64, dst: &mut [f32]| -> Result<()> {
@@ -401,11 +488,41 @@ pub struct PlePrefetch {
 }
 
 impl PlePrefetch {
+    /// Read up to `budget` bytes of the table into the page cache (blocks), the heads of the
+    /// longest n-grams first: those repeat least, so they gain least from being cached on use.
+    pub fn warm(&self, budget: usize) -> usize {
+        let t0 = std::time::Instant::now();
+        let mut done = 0;
+        for p in self.table.parts.iter().rev() {
+            if let Part::Mapped(m) = p {
+                done += m.warm(budget.saturating_sub(done));
+            }
+            if done >= budget {
+                break;
+            }
+        }
+        // below 1 GB/s sequential it is a SATA disk or worse (cached pages only read faster)
+        if done > 256 << 20 && (done as f64) < 1e9 * t0.elapsed().as_secs_f64() {
+            self.table.slow_disk.store(true, Ordering::Relaxed);
+        }
+        done
+    }
+
+    /// Whether rows are read from a slow disk.
+    pub fn slow_disk(&self) -> bool {
+        self.table.slow_disk.load(Ordering::Relaxed)
+    }
+
+    /// Bytes of the table that are mapped from disk.
+    pub fn mapped_bytes(&self) -> usize {
+        self.table.parts.iter().map(|p| if let Part::Mapped(m) = p { m.bytes() } else { 0 }).sum()
+    }
+
     /// Request the rows of `tokens` (following `prev`) from disk.
     pub fn run(&self, prev: &[u32], tokens: &[u32]) {
         let mut ids = Vec::with_capacity(tokens.len() * self.hasher.head_sizes.len());
         self.hasher.rows(prev, tokens, &mut ids);
-        self.table.prefetch(&ids);
+        self.table.request(&ids);
     }
 }
 

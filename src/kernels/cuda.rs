@@ -34,7 +34,7 @@ const ARCHS: [(u32, &str); 10] = [
 /// Each CUDA release drops old targets (CUDA 13 starts at compute_75), so this is probed at
 /// runtime with an empty kernel instead of hard-coded; `CARBON_NVRTC_ARCH=compute_XY` forces
 /// a choice.
-pub fn nvrtc_arch(min: u32) -> &'static str {
+pub(crate) fn nvrtc_arch(min: u32) -> &'static str {
     static CACHE: OnceLock<parking_lot::Mutex<std::collections::HashMap<u32, &'static str>>> =
         OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
@@ -99,7 +99,7 @@ fn ptx() -> CResult<&'static str> {
     .map_err(|e| candle_core::Error::Msg(format!("NVRTC failed to compile carbon kernels: {e}")))
 }
 
-fn suffix(d: DType) -> CResult<&'static str> {
+pub(crate) fn suffix(d: DType) -> CResult<&'static str> {
     Ok(match d {
         DType::F32 => "f32",
         DType::BF16 => "bf16",
@@ -534,7 +534,7 @@ pub fn kquant_gemv_exact(x: &Tensor, q: &crate::gguf::KQuant) -> CResult<Tensor>
 struct KqPrep;
 
 /// f32 words one row of prepared activations takes (`KQ_PREP_STRIDE` in quant.cu).
-fn kq_prep_stride(k: usize) -> usize {
+pub(crate) fn kq_prep_stride(k: usize) -> usize {
     k / 4 + k / 32 + k / 16
 }
 
@@ -714,7 +714,7 @@ pub fn kquant_expect_multi_token(on: bool) {
 /// with every row); without it dp4a is about 10% faster. A warp of the GEMM walks its 16 weight
 /// rows' columns serially, so small weights stay on dp4a either way.
 /// `CARBON_KQ_TC_ROWS=N` sets the smallest weight (rows) for the GEMM regardless of the mode.
-pub fn kquant_use_tc(_kind: crate::gguf::KKind, n: usize, _t: usize) -> bool {
+pub fn kquant_use_tc(kind: crate::gguf::KKind, n: usize, _t: usize) -> bool {
     static MIN: OnceLock<Option<usize>> = OnceLock::new();
     let forced = *MIN.get_or_init(|| std::env::var("CARBON_KQ_TC_ROWS").ok().and_then(|v| v.parse().ok()));
     let min = match forced {
@@ -722,12 +722,16 @@ pub fn kquant_use_tc(_kind: crate::gguf::KKind, n: usize, _t: usize) -> bool {
         None if KQ_MULTI_TOKEN.load(std::sync::atomic::Ordering::Relaxed) => 4096,
         None => return false,
     };
-    n >= min && kquant_tc_enabled()
+    // (kquant_tc.cu does not read the code book formats)
+    n >= min && !kind.is_iq() && kquant_tc_enabled()
 }
 
 /// Activations `x [T <= 8, cols]` quantized to 8 bits per 32 inputs, for [`kquant_gemv_prepared`].
 /// Projections that read the same input share one.
 pub fn kquant_prep(x: &Tensor) -> CResult<Tensor> {
+    if let Some(p) = super::step::prepared(x) {
+        return Ok(p);
+    }
     x.contiguous()?.apply_op1_no_bwd(&KqPrep)
 }
 
@@ -883,7 +887,7 @@ impl candle_core::CustomOp1 for KqMulti<'_> {
 pub fn kquant_gemv_multi(prep: &Tensor, ws: &[&crate::gguf::KQuant], dtype: DType) -> CResult<Vec<Tensor>> {
     let t = prep.dim(0)?;
     // one kernel for the group whatever the number of rows (see `kquant_use_tc`)
-    let tc = ws.iter().any(|q| kquant_use_tc(q.kind, q.rows, t));
+    let tc = ws.iter().any(|q| kquant_use_tc(q.kind, q.rows, t)) && !ws.iter().any(|q| q.kind.is_iq());
     let flat = prep.apply_op1_no_bwd(&KqMulti { weights: ws, dtype, tc })?;
     let mut out = Vec::with_capacity(ws.len());
     let mut before = 0;
@@ -1213,6 +1217,51 @@ impl CustomOp3 for PagedDecode {
             };
             return Ok((out, Shape::from((b, h, d))));
         }
+        // without tensor cores: positions in parallel chunks, as many as the pool can need
+        let nc = kl.shape().dims2()?.0.div_ceil(PC_POS).max(1);
+        if paged_decode_chunk_supported(h, kvh, d, dtype) && nc <= 4096 && b * h * nc * (d + 2) * 4 <= 256 << 20 {
+            let sfx = suffix(dtype)?;
+            let f_chunk = dev.get_or_load_custom_func(&format!("paged_decode_chunk_{sfx}"), "carbon_attn", attn_ptx()?)?;
+            let f_join = dev.get_or_load_custom_func(&format!("paged_decode_join_{sfx}"), "carbon_attn", attn_ptx()?)?;
+            let part = unsafe { dev.alloc::<f32>(b * h * nc * (d + 2))? };
+            let nc32 = nc as i32;
+            macro_rules! go_chunk {
+                ($ty:ty) => {{
+                    let (qv, kv, vv) = (view::<$ty>(q, ql)?, view::<$ty>(k, kl)?, view::<$ty>(v, vl)?);
+                    let out = unsafe { dev.alloc::<$ty>(b * h * d)? };
+                    let mut bld = f_chunk.builder();
+                    bld.arg(&qv);
+                    bld.arg(&kv);
+                    bld.arg(&vv);
+                    bld.arg(&slots);
+                    bld.arg(&starts);
+                    bld.arg(&part);
+                    bld.arg(&h32);
+                    bld.arg(&kvh32);
+                    bld.arg(&d32);
+                    bld.arg(&self.scale);
+                    bld.arg(&nc32);
+                    let cfg = LaunchConfig { grid_dim: (nc as u32, (b * kvh) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                    unsafe { bld.launch(cfg) }.w()?;
+                    let mut bld = f_join.builder();
+                    bld.arg(&part);
+                    bld.arg(&starts);
+                    bld.arg(&out);
+                    bld.arg(&h32);
+                    bld.arg(&d32);
+                    bld.arg(&nc32);
+                    let cfg = LaunchConfig { grid_dim: ((b * h) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 8 * nc as u32 };
+                    unsafe { bld.launch(cfg) }.w()?;
+                    CudaStorage::wrap_cuda_slice(out, dev.clone())
+                }};
+            }
+            let out = match dtype {
+                DType::BF16 => go_chunk!(bf16),
+                DType::F16 => go_chunk!(f16),
+                d => candle_core::bail!("paged decode: unsupported dtype {d:?}"),
+            };
+            return Ok((out, Shape::from((b, h, d))));
+        }
         let cfg = LaunchConfig {
             grid_dim: ((b * h) as u32, 1, 1),
             block_dim: (128, 1, 1),
@@ -1249,6 +1298,30 @@ impl CustomOp3 for PagedDecode {
         };
         Ok((out, Shape::from((b, h, d))))
     }
+}
+
+/// Whether prefill attention without tensor cores runs on `flash_prefill_wide` (attention.cu), which
+/// also takes QSA selections. `CARBON_ATTN_WIDE=0` keeps the plain kernel.
+pub fn prefill_wide_supported(dtype: DType, head_dim: usize) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    matches!(dtype, DType::BF16 | DType::F16)
+        && matches!(head_dim, 128 | 256)
+        && *ON.get_or_init(|| std::env::var("CARBON_ATTN_WIDE").map_or(true, |v| v != "0"))
+}
+
+/// Positions per block of `paged_decode_chunk` (attention.cu).
+const PC_POS: usize = 64;
+
+/// Whether decode attention runs in parallel chunks without tensor cores (`CARBON_ATTN_CHUNK=0`
+/// keeps the kernel with one block per head).
+fn paged_decode_chunk_supported(heads: usize, kv_heads: usize, head_dim: usize, dtype: DType) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let g = heads / kv_heads;
+    matches!(dtype, DType::BF16 | DType::F16)
+        && matches!(head_dim, 128 | 256)
+        && g.is_multiple_of(2)
+        && (2..=16).contains(&g)
+        && *ON.get_or_init(|| std::env::var("CARBON_ATTN_CHUNK").map_or(true, |v| v != "0"))
 }
 
 /// Positions per chunk (a block) and query heads per KV head of the chunked decode kernel
@@ -1432,7 +1505,7 @@ pub fn kv_packed_write(x: &Tensor, pool: &Tensor, scatter_idx: &Tensor, kv_heads
 
 // ---- MoE decode: device routing + grouped expert GEMVs over raw weight pointers (moe.cu) ----
 
-fn moe_ptx() -> CResult<&'static str> {
+pub(crate) fn moe_ptx() -> CResult<&'static str> {
     static PTX: OnceLock<Result<String, String>> = OnceLock::new();
     PTX.get_or_init(|| {
         let opts = CompileOptions {
@@ -1520,18 +1593,36 @@ impl ExpertProj {
 pub struct MoeTable {
     fname: &'static str,
     dense_dtype: Option<DType>,
-    tab: Tensor,
+    pub(crate) tab: Tensor,
     glob: Tensor,
     geo_gu: [i32; 3],
     geo_dn: [i32; 3],
-    hidden: usize,
-    inter: usize,
-    num_experts: usize,
+    pub(crate) hidden: usize,
+    pub(crate) inter: usize,
+    pub(crate) num_experts: usize,
+    /// `moe_router`'s block counters, zero between launches.
+    counters: OnceLock<Tensor>,
     /// Tensors the table points into that the caller does not own (f32 copies of FP8 scales).
     _keep: Vec<Tensor>,
 }
 
 impl MoeTable {
+    /// The packed types of K-quant experts: (gate and up, down).
+    pub(crate) fn kquant_kinds(&self) -> Option<[i32; 2]> {
+        (self.fname == "kq").then_some([self.geo_gu[0], self.geo_dn[0]])
+    }
+
+    pub(crate) fn route_counters(&self, device: &candle_core::Device, tokens: usize) -> CResult<Tensor> {
+        const MAX: usize = 64;
+        if tokens > MAX {
+            candle_core::bail!("moe router: {tokens} tokens in one step");
+        }
+        if self.counters.get().is_none() {
+            let _ = self.counters.set(Tensor::zeros(MAX, DType::U32, device)?);
+        }
+        Ok(self.counters.get().expect("just set").clone())
+    }
+
     /// (hidden, intermediate) of the experts.
     pub fn dims(&self) -> (usize, usize) {
         (self.hidden, self.inter)
@@ -1629,6 +1720,7 @@ impl MoeTable {
             hidden,
             inter,
             num_experts: n,
+            counters: OnceLock::new(),
             _keep: keep,
         })
     }
@@ -1688,6 +1780,7 @@ impl MoeTable {
             hidden,
             inter,
             num_experts: n,
+            counters: OnceLock::new(),
             _keep: vec![],
         })
     }
@@ -2050,7 +2143,7 @@ pub struct SlotState<'a> {
 struct SlotEnsure<'a> {
     state: &'a SlotState<'a>,
     table: &'a MoeTable,
-    /// u64 (as i64) `[18]`: src[6], dst[6], bytes[6].
+    /// u64 (as i64) `[24]`: src[6], dst[6], bytes[6], slot stride[6].
     desc: &'a Tensor,
     row: usize,
     pairs: usize,
@@ -2292,11 +2385,21 @@ fn moe_tc_ptx() -> CResult<&'static str> {
     .map_err(|e| candle_core::Error::Msg(format!("NVRTC failed to compile carbon grouped moe: {e}")))
 }
 
-/// Pairs per tile of [`moe_grouped`] (MT_M in moe_tc.cu).
-pub const MOE_TILE: usize = 64;
+pub(crate) fn has_tensor_cores(d: &candle_core::CudaDevice) -> bool {
+    d.cuda_stream().context().compute_capability().is_ok_and(|(major, _)| major >= 8)
+}
 
-/// Whether prefill MoE over `table`'s experts runs as grouped tensor-core GEMMs: NVFP4 experts,
-/// bf16 activations, dims multiples of 32, compute capability 8.0+, `CARBON_MOE_TC` not `0`.
+/// Most pairs per tile of [`moe_grouped`] on `dev`: MT_M in moe_tc.cu, GKP_T in moe.cu.
+pub fn moe_tile(dev: &candle_core::Device) -> usize {
+    match dev {
+        candle_core::Device::Cuda(d) if !has_tensor_cores(d) => 8,
+        _ => 64,
+    }
+}
+
+/// Whether prefill MoE over `table`'s experts runs as grouped GEMMs: NVFP4 (dims multiples of 32)
+/// or K-quant experts, bf16 activations, `CARBON_MOE_TC` not `0`. Without tensor cores (compute
+/// capability below 8.0) only K-quants, in moe.cu's portable kernels.
 pub fn moe_grouped_supported(table: &MoeTable, dtype: DType, dev: &candle_core::Device) -> bool {
     static ENV: OnceLock<bool> = OnceLock::new();
     let on = *ENV.get_or_init(|| std::env::var("CARBON_MOE_TC").map_or(true, |v| v != "0"));
@@ -2309,11 +2412,34 @@ pub fn moe_grouped_supported(table: &MoeTable, dtype: DType, dev: &candle_core::
     };
     on && fmt_ok
         && dtype == DType::BF16
-        && d.cuda_stream().context().compute_capability().is_ok_and(|(major, _)| major >= 8)
+        // (the portable kernels hold 8 bf16 inputs in shared memory: 48 KiB)
+        && (has_tensor_cores(d) || (table.fname == "kq" && table.hidden.max(table.inter) <= 3072))
+}
+
+/// Whether the grouped kernels take 8-bit activations (moe_step.cu): K-quants without tensor cores,
+/// unless `CARBON_MOE_STEP=0` or exact K-quant arithmetic is asked for.
+fn moe_grouped_i8(table: &MoeTable, dev: &candle_core::CudaDevice) -> bool {
+    table.fname == "kq" && !has_tensor_cores(dev) && !kquant_exact() && super::step::moe_step_enabled(&candle_core::Device::Cuda(dev.clone()))
+}
+
+/// The inputs of [`moe_grouped`] for the expert-sorted pairs of tokens `tokens`: the pairs'
+/// activations and room for the experts' inner ones, in the form its kernels read.
+pub fn moe_grouped_inputs(table: &MoeTable, x: &Tensor, tokens: Vec<u32>) -> CResult<(Tensor, Tensor)> {
+    let (dev, pairs) = (x.device(), tokens.len());
+    let idx = Tensor::from_vec(tokens, pairs, dev)?;
+    let candle_core::Device::Cuda(d) = dev else { candle_core::bail!("moe grouped: not on CUDA") };
+    if moe_grouped_i8(table, d) {
+        let (t, stride) = (x.dim(0)?, kq_prep_stride(table.hidden));
+        let prep = kquant_prep(x)?.flatten_all()?.narrow(0, 0, t * stride)?.reshape((t, stride))?;
+        let act = unsafe { Tensor::empty((pairs, kq_prep_stride(table.inter)), DType::F32, dev)? };
+        return Ok((prep.index_select(&idx, 0)?.contiguous()?, act));
+    }
+    Ok((x.index_select(&idx, 0)?.contiguous()?, Tensor::zeros((pairs, table.inter), DType::BF16, dev)?))
 }
 
 /// Grouped prefill MoE for the `ntiles` tiles of `tiles` (u32 `[n, 3]`: expert, first pair,
-/// pairs): `act [P, I]` = silu(gate) * up of the expert-sorted pairs `xs [P, H]`, then
+/// pairs): `act [P, I]` = silu(gate) * up of the expert-sorted pairs `xs [P, H]` (both from
+/// [`moe_grouped_inputs`]), then
 /// `y [P, H]` = `wts[p]` * down(act). Writes the tiles' rows of `act` and `y` in place, on the
 /// device's stream.
 pub fn moe_grouped(
@@ -2337,7 +2463,32 @@ pub fn moe_grouped(
     let (px, pw, pt, pa, py) = (raw_ptr(xs)?, raw_ptr(wts)?, raw_ptr(tiles)?, raw_ptr(act)?, raw_ptr(y)?);
     if table.fname == "kq" {
         let (kgu, kdn) = (table.geo_gu[0], table.geo_dn[0]);
-        let f = dev.get_or_load_custom_func("moe_grouped_gate_up_kq_bf16", "carbon_moe_tc", moe_tc_ptx()?)?;
+        // moe.cu's kernels: KQV_ROWS rows per block, 256 threads, GKP_T inputs in shared memory
+        let tc = has_tensor_cores(dev);
+        // prepared activations: the 8-bit kernels
+        let i8 = xs.dtype() == DType::F32;
+        let load = |up: bool| {
+            Ok::<_, candle_core::Error>(match (tc, up) {
+                _ if i8 => {
+                    let name = if up { "moe_grouped_gate_up_kqi" } else { "moe_grouped_down_kqi_bf16" };
+                    dev.get_or_load_custom_func(name, "carbon_moe_step", super::step::moe_step_ptx()?)?
+                }
+                (true, true) => dev.get_or_load_custom_func("moe_grouped_gate_up_kq_bf16", "carbon_moe_tc", moe_tc_ptx()?)?,
+                (true, false) => dev.get_or_load_custom_func("moe_grouped_down_kq_bf16", "carbon_moe_tc", moe_tc_ptx()?)?,
+                (false, true) => dev.get_or_load_custom_func("moe_grouped_gate_up_kqp_bf16", "carbon_moe", moe_ptx()?)?,
+                (false, false) => dev.get_or_load_custom_func("moe_grouped_down_kqp_bf16", "carbon_moe", moe_ptx()?)?,
+            })
+        };
+        let cfg = |rows: usize, cols: usize| LaunchConfig {
+            grid_dim: (ntiles as u32, (rows as u32).div_ceil(if tc { 64 } else if i8 && rows == table.inter && cols == table.hidden { 32 } else { 16 }), 1),
+            block_dim: (if tc { 128 } else { 256 }, 1, 1),
+            shared_mem_bytes: match (i8, tc) {
+                (true, _) => (8 * kq_prep_stride(cols) * 4) as u32,
+                (_, true) => 0,
+                _ => (8 * cols * 2) as u32,
+            },
+        };
+        let f = load(true)?;
         let mut b = stream.launch_builder(&f);
         b.arg(&tab);
         b.arg(&px);
@@ -2346,13 +2497,8 @@ pub fn moe_grouped(
         b.arg(&i);
         b.arg(&h);
         b.arg(&kgu);
-        let cfg = LaunchConfig {
-            grid_dim: (ntiles as u32, (table.inter as u32).div_ceil(64), 1),
-            block_dim: (128, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        unsafe { b.launch(cfg) }.w()?;
-        let f = dev.get_or_load_custom_func("moe_grouped_down_kq_bf16", "carbon_moe_tc", moe_tc_ptx()?)?;
+        unsafe { b.launch(cfg(table.inter, table.hidden)) }.w()?;
+        let f = load(false)?;
         let mut b = stream.launch_builder(&f);
         b.arg(&tab);
         b.arg(&pa);
@@ -2362,12 +2508,7 @@ pub fn moe_grouped(
         b.arg(&i);
         b.arg(&h);
         b.arg(&kdn);
-        let cfg = LaunchConfig {
-            grid_dim: (ntiles as u32, (table.hidden as u32).div_ceil(64), 1),
-            block_dim: (128, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        unsafe { b.launch(cfg) }.w()?;
+        unsafe { b.launch(cfg(table.hidden, table.inter)) }.w()?;
         return Ok(());
     }
     let f = dev.get_or_load_custom_func("moe_grouped_gate_up_bf16", "carbon_moe_tc", moe_tc_ptx()?)?;
@@ -2942,13 +3083,15 @@ impl CustomOp3 for FlashPrefill<'_> {
         let n_tiles = tiles.len() / 2;
         let dev = q.device().clone();
         let tc = prefill_on_tensor_cores(&dev, dtype, d);
-        // QSA selection bits: the tensor-core kernels only
+        // without tensor cores, 16-bit types: flash_prefill_wide
+        let wide = !tc && prefill_wide_supported(dtype, d);
+        // QSA selection bits: not in the plain kernel
         let (qbits, qw, qr) = match self.qsa {
             None => (0u64, 0i32, 1i32),
             Some((bits, r)) => {
                 let (rows, w) = bits.dims2()?;
-                if !tc || rows != t || bits.dtype() != DType::U32 || r == 0 {
-                    candle_core::bail!("flash prefill: QSA bits need the tensor-core kernel and [T, W] u32");
+                if !(tc || wide) || rows != t || bits.dtype() != DType::U32 || r == 0 {
+                    candle_core::bail!("flash prefill: QSA bits need 16-bit types, head dim 128 or 256, and [T, W] u32");
                 }
                 (raw_ptr(bits)?, w as i32, r as i32)
             }
@@ -2967,7 +3110,7 @@ impl CustomOp3 for FlashPrefill<'_> {
             (f, n_tiles * h)
         } else {
             let f = dev.get_or_load_custom_func(
-                &format!("flash_prefill_{}", suffix(dtype)?),
+                &format!("flash_prefill_{}{}", if wide { "wide_" } else { "" }, suffix(dtype)?),
                 "carbon_attn",
                 attn_ptx()?,
             )?;
@@ -3022,7 +3165,7 @@ impl CustomOp3 for FlashPrefill<'_> {
                     b.arg(&d32); // the tensor-core kernels are compiled per head dim
                 }
                 b.arg(&self.scale);
-                if tc {
+                if tc || wide {
                     b.arg(&qbits);
                     b.arg(&qw);
                     b.arg(&qr);
@@ -3671,7 +3814,7 @@ pub fn qsa_select(q: &Tensor, t: &QsaTables<'_>) -> CResult<(Tensor, Tensor)> {
 
 // ---- hyper-connections (hyper.cu) ----
 
-fn hc_ptx() -> CResult<&'static str> {
+pub(crate) fn hc_ptx() -> CResult<&'static str> {
     static PTX: OnceLock<Result<String, String>> = OnceLock::new();
     PTX.get_or_init(|| {
         let opts = CompileOptions {
