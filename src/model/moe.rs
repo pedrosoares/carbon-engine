@@ -680,6 +680,34 @@ impl MoeBlock {
         })
     }
 
+    /// K-quant experts: the whole block, shared expert included, in three launches besides the
+    /// slot cache's (`kernels::step`). `None` when those kernels do not take it.
+    #[cfg(feature = "cuda")]
+    fn step(&self, x: &Tensor) -> Result<Option<Tensor>> {
+        use crate::kernels::step as st;
+        let (table, bank) = match (&self.experts, &self.kernel_table) {
+            (Experts::Banked { bank, row, table }, _) => (table, Some((bank, *row, table))),
+            (_, Some(table)) => (table, None),
+            _ => return Ok(None),
+        };
+        let shared = match &self.shared {
+            None => None,
+            Some((mlp, g)) => match (mlp.kquant_projections(), g.bias()) {
+                (Some(proj), None) => Some(st::SharedExpert { proj, gate: g.weight() }),
+                _ => return Ok(None),
+            },
+        };
+        if self.gate.bias().is_some() || !st::moe_step_supported(table, shared.as_ref(), self.gate.weight(), x.dtype(), self.top_k) {
+            return Ok(None);
+        }
+        let s = st::MoeStep::route(table, shared, self.gate.weight(), x, self.top_k, self.norm_topk)?;
+        if let Some((bank, row, table)) = bank {
+            let pairs = x.dim(0)? * self.top_k;
+            bank.ensure(row, table, &s.route.narrow(0, 0, 2 * pairs)?, pairs)?;
+        }
+        Ok(Some(s.compute()?))
+    }
+
     /// Routing and routed experts in three GPU launches, no host round trip.
     #[cfg(feature = "cuda")]
     fn forward_fused(&self, x: &Tensor) -> Option<Tensor> {
@@ -688,6 +716,9 @@ impl MoeBlock {
             return None;
         }
         let run = || -> Result<Tensor> {
+            if let Some(y) = self.step(x)? {
+                return Ok(y);
+            }
             let logits = self.gate.forward(x)?;
             let y = match (&self.experts, &self.kernel_table) {
                 (Experts::Banked { bank, row, table }, _) => {
@@ -926,9 +957,8 @@ impl MoeBlock {
             }
             a = b;
         }
-        let xs = x.index_select(&Tensor::from_vec(tokens, pairs, dev)?, 0)?.contiguous()?;
-        let (h, inter) = table.dims();
-        let act = Tensor::zeros((pairs, inter), DType::BF16, dev)?;
+        let (h, _) = table.dims();
+        let (xs, act) = k::moe_grouped_inputs(table, x, tokens)?;
         let ys = Tensor::zeros((pairs, h), DType::BF16, dev)?;
         let wts = Tensor::from_vec(weights, pairs, dev)?;
         let n = tl.len() / 3;
@@ -978,7 +1008,6 @@ impl MoeBlock {
         let tokens: Vec<u32> = order.iter().map(|&p| p / kk as u32).collect();
         let weights: Vec<f32> = order.iter().map(|&p| f32::from_bits(rt[pairs + p as usize])).collect();
         let dev = &self.device;
-        let xs = x.index_select(&Tensor::from_vec(tokens, pairs, dev)?, 0)?;
         // runs of expert-sorted pairs: (expert, start, end)
         let mut runs = Vec::new();
         let mut a = 0;
@@ -1002,11 +1031,18 @@ impl MoeBlock {
         if let Some(&(e, _, _)) = runs.iter().find(|&&(e, _, _)| slots[e] < 0) {
             anyhow::bail!("layer {}: expert {e} found no cache slot", self.layer);
         }
+        let mut counts = vec![0u32; self.num_experts];
+        for &(e, a, b) in &runs {
+            counts[e] = (b - a) as u32;
+        }
+        if crate::kernels::step::moe_retain_enabled(dev) {
+            bank.retain(&slots, &counts)?;
+        }
         // resident experts first, then each copy batch once it has landed
         let ys = if k::moe_grouped_supported(table, x.dtype(), dev) {
-            // grouped tensor-core GEMMs: two launches per batch of experts
-            let (h, inter) = table.dims();
-            let act = Tensor::zeros((pairs, inter), DType::BF16, dev)?;
+            // grouped GEMMs: two launches per batch of experts
+            let (h, _) = table.dims();
+            let (xs, act) = k::moe_grouped_inputs(table, x, tokens)?;
             let ys = Tensor::zeros((pairs, h), DType::BF16, dev)?;
             let wts = Tensor::from_vec(weights, pairs, dev)?;
             let launch = |pick: &mut dyn Iterator<Item = usize>| -> Result<()> {
@@ -1031,6 +1067,7 @@ impl MoeBlock {
             }
             ys
         } else {
+            let xs = x.index_select(&Tensor::from_vec(tokens, pairs, dev)?, 0)?;
             let mut outs: Vec<Option<Tensor>> = vec![None; runs.len()];
             let compute = |i: usize, outs: &mut Vec<Option<Tensor>>| -> Result<()> {
                 let (e, a, b) = runs[i];

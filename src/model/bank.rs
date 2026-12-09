@@ -373,6 +373,20 @@ impl ExpertBank {
         self.run(row, table, route, pairs, Step::Assign)
     }
 
+    /// After a prefill chunk of layer `row`: a chunk routes to most of a layer's experts, so under
+    /// plain LRU every layer evicts the others' and a decode step then starts with a cold cache.
+    /// The layer's share of the slots goes to the experts most tokens chose (`counts`, per expert);
+    /// the rest are the next layer's victims.
+    pub fn retain(&self, slots: &[i32], counts: &[u32]) -> Result<()> {
+        let side = self.side.lock();
+        let s = side.as_ref().context("the expert slot cache is not allocated")?;
+        let mut used: Vec<usize> = (0..slots.len()).filter(|&e| slots[e] >= 0 && counts[e] > 0).collect();
+        used.sort_by_key(|&e| (std::cmp::Reverse(counts[e]), e));
+        let quota = s.slots.saturating_sub(slots.len()) / s.descs.len().max(1);
+        let list: Vec<(u32, bool)> = used.iter().enumerate().map(|(i, &e)| (slots[e] as u32, i < quota)).collect();
+        Ok(crate::kernels::step::moe_slot_retain(&list, &s.usage, &s.step)?)
+    }
+
     /// Copy the misses the last `assign` queued.
     pub fn copy_queued(&self, row: usize, table: &MoeTable, route: &Tensor, pairs: usize) -> Result<()> {
         self.run(row, table, route, pairs, Step::Copy)

@@ -18,6 +18,8 @@ use crate::weights::E2M1;
 pub mod cuda;
 #[cfg(feature = "cuda")]
 pub mod inkling;
+#[cfg(feature = "cuda")]
+pub mod step;
 
 /// Largest batch the fused kernels handle; bigger batches dequantize once and use the GEMM.
 pub const MAX_FUSED_ROWS: usize = 16;

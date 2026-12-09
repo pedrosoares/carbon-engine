@@ -484,7 +484,8 @@ __device__ void kq_gemv(const u8* data, const typename D::T* x, typename D::T* y
 #define KQ_PREP_STRIDE(k) ((k) / 4 + (k) / 32 + (k) / 16)
 
 #if defined(CARBON_HIP)  // rocm/include/carbon_hip.h
-__device__ __forceinline__ int kq_dp4a(unsigned w, int x, int acc) { return carbon_usdot4(w, x, acc); }
+// (the codes are at most 63, so the signed product RDNA2 has in hardware gives the same result)
+__device__ __forceinline__ int kq_dp4a(unsigned w, int x, int acc) { return carbon_sdot4((int)w, x, acc); }
 __device__ __forceinline__ int kq_dp4a_s(unsigned w, int x, int acc) { return carbon_sdot4((int)w, x, acc); }
 #elif !defined(CARBON_HOST_TEST)
 __device__ __forceinline__ int kq_dp4a(unsigned w, int x, int acc) {

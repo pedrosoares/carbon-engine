@@ -371,6 +371,8 @@ API CUresult cuModuleUnload(hipModule_t m) { if (g_exiting) return 0; return RC(
 static bool trace_kernels() { static const char* t = getenv("CARBON_HIP_TRACE"); static bool k = t && !strcmp(t, "kernels"); return k; }
 // CARBON_HIP_TRACE=profile: wait for every kernel and print the time per kernel, every 10 s
 static bool profiling() { static const char* t = getenv("CARBON_HIP_TRACE"); static bool k = t && !strcmp(t, "profile"); return k; }
+// CARBON_HIP_TRACE=count: launches and the host time inside them, every 10 s, without slowing the run
+static bool counting() { static const char* t = getenv("CARBON_HIP_TRACE"); static bool k = t && !strcmp(t, "count"); return k; }
 static std::mutex g_names_mu;
 static std::map<hipFunction_t, std::string> g_names;
 API CUresult cuModuleGetFunction(hipFunction_t* f, hipModule_t m, const char* name) {
@@ -406,12 +408,28 @@ API CUresult cuLaunchKernel(hipFunction_t f, unsigned gx, unsigned gy, unsigned 
             for (auto& k : sum) { v.push_back({k.second.first, k.first}); all += k.second.first; }
             std::sort(v.rbegin(), v.rend());
             fprintf(stderr, "[carbon-hip] profile: %.0f ms in kernels of %.0f ms\n", all, wall);
-            for (size_t i = 0; i < v.size() && i < 14; ++i)
+            for (size_t i = 0; i < v.size() && i < 40; ++i)
                 fprintf(stderr, "[carbon-hip]   %8.1f ms %6ld x %s\n", v[i].first, sum[v[i].second].second, v[i].second.c_str());
             sum.clear();
             last = t1;
         }
         return rc(e, "profiled launch");
+    }
+    if (counting()) {
+        typedef std::chrono::steady_clock C;
+        static std::atomic<long> n{0}, ns{0};
+        static C::time_point last = C::now();
+        C::time_point t0 = C::now();
+        hipError_t e = hipModuleLaunchKernel(f, gx, gy, gz, bx, by, bz, shared, s, params, extra);
+        C::time_point t1 = C::now();
+        ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+        ++n;
+        if (t1 - last > std::chrono::seconds(10)) {
+            fprintf(stderr, "[carbon-hip] %ld launches, %.0f ms in them of %.0f ms\n", n.exchange(0), ns.exchange(0) / 1e6,
+                    std::chrono::duration<double, std::milli>(t1 - last).count());
+            last = t1;
+        }
+        return rc(e, "launch");
     }
     if (trace_kernels()) {
         std::string n;

@@ -817,6 +817,9 @@ impl LayerStack {
                 Ok(m)
             }
         };
+        // hyper-connections: the last block's output and injection weights, added to the streams by
+        // the next read
+        let mut pending: Option<(Tensor, Tensor)> = None;
         for layer in &self.layers {
             match &layer.residual {
                 Residual::Plain { input_ln, post_ln } => {
@@ -826,14 +829,22 @@ impl LayerStack {
                 Residual::Hyper { attn, mlp, ple } => {
                     if let Some(pi) = ple {
                         let (p, i) = &**pi;
+                        if let Some((y, inj)) = pending.take() {
+                            x = attn.combine(&x, &y, &inj)?;
+                        }
                         x = p.forward(&x, &b.ple_emb[*i], b, &c.ple[*i])?;
                     }
-                    let (h, inj) = attn.mix(&x)?;
-                    x = attn.combine(&x, &mixer(layer, &h)?, &inj.expect("injection"))?;
-                    let (h, inj) = mlp.mix(&x)?;
-                    x = mlp.combine(&x, &ffn(layer, &h)?, &inj.expect("injection"))?;
+                    for (hc, attention) in [(attn, true), (mlp, false)] {
+                        let (streams, h, inj) = hc.read(&x, pending.take())?;
+                        x = streams;
+                        let y = if attention { mixer(layer, &h)? } else { ffn(layer, &h)? };
+                        pending = Some((y, inj.expect("injection")));
+                    }
                 }
             }
+        }
+        if let (Some((y, inj)), Some(Residual::Hyper { mlp, .. })) = (pending, self.layers.last().map(|l| &l.residual)) {
+            x = mlp.combine(&x, &y, &inj)?;
         }
         Ok(x)
     }

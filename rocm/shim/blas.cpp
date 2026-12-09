@@ -112,6 +112,22 @@ WIDE(wide_bf16, BF16)
 DEF(thin_f32, F32)
 DEF(thin_f16, F16)
 DEF(thin_bf16, BF16)
+// n values (and up to 7 past them: the caller pads) times s, 8 at a time
+extern "C" __global__ void bf16_to_f16(const uint4* x, uint4* y, long n, float s) {
+    const long step = (long)gridDim.x * blockDim.x;
+    for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < (n + 7) / 8; i += step) {
+        const uint4 v = x[i];
+        const unsigned w[4] = {v.x, v.y, v.z, v.w};
+        unsigned o[4];
+        for (int j = 0; j < 4; ++j)
+            o[j] = (unsigned)F16::st(BF16::ld((u16)(w[j] & 0xffff)) * s) | ((unsigned)F16::st(BF16::ld((u16)(w[j] >> 16)) * s) << 16);
+        y[i] = make_uint4(o[0], o[1], o[2], o[3]);
+    }
+}
+extern "C" __global__ void f16_to_bf16(const u16* x, u16* y, long n, float s) {
+    const long step = (long)gridDim.x * blockDim.x;
+    for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += step) y[i] = BF16::st(F16::ld(x[i]) * s);
+}
 )SRC";
 
 extern "C" {  // the other shims
@@ -122,10 +138,12 @@ int nvrtcGetPTX(void*, char*);
 int nvrtcDestroyProgram(void**);
 int cuModuleLoadData(hipModule_t*, const void*);
 int cuModuleGetFunction(hipFunction_t*, hipModule_t, const char*);
+int cuMemAllocAsync(void**, size_t, hipStream_t);
+int cuMemFreeAsync(void*, hipStream_t);
 int cuLaunchKernel(hipFunction_t, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, hipStream_t, void**, void**);
 }
-struct Thin { bool tried = false; hipFunction_t f[6] = {}; };
-static hipFunction_t thin_kernel(int type, bool wide) {
+struct Thin { bool tried = false; hipFunction_t f[8] = {}; };
+static hipFunction_t shim_kernel(int which) {
     static std::mutex mu;
     static Thin dev[64];
     int d = 0;
@@ -142,14 +160,44 @@ static hipFunction_t thin_kernel(int type, bool wide) {
             std::vector<char> ptx(n);
             nvrtcGetPTX(p, ptx.data());
             if (cuModuleLoadData(&m, ptx.data()) == 0) {
-                const char* names[6] = {"thin_f32", "thin_f16", "thin_bf16", "wide_f32", "wide_f16", "wide_bf16"};
-                for (int i = 0; i < 6; ++i)
+                const char* names[8] = {"thin_f32", "thin_f16", "thin_bf16", "wide_f32", "wide_f16", "wide_bf16", "bf16_to_f16", "f16_to_bf16"};
+                for (int i = 0; i < 8; ++i)
                     if (cuModuleGetFunction(&t.f[i], m, names[i]) != 0) t.f[i] = nullptr;
             }
         } else fprintf(stderr, "[carbon-hip] the thin GEMM kernel did not compile: using rocBLAS\n");
         if (p) nvrtcDestroyProgram(&p);
     }
-    return t.f[(type == 0 ? 0 : type == 2 ? 1 : 2) + (wide ? 3 : 0)];
+    return t.f[which];
+}
+static hipFunction_t thin_kernel(int type, bool wide) { return shim_kernel((type == 0 ? 0 : type == 2 ? 1 : 2) + (wide ? 3 : 0)); }
+
+// rocBLAS multiplies bf16 matrices at a fifth of the f16 speed on RDNA2, which has no bf16
+// instructions. Large products convert to f16 and keep f32 sums, which measured the same error as
+// bf16's own rounding. `b` (the activations) is scaled by 1/64, an exact step, so that values up to
+// 4 million fit f16; the output is scaled back. -1: not handled here. CARBON_HIP_F16_GEMM=0 turns it off.
+static int f16_gemm(rocblas_handle h, int ta, int tb, int m, int n, int k, float alpha, const void* a, const void* b, void* c) {
+    const hipFunction_t in = shim_kernel(6), out = shim_kernel(7);
+    hipStream_t q;
+    if (!in || !out || rocblas_get_stream(h, &q) != rocblas_status_success) return -1;
+    const size_t na = (size_t)m * k, nb = (size_t)n * k, nc = (size_t)m * n;
+    const auto up = [](size_t v) { return (v * 2 + 255) & ~(size_t)255; };
+    char* t = nullptr;
+    if (cuMemAllocAsync((void**)&t, up(na) + up(nb) + up(nc), q) != 0) return -1;
+    void *fa = t, *fb = t + up(na), *fc = t + up(na) + up(nb);
+    const auto conv = [&](hipFunction_t f, const void* x, void* y, size_t cnt, float s) {
+        long cl = (long)cnt;
+        void* args[] = {&x, &y, &cl, &s};
+        return cuLaunchKernel(f, 1024, 1, 1, 256, 1, 1, 0, q, args, nullptr);
+    };
+    const float one = 1.0f, zero = 0.0f;
+    const rocblas_datatype F = rocblas_datatype_f16_r;
+    int r = conv(in, a, fa, na, 1.0f) || conv(in, b, fb, nb, 1.0f / 64) ? 14 : 0;
+    if (!r)
+        r = rc(rocblas_gemm_ex(h, op(ta), op(tb), m, n, k, &one, fa, F, ta ? k : m, fb, F, tb ? n : k, &zero, fc, F, m, fc, F, m,
+                               rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0), "rocblas_gemm_ex (f16)");
+    if (!r && conv(out, fc, c, nc, 64.0f * alpha)) r = 14;
+    cuMemFreeAsync(t, q);
+    return r ? -1 : 0;
 }
 
 API int cublasCreate_v2(rocblas_handle* h) {
@@ -204,6 +252,13 @@ API int cublasGemmStridedBatchedEx(rocblas_handle h, int ta, int tb, int m, int 
                           : cuLaunchKernel(f, (unsigned)m * (unsigned)n, batch, 1, nt, 1, 1, 0, q, targs, nullptr)) ? 14 : 0;
         }
     }
+    static const bool no_f16 = getenv("CARBON_HIP_F16_GEMM") && !strcmp(getenv("CARBON_HIP_F16_GEMM"), "0");
+    // (the conversion reads 16 bytes at a time)
+    const auto whole = [](const void* p, size_t n) { return (size_t)p % 16 == 0 && n % 8 == 0; };
+    if (r < 0 && !no_f16 && at == 14 && bt == 14 && ct == 14 && batch == 1 && comp == rocblas_datatype_f32_r &&
+        (double)m * n * k >= 32e6 && *(const float*)beta == 0.0f && lda == (ta ? k : m) && ldb == (tb ? n : k) && ldc == m &&
+        whole(a, (size_t)m * k) && whole(b, (size_t)n * k))
+        r = f16_gemm(h, ta, tb, m, n, k, *(const float*)alpha, a, b, c);
     if (r < 0)
         r = rc(rocblas_gemm_strided_batched_ex(h, op(ta), op(tb), m, n, k, alpha, a, dt(at), lda, sa, b, dt(bt), ldb, sb, beta, c,
                                               dt(ct), ldc, sc, c, dt(ct), ldc, sc, batch, comp, rocblas_gemm_algo_standard, 0, 0),

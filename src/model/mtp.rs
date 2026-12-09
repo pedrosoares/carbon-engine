@@ -169,10 +169,10 @@ impl FlashMtp {
         // the embedding branch enters as the previous block's output: added to every stream
         let mut x = h.broadcast_add(&e.unsqueeze(1)?)?.reshape((t, self.hc * self.hidden))?;
         let b = DeviceBatch::build(meta, &self.rotary, self.kv_width, dev)?;
-        let (blk, inj) = self.attn_hc.mix(&x)?;
+        let (_, blk, inj) = self.attn_hc.read(&x, None)?;
         let a = self.attn.forward(&blk, &b, kv)?;
-        x = self.attn_hc.combine(&x, &a, &inj.context("MTP attention injection")?)?;
-        let (blk, inj) = self.mlp_hc.mix(&x)?;
+        let (streams, blk, inj) = self.mlp_hc.read(&x, Some((a, inj.context("MTP attention injection")?)))?;
+        x = streams;
         let m = self.moe(&blk)?;
         x = self.mlp_hc.combine(&x, &m, &inj.context("MTP MoE injection")?)?;
         if rows.is_empty() {

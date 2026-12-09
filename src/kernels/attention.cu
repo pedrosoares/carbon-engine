@@ -112,6 +112,164 @@ DEFINE_ATTN(f32, AF32)
 DEFINE_ATTN(bf16, ABF16)
 DEFINE_ATTN(f16, AF16)
 
+// ---- decode without tensor cores over long sequences ----
+//
+// paged_decode walks a sequence's positions one after the other in each head's block, so every
+// position waits for memory. Here a block takes PC_POS positions of one (row, KV head) and all the
+// query heads reading that KV head; blocks run at once, and paged_decode_join merges their softmax
+// partials. 256 threads = (query head, one of 16 slices of the head dimension): a thread keeps its
+// query slice in registers and has the keys and values of PC_SUB positions in flight together. No
+// shared memory, so a compute unit overlaps the waits of many blocks. 16-bit types, H / KVH even and
+// at most 16, D = 128 or 256.
+//   part [B, H, NC, D + 2] f32: the weighted value sum, then max score and weight sum
+#ifndef PC_POS
+#define PC_POS 64
+#endif
+#define PC_SUB 8
+
+template <class A> __device__ __forceinline__ float pc_lo(unsigned w) { const u16 h = (u16)(w & 0xffff); return A::load(&h, 0); }
+template <class A> __device__ __forceinline__ float pc_hi(unsigned w) { const u16 h = (u16)(w >> 16); return A::load(&h, 0); }
+template <> __device__ __forceinline__ float pc_lo<ABF16>(unsigned w) { return __int_as_float(w << 16); }
+template <> __device__ __forceinline__ float pc_hi<ABF16>(unsigned w) { return __int_as_float(w & 0xffff0000u); }
+template <class A> __device__ __forceinline__ float pc_dot(const uint4& a, const uint4& b) {
+    return pc_lo<A>(a.x) * pc_lo<A>(b.x) + pc_hi<A>(a.x) * pc_hi<A>(b.x) + pc_lo<A>(a.y) * pc_lo<A>(b.y) + pc_hi<A>(a.y) * pc_hi<A>(b.y) +
+           pc_lo<A>(a.z) * pc_lo<A>(b.z) + pc_hi<A>(a.z) * pc_hi<A>(b.z) + pc_lo<A>(a.w) * pc_lo<A>(b.w) + pc_hi<A>(a.w) * pc_hi<A>(b.w);
+}
+
+// grid (NC, B * KVH); W = D / 128 groups of 8 dimensions per thread
+template <class A, int W>
+__device__ __forceinline__ void pc_chunk(const u16* q, const u16* kc, const u16* vc, const unsigned* slots, unsigned s0,
+                                         unsigned end, float* o, int KVH, int kvh, int D, float scale, int r) {
+    uint4 qv[W];
+    float m = -1e30f, l = 0.0f, acc[8 * W];
+#pragma unroll
+    for (int u = 0; u < W; ++u) qv[u] = ((const uint4*)q)[r * W + u];
+#pragma unroll
+    for (int i = 0; i < 8 * W; ++i) acc[i] = 0.0f;
+    for (unsigned j0 = s0; j0 < end; j0 += PC_SUB) {
+        uint4 k[PC_SUB][W], v[PC_SUB][W];
+        float s[PC_SUB];
+        // past the end: the last position again, with no weight
+#pragma unroll
+        for (int j = 0; j < PC_SUB; ++j) {
+            const long base = ((long)slots[min(j0 + j, end - 1)] * KVH + kvh) * D;
+#pragma unroll
+            for (int u = 0; u < W; ++u) {
+                k[j][u] = ((const uint4*)(kc + base))[r * W + u];
+                v[j][u] = ((const uint4*)(vc + base))[r * W + u];
+            }
+        }
+        float mx = -1e30f;
+#pragma unroll
+        for (int j = 0; j < PC_SUB; ++j) {
+            s[j] = 0.0f;
+#pragma unroll
+            for (int u = 0; u < W; ++u) s[j] += pc_dot<A>(qv[u], k[j][u]);
+        }
+#pragma unroll
+        for (int off = 1; off < 16; off <<= 1)
+#pragma unroll
+            for (int j = 0; j < PC_SUB; ++j) s[j] += __shfl_xor_sync(0xffffffff, s[j], off);
+#pragma unroll
+        for (int j = 0; j < PC_SUB; ++j) {
+            s[j] = j0 + j < end ? s[j] * scale : -1e30f;
+            mx = fmaxf(mx, s[j]);
+        }
+        const float m_new = fmaxf(m, mx), corr = __expf(m - m_new);
+        l *= corr;
+#pragma unroll
+        for (int i = 0; i < 8 * W; ++i) acc[i] *= corr;
+#pragma unroll
+        for (int j = 0; j < PC_SUB; ++j) {
+            const float p = j0 + j < end ? __expf(s[j] - m_new) : 0.0f;
+            l += p;
+#pragma unroll
+            for (int u = 0; u < W; ++u) {
+                const uint4 x = v[j][u];
+                acc[8 * u] += p * pc_lo<A>(x.x);
+                acc[8 * u + 1] += p * pc_hi<A>(x.x);
+                acc[8 * u + 2] += p * pc_lo<A>(x.y);
+                acc[8 * u + 3] += p * pc_hi<A>(x.y);
+                acc[8 * u + 4] += p * pc_lo<A>(x.z);
+                acc[8 * u + 5] += p * pc_hi<A>(x.z);
+                acc[8 * u + 6] += p * pc_lo<A>(x.w);
+                acc[8 * u + 7] += p * pc_hi<A>(x.w);
+            }
+        }
+        m = m_new;
+    }
+#pragma unroll
+    for (int i = 0; i < 8 * W; ++i) o[r * 8 * W + i] = acc[i];
+    if (r == 0) {
+        o[D] = m;
+        o[D + 1] = l;
+    }
+}
+
+template <class A>
+__device__ void paged_decode_chunk(const u16* q, const u16* kc, const u16* vc, const unsigned* slots,
+                                   const unsigned* starts, float* part, int H, int KVH, int D, float scale, int NC) {
+    const int b = blockIdx.y / KVH, kvh = blockIdx.y % KVH, c = blockIdx.x, G = H / KVH;
+    const unsigned s0 = starts[b] + c * PC_POS, end = min(starts[b + 1], s0 + PC_POS);
+    const int g = threadIdx.x >> 4, r = threadIdx.x & 15;
+    if (s0 >= end || g >= G) return;  // whole warps: G is even
+    const int h = kvh * G + g;
+    q += ((long)b * H + h) * D;
+    float* o = part + (((long)b * H + h) * NC + c) * (D + 2);
+    if (D == 256) pc_chunk<A, 2>(q, kc, vc, slots, s0, end, o, KVH, kvh, D, scale, r);
+    else pc_chunk<A, 1>(q, kc, vc, slots, s0, end, o, KVH, kvh, D, scale, r);
+}
+
+// grid B * H, 256 threads, shared 2 NC floats: a thread per output element
+template <class A>
+__device__ void paged_decode_join(const float* part, const unsigned* starts, u16* out, int H, int D, int NC) {
+    extern __shared__ float sm[];
+    const int b = blockIdx.x / H, tid = threadIdx.x;
+    const int n = ((int)(starts[b + 1] - starts[b]) + PC_POS - 1) / PC_POS;
+    const float* p = part + (long)blockIdx.x * NC * (D + 2);
+    for (int c = tid; c < n; c += 256) {
+        sm[2 * c] = p[(long)c * (D + 2) + D];
+        sm[2 * c + 1] = p[(long)c * (D + 2) + D + 1];
+    }
+    __syncthreads();
+    if (tid >= D) return;
+    float m = -1e30f, l = 0.0f, o = 0.0f;
+    for (int c = 0; c < n; ++c) m = fmaxf(m, sm[2 * c]);
+    int c = 0;
+    for (; c + 8 <= n; c += 8) {  // eight loads in flight
+        float v[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = p[(long)(c + i) * (D + 2) + tid];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float w = __expf(sm[2 * (c + i)] - m);
+            l += w * sm[2 * (c + i) + 1];
+            o += w * v[i];
+        }
+    }
+    for (; c < n; ++c) {
+        const float w = __expf(sm[2 * c] - m);
+        l += w * sm[2 * c + 1];
+        o += w * p[(long)c * (D + 2) + tid];
+    }
+    A::store(out, (long)blockIdx.x * D + tid, l > 0.0f ? o / l : 0.0f);
+}
+
+#define DEFINE_ATTN_CHUNK(SUFFIX, A)                                                                           \
+    extern "C" __global__ void paged_decode_chunk_##SUFFIX(const u16* q, const u16* k, const u16* v,           \
+                                                           const unsigned* slots, const unsigned* starts,      \
+                                                           float* part, int H, int KVH, int D, float scale,    \
+                                                           int NC) {                                           \
+        paged_decode_chunk<A>(q, k, v, slots, starts, part, H, KVH, D, scale, NC);                             \
+    }                                                                                                          \
+    extern "C" __global__ void paged_decode_join_##SUFFIX(const float* part, const unsigned* starts, u16* out, \
+                                                          int H, int D, int NC) {                              \
+        paged_decode_join<A>(part, starts, out, H, D, NC);                                                     \
+    }
+
+DEFINE_ATTN_CHUNK(bf16, ABF16)
+DEFINE_ATTN_CHUNK(f16, AF16)
+
 // ---- prefill: tiled causal attention over the slot tables (flash-style, nothing O(kv_len)) ----
 //
 // One block per (query tile, head). The tile's BQ queries, then BK keys/values at a time, are
@@ -208,6 +366,133 @@ __device__ void flash_prefill(const typename A::T* q, const typename A::T* kc, c
         for (int i = 0; i < per; ++i) A::store(out, base + lane + 32 * i, acc[a][i] * inv);
     }
 }
+
+// Whether query row `row` (position qpos) sees key `key`: QSA prefill (`qbits` non-null) lets it see
+// its selected blocks of R keys and its trailing incomplete block.
+__device__ __forceinline__ bool fpw_visible(const unsigned* qbits, int W, int R, unsigned row, unsigned key, unsigned qpos) {
+    if (key > qpos) return false;
+    if (!qbits) return true;
+    const unsigned blk = key / (unsigned)R;
+    if (blk >= (qpos + 1) / (unsigned)R) return true;
+    return (qbits[(long)row * W + (blk >> 5)] >> (blk & 31)) & 1u;
+}
+
+// flash_prefill for 16-bit types and D = 128 or 256: shared memory is read 16 bytes at a time, a
+// warp's 4 queries share each key and value it reads, and key tiles no query sees are not loaded.
+// grid as flash_prefill's, 128 threads.
+#define FPW_BK 32
+#define FPW_Q 4
+template <class A>
+__device__ void flash_prefill_wide(const u16* q, const u16* kc, const u16* vc, const unsigned* slots,
+                                   const unsigned* seqinfo, const unsigned* tiles, u16* out, int H, int KVH, int D,
+                                   float scale, const unsigned* qbits, int W, int R) {
+    __shared__ uint4 sq[FP_BQ * 32], sk[FPW_BK * 32], sv[FPW_BK * 32];
+    __shared__ float4 sp[4][FPW_BK];
+    __shared__ int any[2];
+    const int h = blockIdx.x % H, sub = (blockIdx.x / H) % FP_SUB, tile = blockIdx.x / H / FP_SUB, kvh = h / (H / KVH);
+    const unsigned b = tiles[2 * tile], q0 = tiles[2 * tile + 1] + sub * FP_BQ;
+    const unsigned q_start = seqinfo[4 * b], q_len = seqinfo[4 * b + 1], s_start = seqinfo[4 * b + 2], kv_len = seqinfo[4 * b + 3];
+    if (q0 >= q_len) return;
+    const unsigned prefix = kv_len - q_len;
+    const int nq = min((int)(q_len - q0), FP_BQ), tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, U = D / 8;
+    for (int i = tid; i < nq * U; i += 128) sq[i] = ((const uint4*)(q + ((long)(q_start + q0 + i / U) * H + h) * D))[i % U];
+    const int wq = nq - warp * FPW_Q;  // this warp's queries (may be <= 0)
+    float m[FPW_Q], l[FPW_Q], acc[FPW_Q][8];
+#pragma unroll
+    for (int a = 0; a < FPW_Q; ++a) {
+        m[a] = -1e30f;
+        l[a] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[a][i] = 0.0f;
+    }
+    if (tid == 0) any[0] = any[1] = 0;
+    __syncthreads();
+    const unsigned kv_end = min(kv_len, prefix + q0 + (unsigned)nq);
+    int round = 0;
+    for (unsigned k0 = 0; k0 < kv_end; k0 += FPW_BK, round ^= 1) {
+        const int nk = min((int)(kv_end - k0), FPW_BK);
+        bool vis[FPW_Q], mine = false;
+#pragma unroll
+        for (int a = 0; a < FPW_Q; ++a) {
+            const unsigned r = q0 + warp * FPW_Q + a;
+            vis[a] = a < wq && lane < nk && fpw_visible(qbits, W, R, q_start + r, k0 + lane, prefix + r);
+            mine = mine || vis[a];
+        }
+        if (qbits) {
+            if (mine) any[round] = 1;
+            __syncthreads();
+            const int go = any[round];
+            if (tid == 0) any[round ^ 1] = 0;
+            __syncthreads();
+            if (!go) continue;
+        }
+        for (int i = tid; i < nk * U; i += 128) {
+            const long row = ((long)slots[s_start + k0 + i / U] * KVH + kvh) * D;
+            sk[i] = ((const uint4*)(kc + row))[i % U];
+            sv[i] = ((const uint4*)(vc + row))[i % U];
+        }
+        __syncthreads();
+        float s[FPW_Q];
+#pragma unroll
+        for (int a = 0; a < FPW_Q; ++a) s[a] = 0.0f;
+        if (mine)
+            for (int u = 0; u < U; ++u) {
+                const uint4 k = sk[lane * U + u];
+#pragma unroll
+                for (int a = 0; a < FPW_Q; ++a) s[a] += pc_dot<A>(sq[(warp * FPW_Q + a) * U + u], k);
+            }
+        float p[FPW_Q];
+#pragma unroll
+        for (int a = 0; a < FPW_Q; ++a) {
+            s[a] = vis[a] ? s[a] * scale : -1e30f;
+            float mx = s[a];
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, off));
+            const float m_new = fmaxf(m[a], mx), corr = __expf(m[a] - m_new);
+            p[a] = vis[a] ? __expf(s[a] - m_new) : 0.0f;
+            float ps = p[a];
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) ps += __shfl_xor_sync(0xffffffff, ps, off);
+            l[a] = l[a] * corr + ps;
+            m[a] = m_new;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[a][i] *= corr;
+        }
+        sp[warp][lane] = make_float4(p[0], p[1], p[2], p[3]);
+        __syncthreads();
+        if (lane < U)
+            for (int j = 0; j < nk; ++j) {
+                const uint4 v = sv[j * U + lane];
+                const float4 w = sp[warp][j];
+                const float pj[4] = {w.x, w.y, w.z, w.w};
+                const float f[8] = {pc_lo<A>(v.x), pc_hi<A>(v.x), pc_lo<A>(v.y), pc_hi<A>(v.y),
+                                    pc_lo<A>(v.z), pc_hi<A>(v.z), pc_lo<A>(v.w), pc_hi<A>(v.w)};
+#pragma unroll
+                for (int a = 0; a < FPW_Q; ++a)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) acc[a][i] += pj[a] * f[i];
+            }
+        __syncthreads();  // the tile is consumed
+    }
+    if (lane < U)
+        for (int a = 0; a < min(wq, FPW_Q); ++a) {
+            const float inv = l[a] > 0.0f ? 1.0f / l[a] : 0.0f;
+            const long base = ((long)(q_start + q0 + warp * FPW_Q + a) * H + h) * D + 8 * lane;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) A::store(out, base + i, acc[a][i] * inv);
+        }
+}
+
+#define DEFINE_PREFILL_WIDE(SUFFIX, A)                                                                         \
+    extern "C" __global__ void flash_prefill_wide_##SUFFIX(                                                    \
+        const u16* q, const u16* k, const u16* v, const unsigned* slots, const unsigned* seqinfo,              \
+        const unsigned* tiles, u16* out, int H, int KVH, int D, float scale, const unsigned* qbits, int W,     \
+        int R) {                                                                                               \
+        flash_prefill_wide<A>(q, k, v, slots, seqinfo, tiles, out, H, KVH, D, scale, qbits, W, R);             \
+    }
+
+DEFINE_PREFILL_WIDE(bf16, ABF16)
+DEFINE_PREFILL_WIDE(f16, AF16)
 
 #define DEFINE_PREFILL(SUFFIX, A, BK)                                                                          \
     extern "C" __global__ void flash_prefill_##SUFFIX(const A::T* q, const A::T* k, const A::T* v,            \

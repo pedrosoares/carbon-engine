@@ -40,10 +40,35 @@ __device__ __forceinline__ __hip_bfloat16 __hmin_nan(__hip_bfloat16 a, __hip_bfl
 }
 #endif
 
+// Lane exchanges by a power of two: one register-to-register instruction on RDNA2 and later (DPP
+// row_xmask, permlanex16), where HIP's __shfl_xor goes through shared memory's queue.
+__device__ __forceinline__ unsigned carbon_xor_lanes(unsigned v, int off) {
+#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1033__) || defined(__gfx1034__) || \
+    defined(__gfx1035__) || defined(__gfx1036__) || defined(__GFX11__) || defined(__GFX12__)
+    switch (off) {
+    case 1: return __builtin_amdgcn_update_dpp(v, v, 0x161, 0xf, 0xf, true);
+    case 2: return __builtin_amdgcn_update_dpp(v, v, 0x162, 0xf, 0xf, true);
+    case 4: return __builtin_amdgcn_update_dpp(v, v, 0x164, 0xf, 0xf, true);
+    case 8: return __builtin_amdgcn_update_dpp(v, v, 0x168, 0xf, 0xf, true);
+    case 16: return __builtin_amdgcn_permlanex16(v, v, 0x76543210, 0xfedcba98, true, false);
+    default: break;
+    }
+#endif
+    return __shfl_xor(v, off);
+}
+template <class T> __device__ __forceinline__ T carbon_shfl_xor(T v, int off) {
+    static_assert(sizeof(T) % 4 == 0, "whole words");
+    unsigned w[sizeof(T) / 4];
+    __builtin_memcpy(w, &v, sizeof(T));
+    for (unsigned i = 0; i < sizeof(T) / 4; ++i) w[i] = carbon_xor_lanes(w[i], off);
+    __builtin_memcpy(&v, w, sizeof(T));
+    return v;
+}
+
 // Every warp operation in these kernels covers the whole 32-lane warp, so the masks CUDA wants
 // are dropped (HIP's _sync forms only take 64-bit masks and check them at run time).
 #define __shfl_sync(mask, ...) __shfl(__VA_ARGS__)
-#define __shfl_xor_sync(mask, ...) __shfl_xor(__VA_ARGS__)
+#define __shfl_xor_sync(mask, ...) carbon_shfl_xor(__VA_ARGS__)
 #define __shfl_up_sync(mask, ...) __shfl_up(__VA_ARGS__)
 #define __shfl_down_sync(mask, ...) __shfl_down(__VA_ARGS__)
 #define __ballot_sync(mask, p) ((unsigned)__ballot(p))

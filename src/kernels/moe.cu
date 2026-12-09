@@ -629,6 +629,13 @@ DEFINE_MOE_ALL(f16, F16)
 // dst[6] (bank base addresses, slot-major), bytes[6] (one expert's component; 0 = absent) and
 // stride[6] (bytes from one slot to the next: layers of different k-quant types share the slots).
 
+// After a prefill chunk: list [n] = slot | 1 << 31 for the experts worth keeping (they count as just
+// used) and slot alone for the others, which then go first.
+extern "C" __global__ void moe_slot_retain(const unsigned* list, int n, u64* usage, const u64* step) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        usage[list[i] & 0x7fffffffu] = list[i] >> 31 ? *step : 1;
+}
+
 // One block of MOE_ENSURE_THREADS threads. `route` = ids [P] then weights [P] (moe_topk's layout).
 #define MOE_ENSURE_THREADS 1024
 extern "C" __global__ void moe_slot_ensure(const unsigned* route, int P, int E, int S, int row, int* slot_of,

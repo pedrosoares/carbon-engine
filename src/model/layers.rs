@@ -654,6 +654,15 @@ impl Mlp {
         self.down.forward(&(g * u)?)
     }
 
+    /// `[gate, up, down]` when all are packed K-quants around a SiLU.
+    #[cfg(feature = "cuda")]
+    pub fn kquant_projections(&self) -> Option<[&crate::gguf::KQuant; 3]> {
+        match (&self.gate, &self.up, &self.down) {
+            (QLinear::KQuant(g), QLinear::KQuant(u), QLinear::KQuant(d)) if matches!(self.act.as_str(), "silu" | "swish") => Some([g, u, d]),
+            _ => None,
+        }
+    }
+
     /// `[gate, up, down]` in the form carbon's MoE kernels read, or None when they can't
     /// (non-SiLU activation, biased projections).
     #[cfg(feature = "cuda")]

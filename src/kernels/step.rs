@@ -1,0 +1,331 @@
+// Copyright 2026 Carbonis Fundatus
+// SPDX-License-Identifier: Apache-2.0
+
+//! Decode steps of Qwen3.8 / Qwen4 in few launches (hyper.cu, moe_step.cu). A launch costs several
+//! microseconds whatever it does (about 6 on an RX 6600), and such a step used to take some thirty
+//! of them per layer.
+
+use super::cuda::{self as k, raw_ptr, MoeTable};
+use crate::gguf::{KKind, KQuant};
+use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+use candle_core::cuda_backend::cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions};
+use candle_core::cuda_backend::WrapErr;
+use candle_core::{DType, Device, Result, Tensor};
+use std::cell::RefCell;
+use std::sync::OnceLock;
+
+enum A {
+    P(u64),
+    I(i32),
+    F(f32),
+}
+
+fn i(x: usize) -> A {
+    A::I(x as i32)
+}
+fn p(t: &Tensor) -> Result<A> {
+    Ok(A::P(raw_ptr(t)?))
+}
+fn opt(t: Option<&Tensor>) -> Result<A> {
+    t.map_or(Ok(A::P(0)), p)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch(dev: &Device, module: &'static str, src: &str, name: &str, grid: (usize, usize), smem: usize, args: &[A]) -> Result<()> {
+    let Device::Cuda(d) = dev else { candle_core::bail!("{name}: cuda only") };
+    let f = d.get_or_load_custom_func(name, module, src)?;
+    let mut b = f.builder();
+    for a in args {
+        match a {
+            A::P(x) => b.arg(x),
+            A::I(x) => b.arg(x),
+            A::F(x) => b.arg(x),
+        };
+    }
+    let cfg = LaunchConfig { grid_dim: (grid.0 as u32, grid.1 as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem as u32 };
+    unsafe { b.launch(cfg) }.w()?;
+    Ok(())
+}
+
+/// A buffer the next launch writes completely.
+fn empty<S: Into<candle_core::Shape>>(shape: S, dtype: DType, device: &Device) -> Result<Tensor> {
+    // SAFETY: every caller hands the buffer to a kernel that writes all of it before any read
+    unsafe { Tensor::empty(shape, dtype, device) }
+}
+
+/// Whether the kernels behind the switch `var` run on `dev`: "0" and any other value decide, and
+/// without one they run on GPUs without tensor cores. They were written for and measured on an RX
+/// 6600, where a launch costs more than on NVIDIA; they have not run on an NVIDIA GPU yet, nor
+/// inside captured graphs.
+fn on(var: &str, dev: &Device) -> bool {
+    match (std::env::var(var), dev) {
+        (Ok(v), _) => v != "0",
+        (_, Device::Cuda(d)) => !k::has_tensor_cores(d),
+        _ => false,
+    }
+}
+
+/// `CARBON_HC_READ`: hyper-connection reads in two launches, Q8 weights kept packed for them.
+pub fn hc_read_enabled(dev: &Device) -> bool {
+    on("CARBON_HC_READ", dev)
+}
+
+/// `CARBON_MOE_RETAIN`: prefill leaves each layer's most-used experts in the slot cache.
+pub fn moe_retain_enabled(dev: &Device) -> bool {
+    on("CARBON_MOE_RETAIN", dev)
+}
+
+thread_local! {
+    /// The last activations a kernel also returned quantized, and that copy.
+    static PREPARED: RefCell<Option<(Tensor, Tensor)>> = const { RefCell::new(None) };
+}
+
+/// `x`'s prepared activations (`kquant_prep`) if [`hc_read`] already made them.
+pub fn prepared(x: &Tensor) -> Option<Tensor> {
+    PREPARED.with(|c| c.borrow().as_ref().filter(|(t, _)| t.id() == x.id()).map(|(_, p)| p.clone()))
+}
+
+// ---- hyper-connection reads (hyper.cu) ----
+
+/// The weights of one hyper-connection read (`GatedResidual::mix`): dense in the activation type,
+/// or all packed Q8 (`q8`), each contiguous on the device.
+pub struct HcWeights<'a> {
+    /// f32 `[hc * H]`, already `1 + w`.
+    pub norm: &'a Tensor,
+    /// `[256, hc * H]`
+    pub down: &'a Tensor,
+    /// `[hc * H, 256]`
+    pub up: &'a Tensor,
+    /// `[hc, hc * H]`
+    pub inject: Option<&'a Tensor>,
+    pub q8: bool,
+    pub eps: f32,
+}
+
+pub struct HcOut {
+    /// The streams with the previous block's output added `[T, hc * H]`.
+    pub x: Tensor,
+    /// The block input `[T, H]`.
+    pub mixed: Tensor,
+    /// The injection weights `[T, hc]`.
+    pub inject: Option<Tensor>,
+}
+
+const HC: usize = 4; // HC_G
+const HC_RANK: usize = 256; // HC_R
+const HC_SLICE: usize = 128; // HC_SL
+const HC_PART: usize = 264;
+
+/// [`hc_read`] takes a step of this shape.
+pub fn hc_read_supported(t: usize, channels: usize, hc: usize, rank: usize) -> bool {
+    (1..=k::MAX_GEMV_ROWS).contains(&t) && hc == HC && rank == HC_RANK && channels % (HC * 256) == 0
+}
+
+/// A decode step's hyper-connection read in two launches: the streams `x [T <= 8, hc * H]`, with
+/// `prev = (y [T, H], inj [T, hc])` (the previous block's output) injected first when given.
+pub fn hc_read(x: &Tensor, prev: Option<(&Tensor, &Tensor)>, w: &HcWeights) -> Result<HcOut> {
+    let (t, c) = x.dims2()?;
+    let h = c / HC;
+    let (dev, dtype) = (x.device(), x.dtype());
+    let esz = dtype.size_in_bytes();
+    let row_bytes = |cols: usize| if w.q8 { cols / 256 * KKind::Q8.block_bytes() } else { cols * esz };
+    let fits = |m: &Tensor, rows: usize, cols: usize| m.elem_count() * m.dtype().size_in_bytes() == rows * row_bytes(cols);
+    if !fits(w.down, HC_RANK, c) || !fits(w.up, c, HC_RANK) || w.inject.is_some_and(|m| !fits(m, HC, c)) || w.norm.elem_count() != c {
+        candle_core::bail!("hc read: weights do not match {c} channels");
+    }
+    let x = x.contiguous()?;
+    let prev = match prev {
+        Some((y, inj)) => {
+            let (y, inj) = (y.to_dtype(dtype)?.contiguous()?, inj.to_dtype(dtype)?.contiguous()?);
+            if y.dims2()? != (t, h) || inj.dims2()? != (t, HC) {
+                candle_core::bail!("hc read: bad block output {:?} / {:?}", y.shape(), inj.shape());
+            }
+            Some((y, inj, empty((t, c), dtype, dev)?))
+        }
+        None => None,
+    };
+    let sfx = k::suffix(dtype)?;
+    let part = empty((t, c / HC_SLICE, HC_PART), DType::F32, dev)?;
+    let mixed = empty((t, h), dtype, dev)?;
+    let inject = w.inject.map(|_| empty((t, HC), dtype, dev)).transpose()?;
+    let prep = empty((t, k::kq_prep_stride(h)), DType::F32, dev)?;
+    let q8 = i(usize::from(w.q8));
+    let (y, yi, xo) = match &prev {
+        Some((y, yi, xo)) => (Some(y), Some(yi), Some(xo)),
+        None => (None, None, None),
+    };
+    launch(
+        dev,
+        "carbon_hc",
+        k::hc_ptx()?,
+        &format!("hc_read_down_{sfx}"),
+        (c / HC_SLICE, 1),
+        0,
+        &[p(&x)?, opt(y)?, opt(yi)?, opt(xo)?, p(w.norm)?, p(w.down)?, opt(w.inject)?, p(&part)?, i(c), i(t), q8],
+    )?;
+    let x = prev.map_or(x, |(_, _, xo)| xo);
+    launch(
+        dev,
+        "carbon_hc",
+        k::hc_ptx()?,
+        &format!("hc_read_up_{sfx}"),
+        (h / 32, 1),
+        0,
+        &[p(&x)?, p(w.norm)?, p(&part)?, p(w.up)?, p(&mixed)?, opt(inject.as_ref())?, p(&prep)?, i(c), i(t), i(usize::from(w.q8)), A::F(w.eps)],
+    )?;
+    PREPARED.with(|m| *m.borrow_mut() = Some((mixed.clone(), prep)));
+    Ok(HcOut { x, mixed, inject })
+}
+
+// ---- the MoE block (moe_step.cu) ----
+
+pub(crate) fn moe_step_ptx() -> Result<&'static str> {
+    static PTX: OnceLock<std::result::Result<String, String>> = OnceLock::new();
+    PTX.get_or_init(|| {
+        let opts = CompileOptions { arch: Some(k::nvrtc_arch(70)), ..Default::default() };
+        let src = format!("{}\n{}", include_str!("quant.cu"), include_str!("moe_step.cu"));
+        compile_ptx_with_opts(src, opts).map(|p| p.to_src()).map_err(|e| format!("{e:?}"))
+    })
+    .as_ref()
+    .map(|s| s.as_str())
+    .map_err(|e| candle_core::Error::Msg(format!("NVRTC failed to compile carbon moe step: {e}")))
+}
+
+/// The shared expert as the MoE step takes it: gate, up and down (gate and up of one kind) and
+/// the gate projection `[1, H]` in the activation type.
+pub struct SharedExpert<'a> {
+    pub proj: [&'a KQuant; 3],
+    pub gate: &'a Tensor,
+}
+
+/// Where a [`MoeStep`]'s kernels leave their results between the launches.
+pub struct MoeStep<'a> {
+    table: &'a MoeTable,
+    shared: Option<SharedExpert<'a>>,
+    prep: Tensor,
+    /// ids `[T * K]`, routing weights `[T * K]`, shared gates `[T]`
+    pub route: Tensor,
+    t: usize,
+    top_k: usize,
+    dtype: DType,
+}
+
+/// Whether [`MoeStep`] computes this block: K-quant experts whose sides are whole super-blocks.
+pub fn moe_step_supported(table: &MoeTable, shared: Option<&SharedExpert>, gate: &Tensor, dtype: DType, top_k: usize) -> bool {
+    let (h, n) = (table.hidden, table.inter);
+    table.kquant_kinds().is_some()
+        && h % 256 == 0
+        && n % 256 == 0
+        && (1..=16).contains(&top_k)
+        && table.num_experts <= 1024
+        && gate.dtype() == dtype
+        && gate.dims() == [table.num_experts, h]
+        && shared.is_none_or(|s| {
+            let [g, u, d] = s.proj;
+            (g.rows, g.cols, u.rows, u.cols, d.rows, d.cols) == (n, h, n, h, h, n) && g.kind == u.kind && s.gate.dtype() == dtype && s.gate.elem_count() == h
+        })
+        && !k::kquant_exact()
+        && moe_step_enabled(gate.device())
+}
+
+/// `CARBON_MOE_STEP`: a step's MoE block in three launches with 8-bit activations, and the same
+/// arithmetic in prefill.
+pub fn moe_step_enabled(dev: &Device) -> bool {
+    on("CARBON_MOE_STEP", dev)
+}
+
+impl<'a> MoeStep<'a> {
+    /// Route `x [T, H]`: the caller then makes the routed experts resident and calls [`Self::compute`].
+    pub fn route(table: &'a MoeTable, shared: Option<SharedExpert<'a>>, gate: &Tensor, x: &Tensor, top_k: usize, norm: bool) -> Result<Self> {
+        let (t, h) = x.dims2()?;
+        let (dev, dtype, e) = (x.device(), x.dtype(), table.num_experts);
+        let x = x.contiguous()?;
+        let prep = k::kquant_prep(&x)?;
+        let route = empty(2 * t * top_k + t, DType::U32, dev)?;
+        let logits = empty(t * (e + 1), DType::F32, dev)?;
+        let count = table.route_counters(dev, t)?;
+        let at = raw_ptr(&route)?;
+        launch(
+            dev,
+            "carbon_moe_step",
+            moe_step_ptx()?,
+            &format!("moe_router_{}", k::suffix(dtype)?),
+            ((e + 1).div_ceil(8), t),
+            h * 4,
+            &[
+                p(&x)?,
+                p(gate)?,
+                opt(shared.as_ref().map(|s| s.gate))?,
+                p(&logits)?,
+                p(&count)?,
+                A::P(at),
+                A::P(at + 4 * (t * top_k) as u64),
+                A::P(at + 8 * (t * top_k) as u64),
+                i(e),
+                i(top_k),
+                i(h),
+                i(usize::from(norm)),
+            ],
+        )?;
+        Ok(Self { table, shared, prep, route, t, top_k, dtype })
+    }
+
+    /// The routed experts' weighted sum plus the gated shared expert, `[T, H]`.
+    pub fn compute(&self) -> Result<Tensor> {
+        let (tb, t, kk) = (self.table, self.t, self.top_k);
+        let (h, n) = (tb.hidden, tb.inter);
+        let dev = self.route.device();
+        let [kind_gu, kind_dn] = tb.kquant_kinds().expect("checked by moe_step_supported");
+        let kt = kk + usize::from(self.shared.is_some());
+        let w = |j: usize| opt(self.shared.as_ref().map(|s| &s.proj[j].data));
+        let skind = |j: usize| A::I(self.shared.as_ref().map_or(0, |s| s.proj[j].kind as i32));
+        let stride = k::kq_prep_stride(n);
+        let act = empty(t * kt * stride, DType::F32, dev)?;
+        let y = empty((t, h), self.dtype, dev)?;
+        let ids = raw_ptr(&self.route)?;
+        launch(
+            dev,
+            "carbon_moe_step",
+            moe_step_ptx()?,
+            "moe_gate_up_kqi",
+            (n / 32, t * kt),
+            k::kq_prep_stride(h) * 4,
+            &[p(&tb.tab)?, p(&self.prep)?, A::P(ids), w(0)?, w(1)?, p(&act)?, i(kk), i(kt), i(n), i(h), A::I(kind_gu), skind(0)],
+        )?;
+        launch(
+            dev,
+            "carbon_moe_step",
+            moe_step_ptx()?,
+            &format!("moe_down_kqi_{}", k::suffix(self.dtype)?),
+            (h / 16, t),
+            kt * stride * 4,
+            &[
+                p(&tb.tab)?,
+                p(&act)?,
+                A::P(ids),
+                A::P(ids + 4 * (t * kk) as u64),
+                A::P(ids + 8 * (t * kk) as u64),
+                w(2)?,
+                p(&y)?,
+                i(kk),
+                i(kt),
+                i(n),
+                i(h),
+                A::I(kind_dn),
+                skind(2),
+            ],
+        )?;
+        Ok(y)
+    }
+}
+
+/// After a prefill chunk: the slots of one layer's experts, each with whether to keep it (`moe_slot_retain`).
+pub fn moe_slot_retain(slots: &[(u32, bool)], usage: &Tensor, step: &Tensor) -> Result<()> {
+    if slots.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<u32> = slots.iter().map(|&(s, keep)| s | u32::from(keep) << 31).collect();
+    let n = list.len();
+    let list = Tensor::from_vec(list, n, usage.device())?;
+    launch(usage.device(), "carbon_moe", k::moe_ptx()?, "moe_slot_retain", (n.div_ceil(256), 1), 0, &[p(&list)?, i(n), p(usage)?, p(step)?])
+}
