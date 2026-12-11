@@ -92,7 +92,17 @@ __device__ void gather_sum(const typename D::T* ys, const unsigned* pos, typenam
 #define HC_COLS 32  // output columns per block of hc_read_up (one kq_prep group)
 #define HC_PART 264  // partials per slice: down rows, inject rows, sum of squares
 
-__device__ __forceinline__ float hc_s8(unsigned w, int j) { return (float)(signed char)(w >> (8 * j)); }
+// byte j of w as a signed value, exactly: 2^23 + (byte ^ 0x80) as a float, less 2^23 + 128 (a byte
+// permute and an add, where a conversion runs at a quarter of the rate)
+__device__ __forceinline__ float hc_s8(unsigned w, int j) {
+    return __int_as_float((int)__byte_perm(w ^ 0x80808080u, 0x4B000000u, 0x7540 + j)) - 8388736.0f;
+}
+// the four bytes of w, decoded once for several dot products
+struct hc_w4 {
+    float a, b, c, d;
+};
+__device__ __forceinline__ hc_w4 hc_dec4(unsigned w) { return {hc_s8(w, 0), hc_s8(w, 1), hc_s8(w, 2), hc_s8(w, 3)}; }
+__device__ __forceinline__ float hc_dot4w(const hc_w4& w, float4 x) { return w.a * x.x + w.b * x.y + w.c * x.z + w.d * x.w; }
 __device__ __forceinline__ float hc_dot4(unsigned w, const float4& v) {
     return hc_s8(w, 0) * v.x + hc_s8(w, 1) * v.y + hc_s8(w, 2) * v.z + hc_s8(w, 3) * v.w;
 }
@@ -272,3 +282,265 @@ __device__ void hc_read_up(const typename D::T* x, const float* nw, const float*
 DEFINE_HC(f32, F32)
 DEFINE_HC(bf16, BF16)
 DEFINE_HC(f16, F16)
+
+// ---- The same read with coalesced Q8 rows, for GPUs where a launch is cheap (NVIDIA) ----
+//
+// hc_read_down_q8: grid (C / 1024 slices, HC_RS row groups), 256 threads. A warp reads one weight
+// row's four 272-byte blocks of the slice, a 4-byte word per lane and block at a time, so the
+// weights stream in whole lines and the activations come out of shared memory without bank
+// conflicts. 8 slices of partials, which hc_read_up_q8 folds itself (a few loads per thread).
+// hc_read_up_q8: grid H / 32, 512 threads; a half warp reads an up row.
+#define HC_RS 33  // row groups of 8 rows: one row per warp
+#define HC_QSL 1024
+
+template <class D>
+__device__ void hc_read_down_q8(const typename D::T* x, const typename D::T* y, const typename D::T* yi,
+                                typename D::T* xo, const float* nw, const u8* down, const u8* inject, float* part,
+                                int C, int T) {
+    extern __shared__ float4 s4[];  // [T][HC_QSL / 4], x' * nw
+    float* s = (float*)s4;
+    __shared__ float red[8][8];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, sl = blockIdx.x, NS = C / HC_QSL, H = C / HC_G;
+    const int c0 = sl * HC_QSL, g = c0 / H;
+    const long rb = (long)(C / 256) * Q8B_BLOCK;
+    const bool first = blockIdx.y == 0;
+    const int rows = inject ? HC_R + HC_G : HC_R, r = blockIdx.y * 8 + warp;
+    // this warp's row goes out before the activations are staged
+    unsigned w[8];
+    float f[8];
+    if (r < rows) {
+        const u8* b = (r < HC_R ? down + r * rb : inject + (r - HC_R) * rb) + (long)(c0 / 256) * Q8B_BLOCK;
+        // block k (256 columns), word half * 32 + lane: columns 128 half + 4 lane .. + 3, group half * 4 + lane / 8
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf) {
+                const u8* bk = b + k * Q8B_BLOCK;
+                w[2 * k + hf] = ((const unsigned*)(bk + 16))[hf * 32 + lane];
+                f[2 * k + hf] = f16_to_f32(((const u16*)bk)[hf * 4 + (lane >> 3)]);
+            }
+    }
+    // the slice of every token, 4 columns a thread: all loads in flight together
+    {
+        const int c = c0 + 4 * tid;
+        float xv[8][4], yv[8][4], iv[8];
+#pragma unroll
+        for (int t = 0; t < 8; ++t)
+            if (t < T) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) xv[t][e] = D::load(x, (long)t * C + c + e);
+                if (y) {
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) yv[t][e] = D::load(y, (long)t * H + c + e - g * H);
+                    iv[t] = D::load(yi, (long)t * HC_G + g);
+                }
+            }
+        const float4 nv = *(const float4*)(nw + c);
+        const float nn[4] = {nv.x, nv.y, nv.z, nv.w};
+#pragma unroll
+        for (int t = 0; t < 8; ++t)
+            if (t < T) {
+                float q = 0.0f;
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    float v = xv[t][e];
+                    if (y) {
+                        v = D::round(v + D::round(yv[t][e] * iv[t]));
+                        if (first) D::store(xo, (long)t * C + c + e, v);
+                    }
+                    q += v * v;
+                    s[t * HC_QSL + 4 * tid + e] = v * nn[e];
+                }
+                if (first) {
+                    for (int off = 16; off > 0; off >>= 1) q += __shfl_xor_sync(0xffffffff, q, off);
+                    if (lane == 0) red[t][warp] = q;
+                }
+            }
+    }
+    __syncthreads();
+    if (first && warp < T) {
+        float q = lane < 8 ? red[warp][lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) q += __shfl_xor_sync(0xffffffff, q, off);
+        if (lane == 0) part[((long)warp * NS + sl) * HC_PART + HC_R + HC_G] = q;
+    }
+    if (r < rows) {
+        // each weight word decoded once; every token's sum still runs over q in order
+        float acc[8];
+#pragma unroll
+        for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const hc_w4 wd = hc_dec4(w[q]);
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                if (t >= T) break;
+                acc[t] += f[q] * hc_dot4w(wd, s4[t * (HC_QSL / 4) + q * 32 + lane]);
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (t >= T) break;
+            float a = acc[t];
+            for (int off = 16; off > 0; off >>= 1) a += __shfl_xor_sync(0xffffffff, a, off);
+            if (lane == 0) part[((long)t * NS + sl) * HC_PART + r] = a;
+        }
+    }
+}
+
+template <class D>
+__device__ void hc_read_up_q8(const typename D::T* x, const float* nw, const float* part, const u8* up,
+                              typename D::T* out, typename D::T* inj, float* prep, int C, int T, float eps) {
+    __shared__ float4 sw4[8 * HC_R / 4];
+    __shared__ float inv[8 * HC_G];
+    __shared__ float so[8][HC_COLS][HC_G + 1];
+    float* sw = (float*)sw4;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, H = C / HC_G, NS = C / HC_QSL, SG = NS / HC_G;
+    // the weight loads go out first: a warp's 4 columns x 4 streams = 16 rows, two at a time
+    const int hw = lane >> 4, hl = lane & 15;
+    unsigned w[4][4];
+    u16 sc[4][4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int rq = 2 * q + hw, j = rq >> 2, i = rq & 3;
+        const long xi = (long)i * H + blockIdx.x * HC_COLS + 2 * warp + j;
+        const u8* b = up + xi * Q8B_BLOCK;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            w[q][k] = ((const unsigned*)(b + 16))[16 * k + hl];  // columns 64 k + 4 hl .. + 3
+            sc[q][k] = ((const u16*)b)[2 * k + (hl >> 3)];
+        }
+    }
+    // with at most 8 slices, every partial this thread folds below goes out now as well (they
+    // depend on nothing), so the block waits for memory once
+    const int rows = (inj && blockIdx.x == 0) ? HC_R + HC_G : HC_R;
+    const bool early = NS <= 8;
+    float pe[5][8];
+    if (early) {
+#pragma unroll
+        for (int k = 0; k < 5; ++k) {
+            const int it = tid + 512 * k;
+            if (it >= T * rows) break;
+            const float* p = part + (long)(it / rows) * NS * HC_PART + it % rows;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) pe[k][j] = j < NS ? p[(long)j * HC_PART] : 0.0f;
+        }
+    }
+    // the block's streams [t][i][col] and norm weights [i][col]
+    __shared__ float sx[8][HC_G][HC_COLS], snw[HC_G][HC_COLS];
+    for (int it = tid; it < T * HC_G * HC_COLS; it += 512) {
+        const int t = it / (HC_G * HC_COLS), i = (it / HC_COLS) % HC_G, col = it % HC_COLS;
+        sx[t][i][col] = D::load(x, (long)t * C + (long)i * H + blockIdx.x * HC_COLS + col);
+    }
+    if (tid < HC_G * HC_COLS) snw[tid / HC_COLS][tid % HC_COLS] = nw[(long)(tid / HC_COLS) * H + blockIdx.x * HC_COLS + tid % HC_COLS];
+    if (tid < T * HC_G) {
+        const int t = tid / HC_G, gg = tid % HC_G;
+        float q = 0.0f;
+        for (int j = 0; j < SG; ++j) q += part[((long)t * NS + gg * SG + j) * HC_PART + HC_R + HC_G];
+        inv[tid] = 1.0f / sqrtf(q / (float)H + eps);
+    }
+    __syncthreads();
+    if (early) {
+#pragma unroll
+        for (int k = 0; k < 5; ++k) {
+            const int it = tid + 512 * k;
+            if (it >= T * rows) break;
+            const int t = it / rows, r = it % rows;
+            float v = 0.0f;
+            for (int gg = 0; gg < HC_G; ++gg) {
+                float a = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    if (j >= gg * SG && j < (gg + 1) * SG) a += pe[k][j];
+                v += a * inv[t * HC_G + gg];
+            }
+            v = D::round(D::round(v) / (float)HC_G);
+            const float sg = 1.0f / (1.0f + expf(-v));
+            if (r < HC_R) sw[t * HC_R + r] = D::round(v * sg);
+            else D::store(inj, (long)t * HC_G + r - HC_R, 2.0f * D::round(sg));
+        }
+    }
+    for (int it = early ? T * rows : tid; it < T * rows; it += 512) {
+        const int t = it / rows, r = it % rows;
+        const float* p = part + (long)t * NS * HC_PART + r;
+        // every slice's partial at once (NS <= 16), then the per-stream sums in order
+        float pv[16];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) pv[j] = j < NS ? p[(long)j * HC_PART] : 0.0f;
+        float v = 0.0f;
+        for (int gg = 0; gg < HC_G; ++gg) {
+            float a = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 16; ++j)
+                if (j >= gg * SG && j < (gg + 1) * SG) a += pv[j];
+            v += a * inv[t * HC_G + gg];
+        }
+        v = D::round(D::round(v) / (float)HC_G);
+        const float sg = 1.0f / (1.0f + expf(-v));
+        if (r < HC_R) sw[t * HC_R + r] = D::round(v * sg);
+        else D::store(inj, (long)t * HC_G + r - HC_R, 2.0f * D::round(sg));
+    }
+    __syncthreads();
+    // all the dot products first, then the half-warp sums in independent rounds
+    // each weight word decoded once; every token's sum still runs over k in order
+    float dt[4][8];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+#pragma unroll
+        for (int t = 0; t < 8; ++t) dt[q][t] = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const hc_w4 wd = hc_dec4(w[q][k]);
+            const float f = f16_to_f32(sc[q][k]);
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                if (t >= T) break;
+                dt[q][t] += f * hc_dot4w(wd, sw4[t * (HC_R / 4) + 16 * k + hl]);
+            }
+        }
+    }
+#pragma unroll
+    for (int off = 1; off < 16; off <<= 1)
+#pragma unroll
+        for (int q = 0; q < 4; ++q)
+#pragma unroll
+            for (int t = 0; t < 8; ++t)
+                if (t < T) dt[q][t] += __shfl_xor_sync(0xffffffff, dt[q][t], off);
+    if (hl == 0) {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int rq = 2 * q + hw, j = rq >> 2, i = rq & 3, col = 2 * warp + j;
+#pragma unroll
+            for (int t = 0; t < 8; ++t)
+                if (t < T) so[t][col][i] = dt[q][t];
+        }
+    }
+    __syncthreads();
+    // the gates, a (token, column, stream) per thread
+    for (int it = tid; it < T * HC_COLS * HC_G; it += 512) {
+        const int t = it / (HC_COLS * HC_G), col = (it / HC_G) % HC_COLS, i = it % HC_G;
+        const float n = D::round(sx[t][i][col] * inv[t * HC_G + i] * snw[i][col]);
+        so[t][col][i] = D::round(D::round(1.0f / (1.0f + expf(-D::round(so[t][col][i])))) * n);
+    }
+    __syncthreads();
+    if (warp < T) {
+        const float v = D::round((so[warp][lane][0] + so[warp][lane][1] + so[warp][lane][2] + so[warp][lane][3]) / (float)HC_G);
+        D::store(out, (long)warp * H + blockIdx.x * HC_COLS + lane, v);
+        kq_prep_warp(v, prep + (long)warp * KQ_PREP_STRIDE(H), H, blockIdx.x);
+    }
+}
+
+#define DEFINE_HC_Q8(SUFFIX, D)                                                                                \
+    extern "C" __global__ void hc_read_down_q8_##SUFFIX(const D::T* x, const D::T* y, const D::T* yi,          \
+                                                        D::T* xo, const float* nw, const u8* dn, const u8* ij, \
+                                                        float* part, int C, int T) {                           \
+        hc_read_down_q8<D>(x, y, yi, xo, nw, dn, ij, part, C, T);                                              \
+    }                                                                                                          \
+    extern "C" __global__ void hc_read_up_q8_##SUFFIX(const D::T* x, const float* nw, const float* part,       \
+                                                      const u8* up, D::T* o, D::T* inj, float* prep, int C,    \
+                                                      int T, float eps) {                                      \
+        hc_read_up_q8<D>(x, nw, part, up, o, inj, prep, C, T, eps);                                            \
+    }
+
+DEFINE_HC_Q8(f32, F32)
+DEFINE_HC_Q8(bf16, BF16)
+DEFINE_HC_Q8(f16, F16)

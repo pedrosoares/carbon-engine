@@ -736,9 +736,9 @@ __device__ __forceinline__ unsigned pd_hi(const unsigned* starts, int b, int pai
 }
 
 template <class A, int F>
-__device__ void paged_decode_tc(const u16* q, const u16* kc, const u16* vc, const unsigned* slots,
+__device__ bool paged_decode_tc(const u16* q, const u16* kc, const u16* vc, const unsigned* slots,
                                 const unsigned* starts, float* part, int H, int KVH, int D, float scale, int NCW,
-                                int pairs) {
+                                int pairs, int cl, int NCL, int kvh, int b) {
     __shared__ u32 stage[PD_WARPS][16][PD_MAXD / 2];
     __shared__ float sp[PD_WARPS][16][PD_G];
     __shared__ float tq[16];  // TQ4 centroids
@@ -748,26 +748,13 @@ __device__ void paged_decode_tc(const u16* q, const u16* kc, const u16* vc, cons
     }
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane >> 2, tg = lane & 3;
     const int G = H / KVH, KS = D / 16;
-    const int c = blockIdx.x % NCW;
-    const int kvh = (blockIdx.x / NCW) % KVH, b = blockIdx.x / NCW / KVH;
     const unsigned s0 = pd_lo(starts, b, pairs), s1 = pd_hi(starts, b, pairs);
-    if (s0 + (unsigned)c * (PD_WARPS * PD_WP) >= s1) return;  // the whole block is past the end
-    const unsigned p0 = s0 + (unsigned)c * (PD_WARPS * PD_WP) + (unsigned)warp * PD_WP;
-    const unsigned p1 = p0 + PD_WP < s1 ? p0 + PD_WP : s1;
-
+    // warp gw of the NW warps of this (row, KV head) takes tiles gw, gw + NW, ... (16 positions
+    // each) and keeps its softmax state across them; the block's warps then merge once
+    const int NW = NCL * PD_WARPS, gw = cl * PD_WARPS + warp;
+    if (s0 + 16u * (unsigned)(cl * PD_WARPS) >= s1) return false;  // the whole block is past the end
     u32(*st)[PD_MAXD / 2] = stage[warp];
     float(*pw)[PD_G] = sp[warp];
-    if (p0 >= s1) {
-        // this warp's part of the chunk is empty: weight exp(-inf) in the merge
-        if (lane < PD_G) {
-            pw[0][lane] = -1e30f;
-            pw[1][lane] = 0.0f;
-        }
-        for (int e = lane; e < D * PD_G; e += 32) ((float*)st)[e] = 0.0f;
-        __syncthreads();
-        pd_block_merge(stage, sp, part + ((((long)b * KVH + kvh) * NCW + c) * PD_G) * (D + 2), D);
-        return;
-    }
     u32 qf[PD_MAXD / 16][2];
     const u32* qr = (const u32*)(q + ((long)b * H + (long)kvh * G + (g < G ? g : 0)) * D);
 #pragma unroll
@@ -781,7 +768,7 @@ __device__ void paged_decode_tc(const u16* q, const u16* kc, const u16* vc, cons
 #pragma unroll
     for (int ds = 0; ds < PD_MAXD / 16; ++ds) acc[ds][0] = acc[ds][1] = acc[ds][2] = acc[ds][3] = 0.0f;
 
-    for (unsigned t0 = p0; t0 < p1; t0 += 16) {
+    for (unsigned t0 = s0 + 16u * (unsigned)gw; t0 < s1; t0 += 16u * (unsigned)NW) {
         // positions past the end re-read the last one and get zero weight
         pd_stage<A, F>(st, kc, slots, t0, s1, KVH, kvh, D, lane, tq);
         __syncwarp();
@@ -794,7 +781,7 @@ __device__ void paged_decode_tc(const u16* q, const u16* kc, const u16* vc, cons
                 Mma<A>::run(s, a, qf[ks]);
             }
         }
-        bool va = t0 + g < p1, vb = t0 + g + 8 < p1;
+        bool va = t0 + g < s1, vb = t0 + g + 8 < s1;
         float s00 = va ? s[0] * scale : -1e30f, s01 = va ? s[1] * scale : -1e30f;
         float s10 = vb ? s[2] * scale : -1e30f, s11 = vb ? s[3] * scale : -1e30f;
         // heads 2tg / 2tg+1 live in the 8 lanes with this tg
@@ -864,7 +851,8 @@ __device__ void paged_decode_tc(const u16* q, const u16* kc, const u16* vc, cons
         }
     }
     __syncthreads();
-    pd_block_merge(stage, sp, part + ((((long)b * KVH + kvh) * NCW + c) * PD_G) * (D + 2), D);
+    pd_block_merge(stage, sp, part + ((((long)b * KVH + kvh) * NCW + cl) * PD_G) * (D + 2), D);
+    return true;
 }
 
 // grid B * H blocks of D threads: thread d sums its element over the row's chunks
@@ -875,7 +863,32 @@ __device__ void paged_decode_merge(const float* part, const unsigned* starts, u1
     if (d >= D) return;
     const int G = H / KVH, kvh = h / G, hh = h % G;
     const unsigned len = pd_hi(starts, b, pairs) - pd_lo(starts, b, pairs);
-    int nc = (int)((len + PD_WARPS * PD_WP - 1) / (PD_WARPS * PD_WP));
+    int nc = (int)((len + PD_WARPS * 16 - 1) / (PD_WARPS * 16));  // blocks with a tile (paged_decode_tc)
+    if (nc > 64) nc = 64;                                          // PD_NCL
+    if (nc > NCW) nc = NCW;
+    const float* p0 = part + ((((long)b * KVH + kvh) * NCW) * PD_G + hh) * (D + 2);
+    const long step = (long)PD_G * (D + 2);
+    float mm = -1e30f;
+    for (int c = 0; c < nc; ++c) mm = fmaxf(mm, p0[c * step]);
+    float ll = 0.0f, o = 0.0f;
+    for (int c = 0; c < nc; ++c) {
+        float w = __expf(p0[c * step] - mm);
+        ll += w * p0[c * step + 1];
+        o += w * p0[c * step + 2 + d];
+    }
+    A::store(out, ((long)b * H + h) * D + d, ll > 0.0f ? o / ll : 0.0f);
+}
+
+// paged_decode_merge for paged_decode_tc_rows: min(chunks, PDR_NCL) partials per row
+template <class A>
+__device__ void paged_decode_merge_rows(const float* part, const unsigned* starts, u16* out, int H, int KVH, int D,
+                                        int NCW, int pairs) {
+    const int b = blockIdx.x / H, h = blockIdx.x % H, d = threadIdx.x;
+    if (d >= D) return;
+    const int G = H / KVH, kvh = h / G, hh = h % G;
+    const unsigned len = pd_hi(starts, b, pairs) - pd_lo(starts, b, pairs);
+    int nc = (int)((len + 32 - 1) / 32);  // PDR_POS
+    if (nc > 128) nc = 128;                // PDR_NCL
     if (nc > NCW) nc = NCW;
     const float* p0 = part + ((((long)b * KVH + kvh) * NCW) * PD_G + hh) * (D + 2);
     const long step = (long)PD_G * (D + 2);
@@ -899,7 +912,10 @@ __device__ void paged_decode_merge(const float* part, const unsigned* starts, u1
 // the first len_j positions of the last row's slot table (its own table is a prefix of it).
 // Each warp writes its columns' partials for paged_decode_merge (same layout).
 #define PDR_WARPS 6   // 48 columns: 8 rows of 6 heads
-#define PDR_POS 256
+#define PDR_POS 32
+// blocks per (row group, KV head): block cl walks chunks cl, cl + PDR_NCL, ... and keeps its
+// softmax state across them, so it leaves one partial (paged_decode_merge_rows reads them)
+#define PDR_NCL 128
 
 #define PDR_KW (PD_MAXD / 2 + 4)  // words per staged K row: padded, conflict-free fragment loads
 #define PDR_VS 24                 // u16 per row of the transposed V tile (12 words, likewise)
@@ -909,9 +925,9 @@ __device__ void paged_decode_merge(const float* part, const unsigned* starts, u1
 // (every thread issues a batch of loads before it converts any), int8 pools as their codes:
 // a position's K scale multiplies its scores and its V scale its probabilities.
 template <class A, int F>
-__device__ void paged_decode_tc_rows(const u16* q, const u16* kc, const u16* vc, const unsigned* slots,
+__device__ bool paged_decode_tc_rows(const u16* q, const u16* kc, const u16* vc, const unsigned* slots,
                                      const unsigned* starts, const unsigned* links, float* part, int H, int KVH,
-                                     int D, float scale, int NCW, int pairs) {
+                                     int D, float scale, int NCW, int pairs, int cl, int kvh, int b) {
     __shared__ u32 sk[16][PDR_KW];
     __shared__ u16 sv[PD_MAXD * PDR_VS];
     __shared__ float ksc[16], vsc[16];
@@ -920,16 +936,12 @@ __device__ void paged_decode_tc_rows(const u16* q, const u16* kc, const u16* vc,
     __shared__ unsigned ssl[PDR_POS];  // the chunk's slots
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane >> 2, tg = lane & 3;
     const int G = H / KVH, KS = D / 16;
-    const int c = blockIdx.x % NCW;
-    const int kvh = (blockIdx.x / NCW) % KVH, b = blockIdx.x / NCW / KVH;
     const unsigned link = links[b];
-    if (link & 2u) return;  // the group's first row computes this one
+    if (link & 2u) return false;  // the group's first row computes this one
     const int R = 1 + (int)(link >> 8);
     // the last row's table covers every row of the group
     const unsigned s0 = pd_lo(starts, b + R - 1, pairs), s1 = pd_hi(starts, b + R - 1, pairs);
-    const unsigned p0 = s0 + (unsigned)c * PDR_POS;
-    if (p0 >= s1) return;
-    const unsigned p1 = p0 + PDR_POS < s1 ? p0 + PDR_POS : s1;
+    if (s0 + (unsigned)cl * PDR_POS >= s1) return false;  // no chunk for this block
     // this lane feeds column 8 * warp + g (scores) and owns columns 8 * warp + 2tg, + 1 (results)
     const int ncol = R * G;
     const int colq = 8 * warp + g, col0 = 8 * warp + 2 * tg, col1 = col0 + 1;
@@ -959,7 +971,10 @@ __device__ void paged_decode_tc_rows(const u16* q, const u16* kc, const u16* vc,
     const int KI = 16 * (D / 4), VI = 8 * (D / 4);  // staging items: (row, 4 dims), (row pair, 4 dims)
 
     if (F == 2) tq4_lut_init<A>(lut);
+    for (unsigned p0 = s0 + (unsigned)cl * PDR_POS; p0 < s1; p0 += PDR_NCL * PDR_POS) {
+    const unsigned p1 = p0 + PDR_POS < s1 ? p0 + PDR_POS : s1;
     // the chunk's slots once: a tile's K and V loads then do not wait for its slot loads
+    __syncthreads();
     for (unsigned i = threadIdx.x; i < PDR_POS; i += blockDim.x) ssl[i] = p0 + i < s1 ? slots[p0 + i] : 0u;
     __syncthreads();
     for (unsigned t0 = p0; t0 < p1; t0 += 16) {
@@ -1085,9 +1100,10 @@ __device__ void paged_decode_tc_rows(const u16* q, const u16* kc, const u16* vc,
         }
         __syncthreads();  // every warp is done with the staged tile
     }
+    }
     // partials of this lane's two columns: (row b + j, head) in paged_decode_merge's layout
-    float* h0 = part + ((((long)(b + j0) * KVH + kvh) * NCW + c) * PD_G + col0 % G) * (D + 2);
-    float* h1 = part + ((((long)(b + j1) * KVH + kvh) * NCW + c) * PD_G + col1 % G) * (D + 2);
+    float* h0 = part + ((((long)(b + j0) * KVH + kvh) * NCW + cl) * PD_G + col0 % G) * (D + 2);
+    float* h1 = part + ((((long)(b + j1) * KVH + kvh) * NCW + cl) * PD_G + col1 % G) * (D + 2);
     if (g == 0) {
         if (live0) {
             h0[0] = m0;
@@ -1112,6 +1128,7 @@ __device__ void paged_decode_tc_rows(const u16* q, const u16* kc, const u16* vc,
             }
         }
     }
+    return true;
 }
 
 // Quantize new K or V rows into a Q8 pool. grid T * KVH blocks of D threads; x [T, KVH * D],
@@ -1160,45 +1177,59 @@ __device__ void kv_tq4_write(const u16* x, unsigned char* pool, const unsigned* 
     if (d == 0) *(float*)(row + D / 2) = scale * TQ4_UNBIAS;
 }
 
+// At most PD_NCL blocks per (row, KV head) for paged_decode_tc: the grid does not grow with
+// the pool (most of which is past a step's context), and a short context still spreads its
+// 16-position tiles over every block's warps.
+#define PD_NCL 64
+
 #define DEFINE_PD_TC(SUFFIX, A)                                                                               \
     extern "C" __global__ void paged_decode_tc_##SUFFIX(const u16* q, const u16* k, const u16* v,            \
                                                         const unsigned* slots, const unsigned* starts,        \
                                                         float* part, int H, int KVH, int D, float scale,      \
                                                         int NCW, int pairs) {                                 \
-        paged_decode_tc<A, 0>(q, k, v, slots, starts, part, H, KVH, D, scale, NCW, pairs);                    \
+        const int NCL = NCW < PD_NCL ? NCW : PD_NCL;                                                          \
+        paged_decode_tc<A, 0>(q, k, v, slots, starts, part, H, KVH, D, scale, NCW, pairs, blockIdx.x % NCL, NCL, \
+                              (blockIdx.x / NCL) % KVH, blockIdx.x / NCL / KVH);                    \
     }                                                                                                         \
     extern "C" __global__ void paged_decode_tc_q8_##SUFFIX(const u16* q, const u16* k, const u16* v,         \
                                                            const unsigned* slots, const unsigned* starts,     \
                                                            float* part, int H, int KVH, int D, float scale,   \
                                                            int NCW, int pairs) {                              \
-        paged_decode_tc<A, 1>(q, k, v, slots, starts, part, H, KVH, D, scale, NCW, pairs);                    \
+        const int NCL = NCW < PD_NCL ? NCW : PD_NCL;                                                          \
+        paged_decode_tc<A, 1>(q, k, v, slots, starts, part, H, KVH, D, scale, NCW, pairs, blockIdx.x % NCL, NCL, \
+                              (blockIdx.x / NCL) % KVH, blockIdx.x / NCL / KVH);                    \
     }                                                                                                         \
     extern "C" __global__ void paged_decode_tc_tq4_##SUFFIX(const u16* q, const u16* k, const u16* v,        \
                                                             const unsigned* slots, const unsigned* starts,    \
                                                             float* part, int H, int KVH, int D, float scale,  \
                                                             int NCW, int pairs) {                             \
-        paged_decode_tc<A, 2>(q, k, v, slots, starts, part, H, KVH, D, scale, NCW, pairs);                    \
+        const int NCL = NCW < PD_NCL ? NCW : PD_NCL;                                                          \
+        paged_decode_tc<A, 2>(q, k, v, slots, starts, part, H, KVH, D, scale, NCW, pairs, blockIdx.x % NCL, NCL, \
+                              (blockIdx.x / NCL) % KVH, blockIdx.x / NCL / KVH);                    \
     }                                                                                                         \
     extern "C" __global__ void paged_decode_tc_rows_##SUFFIX(const u16* q, const u16* k, const u16* v,       \
                                                              const unsigned* slots, const unsigned* starts,   \
                                                              const unsigned* links, float* part, int H,       \
                                                              int KVH, int D, float scale, int NCW,            \
                                                              int pairs) {                                     \
-        paged_decode_tc_rows<A, 0>(q, k, v, slots, starts, links, part, H, KVH, D, scale, NCW, pairs);    \
+        paged_decode_tc_rows<A, 0>(q, k, v, slots, starts, links, part, H, KVH, D, scale, NCW, pairs,                   \
+                                     blockIdx.x % PDR_NCL, (blockIdx.x / PDR_NCL) % KVH, blockIdx.x / PDR_NCL / KVH);    \
     }                                                                                                         \
     extern "C" __global__ void paged_decode_tc_rows_q8_##SUFFIX(const u16* q, const u16* k, const u16* v,    \
                                                                 const unsigned* slots, const unsigned* starts,\
                                                                 const unsigned* links, float* part, int H,    \
                                                                 int KVH, int D, float scale, int NCW,         \
                                                                 int pairs) {                                  \
-        paged_decode_tc_rows<A, 1>(q, k, v, slots, starts, links, part, H, KVH, D, scale, NCW, pairs);     \
+        paged_decode_tc_rows<A, 1>(q, k, v, slots, starts, links, part, H, KVH, D, scale, NCW, pairs,                   \
+                                     blockIdx.x % PDR_NCL, (blockIdx.x / PDR_NCL) % KVH, blockIdx.x / PDR_NCL / KVH);     \
     }                                                                                                             \
     extern "C" __global__ void paged_decode_tc_rows_tq4_##SUFFIX(const u16* q, const u16* k, const u16* v,    \
                                                                 const unsigned* slots, const unsigned* starts,\
                                                                 const unsigned* links, float* part, int H,    \
                                                                 int KVH, int D, float scale, int NCW,         \
                                                                 int pairs) {                                  \
-        paged_decode_tc_rows<A, 2>(q, k, v, slots, starts, links, part, H, KVH, D, scale, NCW, pairs);     \
+        paged_decode_tc_rows<A, 2>(q, k, v, slots, starts, links, part, H, KVH, D, scale, NCW, pairs,                   \
+                                     blockIdx.x % PDR_NCL, (blockIdx.x / PDR_NCL) % KVH, blockIdx.x / PDR_NCL / KVH);     \
     }                                                                                                         \
     extern "C" __global__ void kv_tq4_write_##SUFFIX(const u16* x, unsigned char* pool, const unsigned* idx, \
                                                      int KVH, int D, int W) {                                 \
@@ -1207,6 +1238,11 @@ __device__ void kv_tq4_write(const u16* x, unsigned char* pool, const unsigned* 
     extern "C" __global__ void kv_q8_write_##SUFFIX(const u16* x, signed char* pool, const unsigned* idx,    \
                                                     int KVH, int D, int W) {                                  \
         kv_q8_write<A>(x, pool, idx, KVH, D, W);                                                              \
+    }                                                                                                         \
+    extern "C" __global__ void paged_decode_merge_rows_##SUFFIX(const float* part, const unsigned* starts,   \
+                                                                u16* out, int H, int KVH, int D, int NCW,     \
+                                                                int pairs) {                                  \
+        paged_decode_merge_rows<A>(part, starts, out, H, KVH, D, NCW, pairs);                                 \
     }                                                                                                         \
     extern "C" __global__ void paged_decode_merge_##SUFFIX(const float* part, const unsigned* starts,        \
                                                            u16* out, int H, int KVH, int D, int NCW,          \

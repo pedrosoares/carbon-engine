@@ -32,6 +32,11 @@ fn opt(t: Option<&Tensor>) -> Result<A> {
 
 #[allow(clippy::too_many_arguments)]
 fn launch(dev: &Device, module: &'static str, src: &str, name: &str, grid: (usize, usize), smem: usize, args: &[A]) -> Result<()> {
+    launch_n(dev, module, src, name, grid, 256, smem, args)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_n(dev: &Device, module: &'static str, src: &str, name: &str, grid: (usize, usize), threads: u32, smem: usize, args: &[A]) -> Result<()> {
     let Device::Cuda(d) = dev else { candle_core::bail!("{name}: cuda only") };
     let f = d.get_or_load_custom_func(name, module, src)?;
     let mut b = f.builder();
@@ -42,7 +47,7 @@ fn launch(dev: &Device, module: &'static str, src: &str, name: &str, grid: (usiz
             A::F(x) => b.arg(x),
         };
     }
-    let cfg = LaunchConfig { grid_dim: (grid.0 as u32, grid.1 as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem as u32 };
+    let cfg = LaunchConfig { grid_dim: (grid.0 as u32, grid.1 as u32, 1), block_dim: (threads, 1, 1), shared_mem_bytes: smem as u32 };
     unsafe { b.launch(cfg) }.w()?;
     Ok(())
 }
@@ -65,9 +70,18 @@ fn on(var: &str, dev: &Device) -> bool {
     }
 }
 
+/// On unless the variable is `0` (on every CUDA device: the tensor-core GPUs gain as well).
+fn on_cuda(var: &str, dev: &Device) -> bool {
+    match (std::env::var(var), dev) {
+        (Ok(v), _) => v != "0",
+        (_, Device::Cuda(_)) => true,
+        _ => false,
+    }
+}
+
 /// `CARBON_HC_READ`: hyper-connection reads in two launches, Q8 weights kept packed for them.
 pub fn hc_read_enabled(dev: &Device) -> bool {
-    on("CARBON_HC_READ", dev)
+    on_cuda("CARBON_HC_READ", dev)
 }
 
 /// `CARBON_MOE_RETAIN`: prefill leaves each layer's most-used experts in the slot cache.
@@ -78,6 +92,11 @@ pub fn moe_retain_enabled(dev: &Device) -> bool {
 thread_local! {
     /// The last activations a kernel also returned quantized, and that copy.
     static PREPARED: RefCell<Option<(Tensor, Tensor)>> = const { RefCell::new(None) };
+}
+
+/// Drop the activations [`hc_read`] kept (at the end of every layer pass).
+pub fn clear_prepared() {
+    PREPARED.with(|c| c.borrow_mut().take());
 }
 
 /// `x`'s prepared activations (`kquant_prep`) if [`hc_read`] already made them.
@@ -145,6 +164,9 @@ pub fn hc_read(x: &Tensor, prev: Option<(&Tensor, &Tensor)>, w: &HcWeights) -> R
         None => None,
     };
     let sfx = k::suffix(dtype)?;
+    if w.q8 && c % (HC_QSL * HC) == 0 && c / HC_QSL <= 16 && hc_q8_enabled(dev) {
+        return hc_read_q8(x, prev, w, t, c, &sfx);
+    }
     let part = empty((t, c / HC_SLICE, HC_PART), DType::F32, dev)?;
     let mixed = empty((t, h), dtype, dev)?;
     let inject = w.inject.map(|_| empty((t, HC), dtype, dev)).transpose()?;
@@ -172,6 +194,54 @@ pub fn hc_read(x: &Tensor, prev: Option<(&Tensor, &Tensor)>, w: &HcWeights) -> R
         (h / 32, 1),
         0,
         &[p(&x)?, p(w.norm)?, p(&part)?, p(w.up)?, p(&mixed)?, opt(inject.as_ref())?, p(&prep)?, i(c), i(t), i(usize::from(w.q8)), A::F(w.eps)],
+    )?;
+    PREPARED.with(|m| *m.borrow_mut() = Some((mixed.clone(), prep)));
+    Ok(HcOut { x, mixed, inject })
+}
+
+/// `CARBON_HC_Q8`: [`hc_read`] on the coalesced Q8 kernels (on by default on GPUs with tensor cores,
+/// where launches are cheap: the up projection no longer folds every partial again per block).
+fn hc_q8_enabled(dev: &Device) -> bool {
+    match (std::env::var("CARBON_HC_Q8"), dev) {
+        (Ok(v), _) => v != "0",
+        (_, Device::Cuda(d)) => k::has_tensor_cores(d),
+        _ => false,
+    }
+}
+
+const HC_RS: usize = 33; // row groups of hc_read_down_q8 (8 rows: one per warp)
+const HC_QSL: usize = 1024; // its columns per block
+
+fn hc_read_q8(x: Tensor, prev: Option<(Tensor, Tensor, Tensor)>, w: &HcWeights, t: usize, c: usize, sfx: &str) -> Result<HcOut> {
+    let (dev, dtype) = (x.device().clone(), x.dtype());
+    let h = c / HC;
+    let part = empty((t, c / HC_QSL, HC_PART), DType::F32, &dev)?;
+    let mixed = empty((t, h), dtype, &dev)?;
+    let inject = w.inject.map(|_| empty((t, HC), dtype, &dev)).transpose()?;
+    let prep = empty((t, k::kq_prep_stride(h)), DType::F32, &dev)?;
+    let (y, yi, xo) = match &prev {
+        Some((y, yi, xo)) => (Some(y), Some(yi), Some(xo)),
+        None => (None, None, None),
+    };
+    launch(
+        &dev,
+        "carbon_hc",
+        k::hc_ptx()?,
+        &format!("hc_read_down_q8_{sfx}"),
+        (c / HC_QSL, HC_RS),
+        t * HC_QSL * 4,
+        &[p(&x)?, opt(y)?, opt(yi)?, opt(xo)?, p(w.norm)?, p(w.down)?, opt(w.inject)?, p(&part)?, i(c), i(t)],
+    )?;
+    let x = prev.map_or(x, |(_, _, xo)| xo);
+    launch_n(
+        &dev,
+        "carbon_hc",
+        k::hc_ptx()?,
+        &format!("hc_read_up_q8_{sfx}"),
+        (h / 32, 1),
+        512,
+        0,
+        &[p(&x)?, p(w.norm)?, p(&part)?, p(w.up)?, p(&mixed)?, opt(inject.as_ref())?, p(&prep)?, i(c), i(t), A::F(w.eps)],
     )?;
     PREPARED.with(|m| *m.borrow_mut() = Some((mixed.clone(), prep)));
     Ok(HcOut { x, mixed, inject })
@@ -228,10 +298,20 @@ pub fn moe_step_supported(table: &MoeTable, shared: Option<&SharedExpert>, gate:
         && moe_step_enabled(gate.device())
 }
 
+/// `CARBON_MOE_GROUPED`: [`MoeStep::compute`] on the kernels grouped by expert (on by default on GPUs
+/// with tensor cores): many more loads in flight, and an expert's weights read once per step.
+fn moe_grouped_enabled(dev: &Device) -> bool {
+    match (std::env::var("CARBON_MOE_GROUPED"), dev) {
+        (Ok(v), _) => v != "0",
+        (_, Device::Cuda(d)) => k::has_tensor_cores(d),
+        _ => false,
+    }
+}
+
 /// `CARBON_MOE_STEP`: a step's MoE block in three launches with 8-bit activations, and the same
 /// arithmetic in prefill.
 pub fn moe_step_enabled(dev: &Device) -> bool {
-    on("CARBON_MOE_STEP", dev)
+    on_cuda("CARBON_MOE_STEP", dev)
 }
 
 impl<'a> MoeStep<'a> {
@@ -283,6 +363,47 @@ impl<'a> MoeStep<'a> {
         let act = empty(t * kt * stride, DType::F32, dev)?;
         let y = empty((t, h), self.dtype, dev)?;
         let ids = raw_ptr(&self.route)?;
+        if t <= 8 && t * kk <= 32 && h % 64 == 0 && moe_grouped_enabled(dev) {
+            launch_n(
+                dev,
+                "carbon_moe_step",
+                moe_step_ptx()?,
+                "moe_gate_up_kqg",
+                (n / 32, t * kk + 1),
+                512,
+                t * k::kq_prep_stride(h) * 4,
+                &[p(&tb.tab)?, p(&self.prep)?, A::P(ids), w(0)?, w(1)?, p(&act)?, i(t), i(kk), i(kt), i(n), i(h), A::I(kind_gu), skind(0)],
+            )?;
+            let part = empty((t * kk + t) * h, DType::F32, dev)?;
+            launch(
+                dev,
+                "carbon_moe_step",
+                moe_step_ptx()?,
+                "moe_down_kqe",
+                (h / 64, t * kk + 1),
+                t * stride * 4,
+                &[p(&tb.tab)?, p(&act)?, A::P(ids), w(2)?, p(&part)?, i(t), i(kk), i(kt), i(n), i(h), A::I(kind_dn), skind(2)],
+            )?;
+            launch(
+                dev,
+                "carbon_moe_step",
+                moe_step_ptx()?,
+                &format!("moe_combine_kqg_{}", k::suffix(self.dtype)?),
+                ((t * h).div_ceil(256), 1),
+                0,
+                &[
+                    p(&part)?,
+                    A::P(ids + 4 * (t * kk) as u64),
+                    A::P(ids + 8 * (t * kk) as u64),
+                    p(&y)?,
+                    i(t),
+                    i(kk),
+                    i(h),
+                    i(usize::from(self.shared.is_some())),
+                ],
+            )?;
+            return Ok(y);
+        }
         launch(
             dev,
             "carbon_moe_step",

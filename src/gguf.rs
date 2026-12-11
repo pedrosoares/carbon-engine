@@ -1695,6 +1695,26 @@ fn repack_q8_0(src: &[u8], rows: usize, cols: usize) -> Vec<u8> {
     out
 }
 
+/// f32 rows `[rows, cols]` (cols a multiple of 256) quantized to Q8_0 in the repacked layout
+/// (`KKind::Q8`): per 256 weights 8 f16 scales (max |w| / 127 per 32), then the 256 codes.
+pub fn quantize_q8_repacked(w: &[f32], rows: usize, cols: usize) -> Vec<u8> {
+    let rb = cols / QK_K * Q8B_BLOCK;
+    let mut out = vec![0u8; rows * rb];
+    out.par_chunks_mut(rb).zip(w.par_chunks(cols)).for_each(|(o, r)| {
+        for (ob, sb) in o.chunks_exact_mut(Q8B_BLOCK).zip(r.chunks_exact(QK_K)) {
+            for (g, grp) in sb.chunks_exact(QK8_0).enumerate() {
+                let d = half::f16::from_f32(grp.iter().fold(0f32, |m, &x| m.max(x.abs())) / 127.0);
+                ob[2 * g..2 * g + 2].copy_from_slice(&d.to_le_bytes());
+                let inv = if d.to_f32() > 0.0 { 1.0 / d.to_f32() } else { 0.0 };
+                for (i, &x) in grp.iter().enumerate() {
+                    ob[16 + g * QK8_0 + i] = ((x * inv).round().clamp(-127.0, 127.0) as i8) as u8;
+                }
+            }
+        }
+    });
+    out
+}
+
 /// Decode Q8_0 blocks (`src.len() / 34` of them) into `dst`.
 /// UE4M3 scale byte -> f32 (llama.cpp `ggml_ue4m3_to_fp32` without its 0.5, which goes with the
 /// doubled E2M1 table): plain E4M3 with the sign bit clear, 0x7F (NaN) read as 0.

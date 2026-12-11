@@ -846,6 +846,9 @@ impl LayerStack {
         if let (Some((y, inj)), Some(Residual::Hyper { mlp, .. })) = (pending, self.layers.last().map(|l| &l.residual)) {
             x = mlp.combine(&x, &y, &inj)?;
         }
+        // a captured step must not free the previous step's buffers (hc_read keeps its last output)
+        #[cfg(feature = "cuda")]
+        crate::kernels::step::clear_prepared();
         Ok(x)
     }
 
@@ -904,8 +907,30 @@ pub struct ModelHead {
     /// Qwen3.8: the embedding is copied into this many residual streams.
     streams: usize,
     lm_head: layers::QLinear,
+    /// MTP drafts score only these tokens: the LM head's rows for them, and their ids
+    /// (`--mtp-draft-vocab` / `CARBON_MTP_DRAFT_VOCAB`: a file of little-endian 32-bit token ids).
+    draft: Option<(layers::QLinear, Vec<u32>)>,
     pub device: Device,
     pub dtype: DType,
+}
+
+/// The LM head's rows for the draft vocabulary in `path` (K-quant heads only).
+fn draft_head(lm_head: &layers::QLinear, path: &str) -> Result<Option<(layers::QLinear, Vec<u32>)>> {
+    let layers::QLinear::KQuant(q) = lm_head else {
+        tracing::warn!("--mtp-draft-vocab: only for a K-quant LM head; drafts score every token");
+        return Ok(None);
+    };
+    let raw = anyhow::Context::with_context(std::fs::read(path), || format!("reading the draft vocabulary {path}"))?;
+    let mut ids: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).filter(|&i| (i as usize) < q.rows).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        bail!("the draft vocabulary {path} has no token of this model");
+    }
+    let idx = Tensor::from_slice(&ids, ids.len(), q.data.device())?;
+    let data = q.data.index_select(&idx, 0)?;
+    tracing::info!("MTP drafts score {} of {} tokens ({path})", ids.len(), q.rows);
+    Ok(Some((layers::QLinear::KQuant(crate::gguf::KQuant { kind: q.kind, data, rows: ids.len(), cols: q.cols }), ids)))
 }
 
 impl ModelHead {
@@ -917,6 +942,7 @@ impl ModelHead {
             return Ok(Self {
                 inkling: Some(inkling::Head::load(src, cfg, &p.device)?),
                 lm_head: layers::QLinear::Dense(Linear::new(Tensor::zeros((1, 1), p.dtype, &p.device)?, None)),
+                draft: None,
                 norm: FinalNorm::Rms(RmsNorm::load(src, "output_norm.weight", cfg.rms_norm_eps, p)?),
                 embed,
                 streams: 1,
@@ -958,6 +984,10 @@ impl ModelHead {
                 1,
             ),
         };
+        let draft = match std::env::var("CARBON_MTP_DRAFT_VOCAB") {
+            Ok(path) if !path.is_empty() => draft_head(&lm_head, &path)?,
+            _ => None,
+        };
         Ok(Self {
             #[cfg(feature = "cuda")]
             inkling: None,
@@ -965,6 +995,7 @@ impl ModelHead {
             norm,
             streams,
             lm_head,
+            draft,
             device: p.device.clone(),
             dtype: p.dtype,
         })
@@ -1003,6 +1034,23 @@ impl ModelHead {
     pub fn project(&self, mixed: &Tensor) -> Result<Tensor> {
         let h = mixed.to_device(&self.device)?.to_dtype(self.dtype)?;
         Ok(self.lm_head.forward(&h)?.to_dtype(DType::F32)?)
+    }
+
+    /// [`ModelHead::project`] for MTP drafts: the logits of the draft vocabulary, and its token ids
+    /// (`None`: every token, the logits' own column).
+    pub fn project_draft(&self, mixed: &Tensor) -> Result<(Tensor, Option<&[u32]>)> {
+        match &self.draft {
+            Some((head, ids)) => {
+                let h = mixed.to_device(&self.device)?.to_dtype(self.dtype)?;
+                Ok((head.forward(&h)?.to_dtype(DType::F32)?, Some(ids)))
+            }
+            None => Ok((self.project(mixed)?, None)),
+        }
+    }
+
+    /// The draft vocabulary's token ids, if drafts score a subset.
+    pub fn draft_ids(&self) -> Option<&[u32]> {
+        self.draft.as_ref().map(|(_, ids)| ids.as_slice())
     }
 
     /// Logits in f32 for the selected rows of `hidden`.

@@ -450,11 +450,210 @@ __device__ void moe_router(const typename D::T* x, const typename D::T* gate, co
     }
 }
 
+// ---- A multi-token step (MTP verify) grouped by expert, for GPUs with cheap launches (NVIDIA) ----
+//
+// Each block finds the step's distinct experts among the T * K routing ids itself (T * K <= 32: a
+// warp's match), so an expert's weights are decoded once for every token routed to it. The work
+// items are (expert, super-block, 32-weight group): many independent loads in flight per lane,
+// where the kernels above walk a whole super-block per lane.
+
+// warp 0: s_e[u] = the u-th distinct expert (in order of first use), s_m[u] = its pairs (bit t * K + k)
+__device__ __forceinline__ void kug_unique(const unsigned* ids, int P, unsigned* s_e, unsigned* s_m, int* s_U) {
+    if (threadIdx.x >= 32) return;
+    const int lane = threadIdx.x;
+    const bool on = lane < P;
+    const unsigned key = on ? ids[lane] : 0x80000000u | lane;
+    const unsigned m = __match_any_sync(0xffffffffu, key);
+    const bool lead = on && (__ffs(m) - 1) == lane;
+    const unsigned leads = __ballot_sync(0xffffffffu, lead);
+    if (lead) {
+        const int u = __popc(leads & ((1u << lane) - 1u));
+        s_e[u] = key;
+        s_m[u] = m;
+    }
+    if (lane == 0) *s_U = __popc(leads);
+}
+
+// The tokens of block y's expert: n rows of `src` (row indices), whose results go to rows `dst`.
+// y < U: the y-th distinct expert (its pairs t * K + k: act rows t * KT + k); y == P: the shared
+// expert (pair K of every token). Returns the weights (or 0: nothing to do).
+__device__ __forceinline__ const u8* kug_tokens(const u64* tab, int col, const u8* sh, const unsigned* s_e,
+                                                const unsigned* s_m, int U, int y, int T, int K, int KT, int* src,
+                                                int* dst, int* n) {
+    const int P = T * K;
+    int c = 0;
+    const u8* W = 0;
+    if (y == P) {
+        W = sh;
+        for (int t = 0; t < T; ++t) {
+            src[c] = t * KT + K;
+            dst[c++] = P + t;
+        }
+    } else if (y < U) {
+        W = (const u8*)tab[(long)s_e[y] * 6 + col];
+        const unsigned m = s_m[y], kmask = (1u << K) - 1u;
+        for (int t = 0; t < T; ++t) {
+            const unsigned mt = (m >> (t * K)) & kmask;
+            if (mt) {
+                const int k = __ffs(mt) - 1;
+                src[c] = t * KT + k;
+                dst[c++] = t * K + k;
+            }
+        }
+    }
+    *n = c;
+    return W;
+}
+
+template <int KIND>
+__device__ void kug_feature(const u8* G, const u8* Uw, long f, const uint4* sp, int stride4, int H, int n,
+                            const unsigned* grid, float* so, int slot) {
+    const int lane = threadIdx.x & 31;
+    const long rb = (long)(H / 256) * KQ_BLOCK(KIND);
+    float g[8], u[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) g[j] = u[j] = 0.0f;
+    for (int it = G ? lane : (H / 256) * 8; it < (H / 256) * 8; it += 32) {  // (an absent expert adds nothing)
+        const int sb = it >> 3, j = it & 7, col = 256 * sb + 32 * j;
+        KuW wg, wu;
+        ku_decode<KIND>((const unsigned*)(G + f * rb + sb * KQ_BLOCK(KIND)), j, grid, wg);
+        ku_decode<KIND>((const unsigned*)(Uw + f * rb + sb * KQ_BLOCK(KIND)), j, grid, wu);
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            if (q >= n) break;
+            const uint4* x = sp + q * stride4;
+            const float* xf = (const float*)x;
+            g[q] += ku_apply<KIND>(wg, x + col / 16, xf[H / 4 + col / 32], xf + H / 4 + H / 32 + col / 16);
+            u[q] += ku_apply<KIND>(wu, x + col / 16, xf[H / 4 + col / 32], xf + H / 4 + H / 32 + col / 16);
+        }
+    }
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        if (q >= n) break;
+        float a = g[q], b = u[q];
+        for (int off = 16; off > 0; off >>= 1) {
+            a += __shfl_xor_sync(0xffffffffu, a, off);
+            b += __shfl_xor_sync(0xffffffffu, b, off);
+        }
+        if (lane == 0) so[q * 32 + slot] = a / (1.0f + expf(-a)) * b;
+    }
+}
+
+// grid (I / 32, T * K + 1), 512 threads (a warp per two features), shared T * KQ_PREP_STRIDE(H) words: only
+// the tokens of the block's expert are staged. T <= 8, T * K <= 32.
+extern "C" __global__ void __launch_bounds__(512) moe_gate_up_kqg(const u64* tab, const float* prep, const unsigned* ids,
+                                           const u8* shg, const u8* shu, float* act, int T, int K, int KT, int I,
+                                           int H, int kind, int skind) {
+    extern __shared__ uint4 sp[];
+    __shared__ unsigned grid[512], s_e[32], s_m[32];
+    __shared__ int s_U;
+    __shared__ float so[8 * 32];
+    const int P = T * K, y = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    kug_unique(ids, P, s_e, s_m, &s_U);
+    __syncthreads();
+    if (y != P && y >= s_U) return;
+    __shared__ int src[8], dst[8], s_n;
+    if (threadIdx.x == 0) kug_tokens(tab, 0, shg, s_e, s_m, s_U, y, T, K, KT, src, dst, &s_n);
+    const u8* G = y == P ? shg : (const u8*)tab[(long)s_e[y] * 6];
+    const u8* Uw = y == P ? shu : (const u8*)tab[(long)s_e[y] * 6 + 2];
+    if (y == P && !shg) return;
+    const int kd = y == P ? skind : kind, stride4 = KQ_PREP_STRIDE(H) / 4;
+    __syncthreads();
+    const int n = s_n;
+    for (int q = 0; q < n; ++q) {
+        const uint4* s = (const uint4*)(prep + (long)(src[q] / KT) * KQ_PREP_STRIDE(H));  // the token's input
+        for (int i = threadIdx.x; i < stride4; i += blockDim.x) sp[q * stride4 + i] = s[i];
+    }
+    ku_stage_grid(kd, grid);
+    __syncthreads();
+#define KU_CALL(N)                                                                  \
+    kug_feature<N>(G, Uw, blockIdx.x * 32 + warp, sp, stride4, H, n, grid, so, warp); \
+    kug_feature<N>(G, Uw, blockIdx.x * 32 + 16 + warp, sp, stride4, H, n, grid, so, 16 + warp)
+    KU_SWITCH(kd, KU_CALL)
+#undef KU_CALL
+    __syncthreads();
+    if (warp < n) kq_prep_warp(so[warp * 32 + lane], act + (long)src[warp] * KQ_PREP_STRIDE(I), I, blockIdx.x);
+}
+
+// grid (H / 64, T * K + 1), 256 threads: 64 rows of one expert, 16 lanes a row, for the expert's tokens
+// only (staged in shared memory, T * KQ_PREP_STRIDE(I) words at most). part[dst][h]: the unweighted
+// row of each pair (rows t * K + k) and of the shared expert (rows T * K + t); moe_combine_kqg sums
+// them. A pair's sum has the same order whatever the step's other tokens.
+extern "C" __global__ void moe_down_kqe(const u64* tab, const float* act, const unsigned* ids, const u8* shd, float* part,
+                                        int T, int K, int KT, int I, int H, int kind, int skind) {
+    extern __shared__ uint4 sp[];
+    __shared__ unsigned grid[512], s_e[32], s_m[32];
+    __shared__ int s_U;
+    const int P = T * K, y = blockIdx.y, tid = threadIdx.x;
+    kug_unique(ids, P, s_e, s_m, &s_U);
+    __syncthreads();
+    if (y != P && y >= s_U) return;
+    if (y == P && !shd) return;
+    __shared__ int src[8], dst[8], s_n;
+    if (tid == 0) kug_tokens(tab, 4, shd, s_e, s_m, s_U, y, T, K, KT, src, dst, &s_n);
+    const u8* W = y == P ? shd : (const u8*)tab[(long)s_e[y] * 6 + 4];
+    const int kd = y == P ? skind : kind, stride4 = KQ_PREP_STRIDE(I) / 4;
+    __syncthreads();
+    const int n = s_n;
+    for (int q = 0; q < n; ++q) {
+        const uint4* s = (const uint4*)(act + (long)src[q] * KQ_PREP_STRIDE(I));
+        for (int i = tid; i < stride4; i += 256) sp[q * stride4 + i] = s[i];
+    }
+    ku_stage_grid(kd, grid);
+    __syncthreads();
+    const int l = tid & 15, nb = I / 256;
+#define KU_CALL(KIND)                                                                                              \
+    {                                                                                                              \
+        const long rb = (long)nb * KQ_BLOCK(KIND);                                                                 \
+        for (int pass = 0; pass < 4; ++pass) {                                                                     \
+            const long h = blockIdx.x * 64 + pass * 16 + (tid >> 4);                                               \
+            float acc[8];                                                                                          \
+            _Pragma("unroll") for (int q = 0; q < 8; ++q) acc[q] = 0.0f;                                           \
+            for (int it = W ? l : nb * 8; it < nb * 8; it += 16) {                                                 \
+                const int sb = it >> 3, j = it & 7, col = 256 * sb + 32 * j;                                       \
+                KuW w;                                                                                             \
+                ku_decode<KIND>((const unsigned*)(W + h * rb + sb * KQ_BLOCK(KIND)), j, grid, w);                  \
+                _Pragma("unroll") for (int q = 0; q < 8; ++q) {                                                    \
+                    if (q >= n) break;                                                                             \
+                    const uint4* x = sp + q * stride4;                                                             \
+                    const float* xf = (const float*)x;                                                             \
+                    acc[q] += ku_apply<KIND>(w, x + col / 16, xf[I / 4 + col / 32], xf + I / 4 + I / 32 + col / 16); \
+                }                                                                                                  \
+            }                                                                                                      \
+            _Pragma("unroll") for (int q = 0; q < 8; ++q) {                                                        \
+                if (q >= n) break;                                                                                 \
+                float a = acc[q];                                                                                  \
+                for (int off = 1; off < 16; off <<= 1) a += __shfl_xor_sync(0xffffffffu, a, off);                  \
+                if (l == 0) part[(long)dst[q] * H + h] = a;                                                        \
+            }                                                                                                      \
+        }                                                                                                          \
+    }
+    KU_SWITCH(kd, KU_CALL)
+#undef KU_CALL
+}
+
+// y[t][h] = sum_k wts[t * K + k] * part[t * K + k][h] (+ shw[t] * part[T * K + t][h]); grid ceil(T * H / 256)
+template <class D>
+__device__ void moe_combine_kqg(const float* part, const float* wts, const float* shw, typename D::T* y, int T, int K,
+                                int H, int shared) {
+    const long i = (long)blockIdx.x * 256 + threadIdx.x;
+    if (i >= (long)T * H) return;
+    const int t = i / H, h = i % H;
+    float v = 0.0f;
+    for (int k = 0; k < K; ++k) v += wts[t * K + k] * part[(long)(t * K + k) * H + h];
+    if (shared) v += shw[t] * part[(long)(T * K + t) * H + h];
+    D::store(y, i, v);
+}
+
 #define DEFINE_MOE_STEP(SUFFIX, D)                                                                                \
     extern "C" __global__ void moe_down_kqi_##SUFFIX(const u64* tab, const float* act, const unsigned* ids,       \
                                                      const float* wts, const float* shw, const u8* shd, D::T* y,  \
                                                      int K, int KT, int I, int H, int kind, int skind) {          \
         moe_down_kqi<D>(tab, act, ids, wts, shw, shd, y, K, KT, I, H, kind, skind);                               \
+    }                                                                                                             \
+    extern "C" __global__ void moe_combine_kqg_##SUFFIX(const float* part, const float* wts, const float* shw,    \
+                                                        D::T* y, int T, int K, int H, int shared) {               \
+        moe_combine_kqg<D>(part, wts, shw, y, T, K, H, shared);                                                   \
     }                                                                                                             \
     extern "C" __global__ void moe_router_##SUFFIX(const D::T* x, const D::T* gate, const D::T* shg,              \
                                                    float* lg, int* cnt, unsigned* ids, float* wts, float* shw,    \

@@ -207,8 +207,10 @@ __device__ void qsa_score(const typename D::T* q, const typename D::T* pool, con
     if ((int)blockIdx.x * QSA_WARPS >= maxnb) return;
     for (int i = t; i < nrow * NH * Dm; i += QSA_THREADS) sq[i] = D::load(q, (long)b0 * NH * Dm + i);
     __syncthreads();
-    const int j = blockIdx.x * QSA_WARPS + warp;
-    if (j >= maxnb) return;
+    // the grid is capped (not sized by the pool): blocks walk the block keys gridDim.x apart
+    for (int bx = blockIdx.x; bx * QSA_WARPS < maxnb; bx += gridDim.x) {
+    const int j = bx * QSA_WARPS + warp;
+    if (j >= maxnb) break;
     float rot[QSA_MAX_D / 32];
     const unsigned* have = nullptr;  // the slot table rot[] was built from
 #pragma unroll
@@ -224,6 +226,7 @@ __device__ void qsa_score(const typename D::T* q, const typename D::T* pool, con
         }
         const float v = qsa_key_score(sq + r * NH * Dm, rot, Dm, NH, lane);
         if (lane == 0) scores[(long)(b0 + r) * MAXNB + j] = v;
+    }
     }
 }
 

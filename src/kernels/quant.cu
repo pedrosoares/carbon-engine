@@ -583,7 +583,8 @@ __device__ __forceinline__ void kq_gemv_i8_row(const u8* data, const float* prep
             const float d1 = iq_chunk(b, kind, c, w), d2 = iq_chunk(b, kind, c + 2, w + 8);
             iq_chunk(b, kind, c + 1, w + 4);
             iq_chunk(b, kind, c + 3, w + 12);
-            for (int ti = 0; ti < t; ++ti) {
+            _Pragma("unroll") for (int ti = 0; ti < 8; ++ti) {
+                if (ti >= t) break;
                 const float* base = prep + (long)ti * stride;
                 const int* xq = (const int*)base + u * 16;
                 int ia = 0, ib = 0;
@@ -594,6 +595,38 @@ __device__ __forceinline__ void kq_gemv_i8_row(const u8* data, const float* prep
                 }
                 const float* xs = base + k / 4 + 2 * u;
                 acc[ti] += kq_term_q8(d1, xs[0], ia) + kq_term_q8(d2, xs[1], ib);
+            }
+        }
+    } else if (kind == 3 && (k & 511) == 0) {
+        // coalesced: a half-warp reads a block's 256 codes, 16 bytes a lane; the loads of up to 8
+        // block pairs are issued before any arithmetic
+        const u8* rp = data + row * (long)(k / 256) * Q8B_BLOCK;
+        const int c = lane & 15, half = lane >> 4, pairs = k / 512;
+        for (int i0 = 0; i0 < pairs; i0 += 8) {
+            uint4 w[8];
+            float d[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                if (i0 + j < pairs) {
+                    const u8* b = rp + (long)(2 * (i0 + j) + half) * Q8B_BLOCK;
+                    w[j] = *(const uint4*)(b + 16 + 16 * c);
+                    d[j] = f16_to_f32(*(const u16*)(b + 2 * (c >> 1)));
+                }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if (i0 + j >= pairs) break;
+                const int blk = 2 * (i0 + j) + half;
+#pragma unroll
+                for (int ti = 0; ti < 8; ++ti) {
+                    if (ti >= t) break;
+                    const float* base = prep + (long)ti * stride;
+                    const uint4 x = ((const uint4*)base)[blk * 16 + c];
+                    int s = kq_dp4a_s(w[j].x, (int)x.x, 0);
+                    s = kq_dp4a_s(w[j].y, (int)x.y, s);
+                    s = kq_dp4a_s(w[j].z, (int)x.z, s);
+                    s = kq_dp4a_s(w[j].w, (int)x.w, s);
+                    acc[ti] += kq_term_q8(d[j], base[k / 4 + blk * 8 + (c >> 1)], s);
+                }
             }
         }
     } else if (kind == 3) {
@@ -607,7 +640,8 @@ __device__ __forceinline__ void kq_gemv_i8_row(const u8* data, const float* prep
             unsigned w[16];
 #pragma unroll
             for (int i = 0; i < 16; ++i) w[i] = q[i];
-            for (int ti = 0; ti < t; ++ti) {
+            _Pragma("unroll") for (int ti = 0; ti < 8; ++ti) {
+                if (ti >= t) break;
                 const float* base = prep + (long)ti * stride;
                 const int* xq = (const int*)base + u * 16;
                 int ia = 0, ib = 0;
@@ -647,7 +681,8 @@ __device__ __forceinline__ void kq_gemv_i8_row(const u8* data, const float* prep
                     hi[i] |= ((h >> (2 * pair + 1)) & 0x01010101u) << 4;
                 }
             }
-            for (int ti = 0; ti < t; ++ti) {
+            _Pragma("unroll") for (int ti = 0; ti < 8; ++ti) {
+                if (ti >= t) break;
                 const float* base = prep + (long)ti * stride;
                 const int* xq = (const int*)base + u * 16;
                 int ia = 0, ib = 0;
@@ -679,7 +714,8 @@ __device__ __forceinline__ void kq_gemv_i8_row(const u8* data, const float* prep
             }
             // scales per 16 weights: group a (which = 2*hi) and b (which + 1), each in two halves
             float sa0 = d * (float)sc[0], sa1 = d * (float)sc[1], sb0 = d * (float)sc[2], sb1 = d * (float)sc[3];
-            for (int ti = 0; ti < t; ++ti) {
+            _Pragma("unroll") for (int ti = 0; ti < 8; ++ti) {
+                if (ti >= t) break;
                 const float* base = prep + (long)ti * stride;
                 const int* xq = (const int*)base + u * 16;
                 int a0 = 0, a1 = 0, b0 = 0, b1 = 0;
@@ -697,7 +733,9 @@ __device__ __forceinline__ void kq_gemv_i8_row(const u8* data, const float* prep
             }
         }
     }
-    for (int ti = 0; ti < t; ++ti) {
+#pragma unroll
+    for (int ti = 0; ti < 8; ++ti) {
+        if (ti >= t) break;
         float v = acc[ti];
         for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffff, v, off);
         if (lane == 0) D::store(y, (long)ti * n + row, v);

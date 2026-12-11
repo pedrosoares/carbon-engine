@@ -166,6 +166,8 @@ pub struct Engine {
     ngram: Option<NgramSpec>,
     /// Stages roll a verify step's recurrent state back themselves (`Stage::spec_rollback`)
     /// rather than through spare per-token state slots.
+    /// `--cuda-graphs`: MTP draft steps are captured too.
+    cuda_graphs: bool,
     rollback_in_place: bool,
     pub spare_states: usize,
     /// Tests only: replaces the MTP head's draft with `oracle(request tokens so far)`, so the
@@ -537,6 +539,7 @@ impl Engine {
             mtp_min_prob: ec.mtp_min_prob,
             ngram: ngram.map(|n| NgramSpec { drafts: spec_drafts, ..n }),
             rollback_in_place,
+            cuda_graphs: ec.cuda_graphs,
             mtp,
             spare_states,
             mtp_oracle: None,
@@ -679,19 +682,36 @@ impl Engine {
     ) -> Result<(Vec<u32>, Vec<f32>, Tensor)> {
         let m = self.mtp.as_ref().context("no MTP head")?;
         let emb = self.head.embed_single(next)?;
+        #[cfg(feature = "cuda")]
+        if let (true, Some(f)) = (self.cuda_graphs, m.flash()) {
+            let post = |mixed: &Tensor| -> Result<Tensor> {
+                let (logits, _) = self.head.project_draft(mixed)?;
+                Ok(crate::kernels::cuda::logit_pick_dev(&logits)?)
+            };
+            if let Some((picks, multi)) = f.draft_graphed(meta, hidden, &emb, rows, &post)? {
+                let vocab = self.head.draft_ids();
+                let (ids, probs) = picks
+                    .to_vec2::<f32>()?
+                    .into_iter()
+                    .map(|r| (vocab.map_or(r[0].to_bits(), |v| v[r[0].to_bits() as usize]), r[1]))
+                    .unzip();
+                return Ok((ids, probs, multi));
+            }
+        }
         let (mixed, multi) = m.forward(meta, hidden, &emb, rows, chained)?;
         if rows.is_empty() {
             return Ok((vec![], vec![], multi));
         }
-        let logits = self.head.project(&mixed)?;
+        let (logits, vocab) = self.head.project_draft(&mixed)?;
+        let to_token = |i: u32| vocab.map_or(i, |v| v[i as usize]);
         #[cfg(feature = "cuda")]
         if logits.device().is_cuda() {
             if let Ok(picks) = crate::kernels::cuda::logit_pick(&logits) {
-                let (ids, probs) = picks.into_iter().unzip();
+                let (ids, probs) = picks.into_iter().map(|(i, p)| (to_token(i), p)).unzip();
                 return Ok((ids, probs, multi));
             }
         }
-        let ids = logits.argmax(1)?.to_vec1::<u32>()?;
+        let ids = logits.argmax(1)?.to_vec1::<u32>()?.into_iter().map(to_token).collect();
         let probs = if scored {
             // p(argmax) = 1 / sum(exp(logit - max))
             let max = logits.max_keepdim(1)?;

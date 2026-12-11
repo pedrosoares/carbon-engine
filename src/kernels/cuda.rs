@@ -1135,10 +1135,12 @@ impl CustomOp3 for PagedDecode {
                 attn_tc_ptx()?,
             )?;
             let f_merge = dev.get_or_load_custom_func(
-                &format!("paged_decode_merge_{}", suffix(dtype)?),
+                &format!("paged_decode_merge_{}{}", if links.is_some() { "rows_" } else { "" }, suffix(dtype)?),
                 "carbon_attn_tc",
                 attn_tc_ptx()?,
             )?;
+            // the rows kernel: PDR_NCL blocks per (row group, KV head), one partial each
+            let ncw = if links.is_some() { PDR_NCL } else { ncw };
             let scratch = self.scratch.as_ref().ok_or_else(|| candle_core::Error::Msg("paged decode: no scratch".into()))?;
             let part_side = Side::new(scratch, "scratch")?;
             if part_side.len() < b * kvh * ncw * PD_G * (d + 2) {
@@ -1177,7 +1179,8 @@ impl CustomOp3 for PagedDecode {
                     bld.arg(&ncw32);
                     bld.arg(&pairs32);
                     let cfg = LaunchConfig {
-                        grid_dim: ((b * kvh * ncw) as u32, 1, 1),
+                        // (PD_NCL in attention_tc.cu: blocks per row and KV head, walking the chunks)
+                        grid_dim: ((b * kvh * if links.is_some() { PDR_NCL } else { ncw.min(64) }) as u32, 1, 1),
                         block_dim: (
                             if links.is_some() {
                                 // one warp per 8 (row, head) columns, and more to help staging
@@ -1327,6 +1330,8 @@ fn paged_decode_chunk_supported(heads: usize, kv_heads: usize, head_dim: usize, 
 /// Positions per chunk (a block) and query heads per KV head of the chunked decode kernel
 /// (PD_WARPS * PD_WP, PD_G in attention_tc.cu).
 const PD_WP: usize = 256;
+/// Blocks of `paged_decode_tc_rows` per (row group, KV head) (PDR_NCL in attention_tc.cu).
+const PDR_NCL: usize = 128;
 const PD_G: usize = 8;
 
 /// Whether decode attention runs on the chunked tensor-core kernel (sm_80+, half-precision
@@ -1385,7 +1390,7 @@ pub fn paged_decode_with(
     let scratch = if paged_decode_tc_supported(h, kv_heads, d, q.dtype()) {
         // sized for a decode step's 8 rows, so every batch shape shares one buffer
         let ncw = k_pool.dim(0)?.div_ceil(PD_WP).max(1);
-        Some(attn_scratch(q.device(), b.max(MAX_GEMV_ROWS) * kv_heads * ncw * PD_G * (d + 2))?)
+        Some(attn_scratch(q.device(), b.max(MAX_GEMV_ROWS) * kv_heads * ncw.max(PDR_NCL) * PD_G * (d + 2))?)
     } else {
         None
     };
@@ -2677,8 +2682,16 @@ impl candle_core::CustomOp1 for GdnDecode<'_> {
         let sfx = suffix(dtype)?;
         let f_conv =
             dev.get_or_load_custom_func(&format!("gdn_conv_{sfx}"), "carbon_gdn", gdn_ptx()?)?;
-        let f_step =
-            dev.get_or_load_custom_func(&format!("gdn_step_{sfx}"), "carbon_gdn", gdn_ptx()?)?;
+        // the column-split step (gdn_step_cs): GDN_CS = 4 slices of 32 columns, GDN_MAXB rows
+        let cs = dv == 128 && dk % 8 == 0 && dk / 8 <= 32 && b <= 8 && gdn_cs_enabled();
+        let f_step = dev.get_or_load_custom_func(
+            &format!("gdn_step_{}{sfx}", if cs { "cs_" } else { "" }),
+            "carbon_gdn",
+            gdn_ptx()?,
+        )?;
+        let scr_t = if cs { Some(gdn_scratch(&candle_core::Device::Cuda(dev.clone()), 8 * hv * (dv + 4 + 1))?) } else { None };
+        let scr_side = scr_t.as_ref().map(|t| Side::new(t, "gdn scratch")).transpose()?;
+        let scr = scr_side.as_ref().map(|s| s.view::<f32>()).transpose()?;
         let act = unsafe { dev.alloc::<f32>(b * c)? };
         let (idx, fresh) = (idx.view::<u32>()?, fresh.view::<u32>()?);
         let (dt_bias, a_neg) = (dt_bias.view::<f32>()?, a_neg.view::<f32>()?);
@@ -2728,6 +2741,12 @@ impl candle_core::CustomOp1 for GdnDecode<'_> {
                 bld.arg(&l.eps);
                 let gs = i32::from(l.gate_sigmoid) | (i32::from(l.v_tiled) << 1);
                 bld.arg(&gs);
+                if let Some(scr) = &scr {
+                    bld.arg(scr);
+                    let cfg = LaunchConfig { grid_dim: ((b * hv) as u32, 4, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                    unsafe { bld.launch(cfg) }.w()?;
+                    return Ok((CudaStorage::wrap_cuda_slice(out, dev.clone()), Shape::from((b, hv * dv))));
+                }
                 // several threads per state column (GDN_MAX_PARTS, GDN_PART_ROWS in gdn.cu); blocks
                 // of 1024 threads exceed the register budget of a launch
                 let jw = dv.div_ceil(32) * 32;
@@ -2752,6 +2771,28 @@ impl candle_core::CustomOp1 for GdnDecode<'_> {
         };
         Ok((out, Shape::from((b, hv * dv))))
     }
+}
+
+/// `CARBON_GDN_CS` (default on): decode steps on `gdn_step_cs`, each head's state columns
+/// over 4 blocks.
+fn gdn_cs_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CARBON_GDN_CS").map_or(true, |v| v != "0"))
+}
+
+/// Zeroed f32 scratch of `len` elements for `gdn_step_cs`, one per device and size, never freed
+/// (captured graphs keep its address). Its counters must start at zero and each launch leaves
+/// them so: no other kernel may share it.
+fn gdn_scratch(dev: &candle_core::Device, len: usize) -> CResult<Tensor> {
+    static POOL: OnceLock<parking_lot::Mutex<Vec<(String, Tensor)>>> = OnceLock::new();
+    let key = format!("{:?}", dev.location());
+    let mut pool = POOL.get_or_init(Default::default).lock();
+    if let Some((_, t)) = pool.iter().find(|(k, t)| *k == key && t.elem_count() == len) {
+        return Ok(t.clone());
+    }
+    let t = Tensor::zeros(len, DType::F32, dev)?;
+    pool.push((key, t.clone()));
+    Ok(t)
 }
 
 // ---- prefill of one sequence on the fused kernels (gdn.cu: gdn_pre / gates / seq2 / post) ----
@@ -3537,6 +3578,11 @@ impl candle_core::CustomOp1 for LogitPick {
 /// Greedy pick per row of f32 `logits` `[R, V]` on CUDA: the argmax (lowest index on ties) and
 /// its softmax probability, in one pass (the generic argmax / max / sum reductions take about
 /// 0.1 ms each over a 250k vocabulary).
+pub fn logit_pick_dev(logits: &Tensor) -> CResult<Tensor> {
+    logits.to_dtype(DType::F32)?.contiguous()?.apply_op1_no_bwd(&LogitPick)
+}
+
+/// [`logit_pick_dev`] read back: (argmax, its probability) per row.
 pub fn logit_pick(logits: &Tensor) -> CResult<Vec<(u32, f32)>> {
     let out = logits.to_dtype(DType::F32)?.contiguous()?.apply_op1_no_bwd(&LogitPick)?.to_vec2::<f32>()?;
     Ok(out.into_iter().map(|r| (r[0].to_bits(), r[1])).collect())
@@ -3641,7 +3687,8 @@ impl candle_core::CustomOp1 for QsaSelect<'_> {
         let scored = split as i32;
         // rows in groups of 4 (QSA_RG), their queries in dynamic shared memory
         let cfg_s = LaunchConfig {
-            grid_dim: (t.max_blocks.div_ceil(8).max(1) as u32, b.div_ceil(4) as u32, 1),
+            // capped: qsa_score walks the block keys; most of the pool is past any context
+            grid_dim: (t.max_blocks.div_ceil(8).clamp(1, 128) as u32, b.div_ceil(4) as u32, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: (4 * nh * d * 4) as u32,
         };

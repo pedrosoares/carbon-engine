@@ -116,6 +116,36 @@ impl GatedResidual {
         })
     }
 
+    /// Dense weights re-quantized to Q8 for the fused kernels (the MTP head, whose GGUF weights
+    /// are other K-quants: its drafts only need to be good guesses, the main model checks them).
+    pub fn requant_q8(&mut self, p: &Placement) -> Result<()> {
+        if !Self::keeps_q8(p) {
+            return Ok(());
+        }
+        let all = [&self.down, &self.up].into_iter().chain(self.inject.as_ref());
+        let ok = all.into_iter().all(|q| match q {
+            QLinear::Dense(l) => l.bias().is_none() && l.weight().dim(1).is_ok_and(|c| c % 256 == 0),
+            _ => false,
+        });
+        if !ok {
+            return Ok(());
+        }
+        let conv = |q: &QLinear| -> Result<QLinear> {
+            let QLinear::Dense(l) = q else { unreachable!() };
+            let (rows, cols) = l.weight().dims2()?;
+            let v = l.weight().to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let bytes = crate::gguf::quantize_q8_repacked(&v, rows, cols);
+            let data = Tensor::from_vec(bytes, (rows, cols / 256 * crate::gguf::KKind::Q8.block_bytes()), &p.device)?;
+            Ok(QLinear::KQuant(crate::gguf::KQuant { kind: crate::gguf::KKind::Q8, data, rows, cols }))
+        };
+        self.down = conv(&self.down)?;
+        self.up = conv(&self.up)?;
+        if let Some(i) = &self.inject {
+            self.inject = Some(conv(i)?);
+        }
+        Ok(())
+    }
+
     /// The fused kernels that read packed weights will run (one GPU, not switched off).
     fn keeps_q8(p: &Placement) -> bool {
         #[cfg(feature = "cuda")]

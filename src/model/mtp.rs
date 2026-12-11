@@ -73,6 +73,9 @@ pub struct FlashMtp {
     hc: usize,
     device: Device,
     dtype: DType,
+    /// Captured draft steps (`draft_graphed`).
+    #[cfg(feature = "cuda")]
+    graphs: parking_lot::Mutex<graphs::MtpGraphs>,
 }
 
 impl FlashMtp {
@@ -110,8 +113,16 @@ impl FlashMtp {
             fc_e: load_linear(src, "mtp.fc_embedding", p)?,
             norm_h: RmsNorm::load_model(src, "mtp.pre_fc_norm_hidden.weight", cfg, p)?,
             fc_h: load_linear(src, "mtp.fc_hidden", p)?,
-            attn_hc: GatedResidual::load(src, &format!("{l}.attn_hyper_connection"), cfg, p, true)?,
-            mlp_hc: GatedResidual::load(src, &format!("{l}.mlp_hyper_connection"), cfg, p, true)?,
+            attn_hc: {
+                let mut g = GatedResidual::load(src, &format!("{l}.attn_hyper_connection"), cfg, p, true)?;
+                g.requant_q8(p)?;
+                g
+            },
+            mlp_hc: {
+                let mut g = GatedResidual::load(src, &format!("{l}.mlp_hyper_connection"), cfg, p, true)?;
+                g.requant_q8(p)?;
+                g
+            },
             attn: Attention::load(src, cfg, &format!("{l}.self_attn"), p)?,
             gate: load_linear(src, &format!("{l}.mlp.gate"), p)?,
             shared: Mlp::load(src, &format!("{l}.mlp.shared_expert"), mlp_names, &cfg.hidden_act, p)?,
@@ -121,7 +132,11 @@ impl FlashMtp {
             inter: i,
             top_k: moe.top_k,
             norm_topk: moe.norm_topk_prob,
-            mixer: GatedResidual::load(src, "mtp.hyper_connection_mixer", cfg, p, false)?,
+            mixer: {
+                let mut g = GatedResidual::load(src, "mtp.hyper_connection_mixer", cfg, p, false)?;
+                g.requant_q8(p)?;
+                g
+            },
             #[cfg(feature = "cuda")]
             banked: None,
             rotary: Rotary::new(cfg, max_seq_len, p)?,
@@ -133,11 +148,15 @@ impl FlashMtp {
             hc: q.hc_count,
             device: p.device.clone(),
             dtype: p.dtype,
+            #[cfg(feature = "cuda")]
+            graphs: Default::default(),
         }))
     }
 
     /// (Re)allocate the KV and indexer-key pools; `num_slots` = the main model's KV slots.
     pub fn alloc_kv(&self, num_slots: usize) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        self.clear_graphs();
         let mut kv = self.kv.write();
         *kv = None;
         *kv = Some(
@@ -160,29 +179,148 @@ impl FlashMtp {
     pub fn forward(&self, meta: &BatchMeta, hidden: &Tensor, next_emb: &Tensor, rows: &[u32]) -> Result<(Tensor, Tensor)> {
         let kv = self.kv.read();
         let kv = kv.as_ref().context("MTP KV pool not allocated")?;
+        let b = DeviceBatch::build(meta, &self.rotary, self.kv_width, &self.device)?;
+        let idx = (!rows.is_empty()).then(|| Tensor::from_slice(rows, rows.len(), &self.device)).transpose()?;
+        self.forward_b(hidden, next_emb, &b, kv, idx.as_ref())
+    }
+
+    /// [`FlashMtp::forward`] on a built batch, for the rows `rows` (u32 on the head's device;
+    /// `None`: none, only the KV).
+    fn forward_b(&self, hidden: &Tensor, next_emb: &Tensor, b: &DeviceBatch, kv: &LayerKv, rows: Option<&Tensor>) -> Result<(Tensor, Tensor)> {
         let dev = &self.device;
         let t = hidden.dim(0)?;
         let hidden = hidden.to_device(dev)?.to_dtype(self.dtype)?;
-        let e = self.fc_e.forward(&self.norm_e.forward(&next_emb.to_device(dev)?.to_dtype(self.dtype)?)?)?;
-        let h = self.norm_h.forward(&hidden)?.reshape((t, self.hc, self.hidden))?;
-        let h = self.fc_h.forward(&h)?; // [T, hc, H], shared across streams
+        let e = self.fc_e.forward(&self.norm_e.forward(&next_emb.to_device(dev)?.to_dtype(self.dtype)?)?).context("fc_e")?;
+        let h = self.norm_h.forward(&hidden).context("norm_h")?.reshape((t, self.hc, self.hidden))?;
+        let h = self.fc_h.forward(&h).context("fc_h")?; // [T, hc, H], shared across streams
         // the embedding branch enters as the previous block's output: added to every stream
-        let mut x = h.broadcast_add(&e.unsqueeze(1)?)?.reshape((t, self.hc * self.hidden))?;
-        let b = DeviceBatch::build(meta, &self.rotary, self.kv_width, dev)?;
-        let (_, blk, inj) = self.attn_hc.read(&x, None)?;
-        let a = self.attn.forward(&blk, &b, kv)?;
-        let (streams, blk, inj) = self.mlp_hc.read(&x, Some((a, inj.context("MTP attention injection")?)))?;
+        let mut x = h.broadcast_add(&e.unsqueeze(1)?).context("add")?.reshape((t, self.hc * self.hidden))?;
+        let (_, blk, inj) = self.attn_hc.read(&x, None).context("attn hc")?;
+        let a = self.attn.forward(&blk, b, kv).context("attention")?;
+        let (streams, blk, inj) = self.mlp_hc.read(&x, Some((a, inj.context("MTP attention injection")?))).context("mlp hc")?;
         x = streams;
-        let m = self.moe(&blk)?;
-        x = self.mlp_hc.combine(&x, &m, &inj.context("MTP MoE injection")?)?;
-        if rows.is_empty() {
+        let m = self.moe(&blk).context("moe")?;
+        x = self.mlp_hc.combine(&x, &m, &inj.context("MTP MoE injection")?).context("combine")?;
+        let Some(idx) = rows else {
             // a prompt chunk that samples nothing: only the KV mattered
             let w = self.hc * self.hidden;
             return Ok((Tensor::zeros((0, self.hidden), self.dtype, dev)?, Tensor::zeros((0, w), self.dtype, dev)?));
-        }
-        let idx = Tensor::from_slice(rows, rows.len(), dev)?;
-        let multi = x.index_select(&idx, 0)?;
+        };
+        let multi = x.index_select(idx, 0)?;
         Ok((self.mixer.mix(&multi)?.0, multi))
+    }
+
+    /// A draft step through a CUDA graph: [`FlashMtp::forward`] for `rows`, then `post` on the
+    /// mixed state (the LM head and the pick, on the device). Returns `post`'s output and the
+    /// streams; `None` when the step is not captured (run [`FlashMtp::forward`]).
+    #[cfg(feature = "cuda")]
+    pub fn draft_graphed(
+        &self,
+        meta: &BatchMeta,
+        hidden: &Tensor,
+        next_emb: &Tensor,
+        rows: &[u32],
+        post: &dyn Fn(&Tensor) -> Result<Tensor>,
+    ) -> Result<Option<(Tensor, Tensor)>> {
+        let Device::Cuda(dev) = &self.device else {
+            return Ok(None);
+        };
+        let q = meta.seqs.first().map_or(0, |s| s.q_len);
+        if rows.is_empty()
+            || !graphs::enabled()
+            || q == 0
+            || q > super::attention::MULTI_DECODE_MAX
+            || !meta.seqs.iter().all(|s| s.q_len == q)
+            || !meta.mrope_layout.is_empty()
+            || matches!(self.experts, MtpExperts::Mapped { .. }) && self.banked.is_none()
+        {
+            return Ok(None);
+        }
+        let mut g = self.graphs.lock();
+        if g.disabled {
+            return Ok(None);
+        }
+        let kvg = self.kv.read();
+        let kv = kvg.as_ref().context("MTP KV pool not allocated")?;
+        let b = DeviceBatch::build(meta, &self.rotary, self.kv_width, &self.device)?;
+        let key = (meta.seqs.len(), q, rows.len());
+        let rows_t = Tensor::from_slice(rows, rows.len(), &self.device)?;
+        let hidden = hidden.to_device(&self.device)?.to_dtype(self.dtype)?.contiguous()?;
+        let emb = next_emb.to_device(&self.device)?.to_dtype(self.dtype)?.contiguous()?;
+        if let Some(e) = g.entries.get(&key) {
+            if !e.batch.graph_fits(&b) {
+                return Ok(None);
+            }
+            e.h_in.slice_set(&hidden, 0, 0)?;
+            e.e_in.slice_set(&emb, 0, 0)?;
+            e.r_in.slice_set(&rows_t, 0, 0)?;
+            e.batch.copy_from(&b)?;
+            e.graph.launch()?;
+            return Ok(Some((e.picks.copy()?, e.multi.copy()?)));
+        }
+        // as for the main graphs: candle's operand uploads come from a device cache while captured
+        let _htod = dev.enable_cuda_graph_htod_cache();
+        let seen = g.seen.entry(key).or_insert(0);
+        *seen += 1;
+        let eager = |hh: &Tensor, ee: &Tensor, bb: &DeviceBatch, rr: &Tensor| -> Result<(Tensor, Tensor)> {
+            let (mixed, multi) = self.forward_b(hh, ee, bb, kv, Some(rr))?;
+            Ok((post(&mixed)?, multi))
+        };
+        let (picks, multi) = eager(&hidden, &emb, &b, &rows_t)?;
+        if *seen < 2 {
+            return Ok(Some((picks, multi)))
+        }
+        // the step is already computed (`picks`); the capture re-runs it (same KV writes) to check
+        let captured = (|| -> Result<graphs::Entry> {
+            let batch = b.graph_static(kv.k.dim(0)?).context("static batch")?;
+            let (h_in, e_in, r_in) = (hidden.copy().context("h_in")?, emb.copy()?, rows_t.copy()?);
+            let (picks_out, multi_out) = (picks.zeros_like()?, multi.zeros_like()?);
+            let stream = dev.cuda_stream();
+            crate::kernels::step::clear_prepared();
+            stream.synchronize().context("sync")?;
+            stream.begin_capture(candle_core::cuda_backend::cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED).context("begin capture")?;
+            let rec = self
+                .forward_b(&h_in, &e_in, &batch, kv, Some(&r_in))
+                .context("captured MTP block")
+                .and_then(|(mixed, m)| Ok((post(&mixed).context("captured draft head")?, m)))
+                .and_then(|(p, m)| {
+                    picks_out.slice_set(&p, 0, 0).context("captured picks copy")?;
+                    multi_out.slice_set(&m, 0, 0).context("captured streams copy")?;
+                    // the graph's own buffers are freed inside it (as run_layers does)
+                    crate::kernels::step::clear_prepared();
+                    Ok(())
+                });
+            let graph = stream.end_capture(candle_core::cuda_backend::cudarc::driver::sys::CUgraphInstantiate_flags(0));
+            crate::kernels::step::clear_prepared();
+            rec?;
+            let graph = graph.context("end capture")?.context("empty MTP capture")?;
+            graph.launch().context("launch")?;
+            let (want, got) = (picks.to_vec2::<f32>().context("want")?, picks_out.to_vec2::<f32>().context("got")?);
+            if want.iter().zip(&got).any(|(a, b)| a[0].to_bits() != b[0].to_bits()) {
+                anyhow::bail!("the captured MTP step picks other drafts than the eager one");
+            }
+            Ok(graphs::Entry { graph, h_in, e_in, r_in, batch, picks: picks_out, multi: multi_out })
+        })();
+        match captured {
+            Ok(e) => {
+                tracing::info!("captured a cuda graph for MTP draft steps {key:?}");
+                g.entries.insert(key, e);
+            }
+            Err(err) => {
+                tracing::warn!("MTP draft steps stay eager: {err:#}");
+                g.disabled = true;
+                g.entries.clear();
+            }
+        }
+        Ok(Some((picks, multi)))
+    }
+
+    /// Drop the captured draft steps (they point into the KV pool about to be freed).
+    #[cfg(feature = "cuda")]
+    pub fn clear_graphs(&self) {
+        let mut g = self.graphs.lock();
+        g.entries.clear();
+        g.seen.clear();
     }
 
     /// Quantize the routed experts to NVFP4 into `bank` (the main stage's slot cache, which then
@@ -461,6 +599,14 @@ impl MtpHead {
         }
     }
 
+    /// The Qwen3.8-Flash-Next head (whose draft steps can be captured).
+    pub fn flash(&self) -> Option<&FlashMtp> {
+        match self {
+            Self::Flash(f) => Some(f),
+            Self::Dense(_) => None,
+        }
+    }
+
     /// Only the head's KV for every token of `meta` (same inputs as an unchained `forward`).
     pub fn fill_kv(&self, meta: &BatchMeta, hidden: &Tensor, next_emb: &Tensor) -> Result<()> {
         match self {
@@ -477,4 +623,39 @@ impl MtpHead {
             Self::Dense(_) => Ok(false),
         }
     }
+}
+
+#[cfg(feature = "cuda")]
+mod graphs {
+    use super::super::attention::DeviceBatch;
+    use candle_core::cuda_backend::cudarc::driver::CudaGraph;
+    use candle_core::Tensor;
+    use std::collections::HashMap;
+
+    /// `CARBON_MTP_GRAPHS` (default on): capture MTP draft steps.
+    pub fn enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("CARBON_MTP_GRAPHS").map_or(true, |v| v != "0"))
+    }
+
+    pub struct Entry {
+        pub graph: CudaGraph,
+        pub h_in: Tensor,
+        pub e_in: Tensor,
+        pub r_in: Tensor,
+        pub batch: DeviceBatch,
+        pub picks: Tensor,
+        pub multi: Tensor,
+    }
+
+    /// Keyed by (sequences, tokens per sequence, rows drafted from).
+    #[derive(Default)]
+    pub struct MtpGraphs {
+        pub disabled: bool,
+        pub seen: HashMap<(usize, usize, usize), u32>,
+        pub entries: HashMap<(usize, usize, usize), Entry>,
+    }
+
+    // CudaGraph holds raw driver handles; every use goes through the mutex.
+    unsafe impl Send for MtpGraphs {}
 }
