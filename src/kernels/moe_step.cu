@@ -380,21 +380,32 @@ __device__ void moe_router(const typename D::T* x, const typename D::T* gate, co
     __shared__ float lg[1025];
     __shared__ int last;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, t = blockIdx.y, rows = E + 1;
+    const int r = blockIdx.x * MR_WARPS + warp;
+    const bool on = r < E || (r == E && shg);
+    const typename D::T* w = r < E ? gate + (long)r * H : shg;
+    // the row's first 2048 weights go out before the activations are staged (they do not
+    // depend on them): the two loads overlap instead of following each other
+    MrLoad<D> v[8];
+    const int n0 = min(H, 2048) / 256;
+    if (on) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            if (j < n0) v[j].load(w + 256 * j + 8 * lane);
+    }
     for (int c = tid; c < H; c += 32 * MR_WARPS) xs[c] = D::load(x, (long)t * H + c);
     __syncthreads();
     float* out = logits + (long)t * rows;
-    const int r = blockIdx.x * MR_WARPS + warp;
-    if (r < E || (r == E && shg)) {
-        const typename D::T* w = r < E ? gate + (long)r * H : shg;
+    if (on) {
         float a = 0.0f;
         // 8 weights per lane and 8 such loads in flight: one block has to pull the whole gate
         // through one compute unit, and waiting for each load would dominate
         for (int c0 = 0; c0 < H; c0 += 2048) {
-            MrLoad<D> v[8];
             const int n = min(H - c0, 2048) / 256;
+            if (c0 > 0) {
 #pragma unroll
-            for (int j = 0; j < 8; ++j)
-                if (j < n) v[j].load(w + c0 + 256 * j + 8 * lane);
+                for (int j = 0; j < 8; ++j)
+                    if (j < n) v[j].load(w + c0 + 256 * j + 8 * lane);
+            }
 #pragma unroll
             for (int j = 0; j < 8; ++j)
                 if (j < n) a += v[j].dot(xs + c0 + 256 * j + 8 * lane);
