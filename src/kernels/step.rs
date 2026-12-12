@@ -252,8 +252,8 @@ fn hc_read_q8(x: Tensor, prev: Option<(Tensor, Tensor, Tensor)>, w: &HcWeights, 
 pub(crate) fn moe_step_ptx() -> Result<&'static str> {
     static PTX: OnceLock<std::result::Result<String, String>> = OnceLock::new();
     PTX.get_or_init(|| {
-        let opts = CompileOptions { arch: Some(k::nvrtc_arch(70)), ..Default::default() };
-        let src = format!("{}\n{}", include_str!("quant.cu"), include_str!("moe_step.cu"));
+        let opts = CompileOptions { arch: Some(super::pdl::arch(70)), ..Default::default() };
+        let src = super::pdl::source(&format!("{}\n{}", include_str!("quant.cu"), include_str!("moe_step.cu")));
         compile_ptx_with_opts(src, opts).map(|p| p.to_src()).map_err(|e| format!("{e:?}"))
     })
     .as_ref()

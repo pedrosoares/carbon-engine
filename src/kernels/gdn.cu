@@ -213,16 +213,21 @@ __device__ void gdn_step(const float* act, const typename D::T* z, const typenam
 // every block leaves its columns' raw outputs and sum of squares in `scr`, and the head's last
 // block to finish (a counter it resets) normalises and gates the head for every token.
 // scr: [GDN_MAXB * HV * DV] outputs, [GDN_MAXB * HV * GDN_CS] sums, [GDN_MAXB * HV] counters.
+// The chain's q / k normalisation and gates come first, one warp per token for all tokens at
+// once; the recurrence then needs one barrier per token (its partial sums double-buffered) and
+// the outputs are summed after it: a 4-token step took 1.8x as long with ~7 barriers per token.
 #define GDN_CS 4
 #define GDN_MAXB 8
 template <class D>
 __device__ void gdn_step_cs(const float* act, const typename D::T* z, const typename D::T* braw,
-                            const typename D::T* araw, float* ssm, const unsigned* idx, const unsigned* fresh,
-                            const float* dt_bias, const float* a_neg, const typename D::T* norm_w, typename D::T* y,
-                            int HK, int HV, int DK, int DV, float eps, int flags, float* scr) {
+                             const typename D::T* araw, float* ssm, const unsigned* idx, const unsigned* fresh,
+                             const float* dt_bias, const float* a_neg, const typename D::T* norm_w, typename D::T* y,
+                             int HK, int HV, int DK, int DV, float eps, int flags, float* scr) {
     const int gate_sigmoid = flags & 1;
-    __shared__ float sq[GDN_MAX_DK], sk[GDN_MAX_DK], red[32];
-    __shared__ float sm[8][32];
+    __shared__ float sq[GDN_MAXB][GDN_MAX_DK], sk[GDN_MAXB][GDN_MAX_DK];
+    __shared__ float sm[2][8][32];
+    __shared__ float so[GDN_MAXB][8][32];
+    __shared__ float sbeta[GDN_MAXB], sdecay[GDN_MAXB];
     __shared__ int last;
     const int b0 = blockIdx.x / HV, h = blockIdx.x % HV, kh = (flags & 2) ? h % HK : h / (HV / HK);
     const unsigned link = fresh[b0];
@@ -234,77 +239,89 @@ __device__ void gdn_step_cs(const float* act, const typename D::T* z, const type
     float* opart = scr;
     float* spart = scr + (long)GDN_MAXB * HV * DV;
     unsigned* cnt = (unsigned*)(spart + (long)GDN_MAXB * HV * GDN_CS);
-    float sreg[GDN_PART_ROWS];
-
-    for (int tk = 0; tk < len; ++tk) {
-        const int b = b0 + tk;
+    // warp w: token w's q and k, l2-normalised (q also by 1/sqrt(DK)), and its gates
+    if (part < len) {
+        const int b = b0 + part;
         const float* a = act + b * C;
         float pq = 0.0f, pk = 0.0f;
-        for (int i = threadIdx.x; i < DK; i += blockDim.x) {
-            float qv = a[(long)kh * DK + i], kv = a[(long)HK * DK + (long)kh * DK + i];
-            sq[i] = qv;
-            sk[i] = kv;
+        for (int i = jl; i < DK; i += 32) {
+            const float qv = a[(long)kh * DK + i], kv = a[(long)HK * DK + (long)kh * DK + i];
+            sq[part][i] = qv;
+            sk[part][i] = kv;
             pq += qv * qv;
             pk += kv * kv;
         }
-        float rq = rsqrtf(gdn_block_sum(pq, red) + 1e-6f) * rsqrtf((float)DK);
-        float rk = rsqrtf(gdn_block_sum(pk, red) + 1e-6f);
-        for (int i = threadIdx.x; i < DK; i += blockDim.x) {
-            sq[i] *= rq;
-            sk[i] *= rk;
+        for (int off = 16; off > 0; off >>= 1) {
+            pq += __shfl_xor_sync(0xffffffffu, pq, off);
+            pk += __shfl_xor_sync(0xffffffffu, pk, off);
         }
-        __syncthreads();
-        const float beta = gdn_sigmoid(D::load(braw, (long)b * HV + h));
-        const float ga = D::load(araw, (long)b * HV + h) + dt_bias[h];
-        const float softplus = fmaxf(ga, 0.0f) + logf(1.0f + expf(-fabsf(ga)));
-        const float decay = expf(softplus * a_neg[h]);
-        const bool zero = tk == 0 && (link & 1u) != 0;
-        const float* Sr = ssm + (long)idx[tk == 0 ? b : b - 1] * HV * DK * DV + (long)h * DK * DV;
+        const float rq = rsqrtf(pq + 1e-6f) * rsqrtf((float)DK), rk = rsqrtf(pk + 1e-6f);
+        for (int i = jl; i < DK; i += 32) {
+            sq[part][i] *= rq;
+            sk[part][i] *= rk;
+        }
+        if (jl == 0) {
+            sbeta[part] = gdn_sigmoid(D::load(braw, (long)b * HV + h));
+            const float ga = D::load(araw, (long)b * HV + h) + dt_bias[h];
+            const float softplus = fmaxf(ga, 0.0f) + logf(1.0f + expf(-fabsf(ga)));
+            sdecay[part] = expf(softplus * a_neg[h]);
+        }
+    }
+    // this thread's state rows of column jc
+    float sreg[GDN_PART_ROWS];
+    {
+        const bool zero = (link & 1u) != 0;
+        const float* Sr = ssm + (long)idx[b0] * HV * DK * DV + (long)h * DK * DV;
+#pragma unroll
+        for (int r = 0; r < GDN_PART_ROWS; ++r)
+            if (r < nr) sreg[r] = zero ? 0.0f : Sr[(long)(i0 + r) * DV + jc];
+    }
+    __syncthreads();
+    for (int tk = 0; tk < len; ++tk) {
+        const int b = b0 + tk;
+        const float decay = sdecay[tk], beta = sbeta[tk];
         float* Sw = ssm + (long)idx[b] * HV * DK * DV + (long)h * DK * DV;
-        const float* v = a + 2L * HK * DK + (long)h * DV;
+        const float v = act[b * C + 2L * HK * DK + (long)h * DV + jc];
         float mem = 0.0f;
 #pragma unroll
-        for (int r = 0; r < GDN_PART_ROWS; ++r) {
+        for (int r = 0; r < GDN_PART_ROWS; ++r)
             if (r < nr) {
-                float prev = tk == 0 ? (zero ? 0.0f : Sr[(long)(i0 + r) * DV + jc]) : sreg[r];
-                sreg[r] = prev * decay;
-                mem += sk[i0 + r] * sreg[r];
+                sreg[r] *= decay;
+                mem += sk[tk][i0 + r] * sreg[r];
             }
-        }
-        sm[part][jl] = mem;
+        sm[tk & 1][part][jl] = mem;
         __syncthreads();
         float tot = 0.0f;
-        for (int q = 0; q < 8; ++q) tot += sm[q][jl];
-        __syncthreads();
-        const float delta = (v[jc] - tot) * beta;
+        for (int q = 0; q < 8; ++q) tot += sm[tk & 1][q][jl];
+        const float delta = (v - tot) * beta;
         float o = 0.0f;
 #pragma unroll
-        for (int r = 0; r < GDN_PART_ROWS; ++r) {
+        for (int r = 0; r < GDN_PART_ROWS; ++r)
             if (r < nr) {
-                float sv = sreg[r] + sk[i0 + r] * delta;
+                const float sv = sreg[r] + sk[tk][i0 + r] * delta;
                 sreg[r] = sv;
                 Sw[(long)(i0 + r) * DV + jc] = sv;
-                o += sq[i0 + r] * sv;
+                o += sq[tk][i0 + r] * sv;
             }
-        }
-        sm[part][jl] = o;
-        __syncthreads();
-        if (part == 0) {
-            float oo = 0.0f;
-            for (int q = 0; q < 8; ++q) oo += sm[q][jl];
-            opart[((long)b * HV + h) * DV + jc] = oo;
-            float ps = oo * oo;
-            for (int off = 16; off > 0; off >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, off);
-            if (jl == 0) spart[((long)b * HV + h) * GDN_CS + blockIdx.y] = ps;
-        }
-        __syncthreads();
+        so[tk][part][jl] = o;
+    }
+    __syncthreads();
+    // warp w < len: token w's outputs of this block's 32 columns and their sum of squares
+    if (part < len) {
+        const int b = b0 + part;
+        float oo = 0.0f;
+        for (int q = 0; q < 8; ++q) oo += so[part][q][jl];
+        opart[((long)b * HV + h) * DV + jc] = oo;
+        float ps = oo * oo;
+        for (int off = 16; off > 0; off >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, off);
+        if (jl == 0) spart[((long)b * HV + h) * GDN_CS + blockIdx.y] = ps;
     }
     __threadfence();
     __syncthreads();
     if (threadIdx.x == 0) {
         const unsigned prev = atomicAdd(&cnt[blockIdx.x], 1u);
         last = prev == GDN_CS - 1;
-        if (last) cnt[blockIdx.x] = 0;  // ready for the next launch
+        if (last) cnt[blockIdx.x] = 0;
     }
     __syncthreads();
     if (!last) return;
@@ -329,6 +346,7 @@ __device__ void gdn_step_cs(const float* act, const typename D::T* z, const type
     extern "C" __global__ void gdn_conv_##SUFFIX(const D::T* qkv, D::T* pool, const unsigned* idx,              \
                                                  const unsigned* fresh, const D::T* taps, float* act, int B,      \
                                                  int C, int KM1) {                                                \
+        PDL_ENTRY();                                                                                              \
         gdn_conv<D>(qkv, pool, idx, fresh, taps, act, B, C, KM1);                                                 \
     }                                                                                                             \
     extern "C" __global__ void gdn_step_##SUFFIX(const float* act, const D::T* z, const D::T* braw,              \
@@ -343,6 +361,7 @@ __device__ void gdn_step_cs(const float* act, const typename D::T* z, const type
         const float* act, const D::T* z, const D::T* braw, const D::T* araw, float* ssm, const unsigned* idx,    \
         const unsigned* fresh, const float* dt_bias, const float* a_neg, const D::T* norm_w, D::T* y, int HK,    \
         int HV, int DK, int DV, float eps, int gate_sigmoid, float* scr) {                                       \
+        PDL_ENTRY();                                                                                              \
         gdn_step_cs<D>(act, z, braw, araw, ssm, idx, fresh, dt_bias, a_neg, norm_w, y, HK, HV, DK, DV, eps,      \
                        gate_sigmoid, scr);                                                                        \
     }

@@ -392,6 +392,7 @@ __device__ void moe_router(const typename D::T* x, const typename D::T* gate, co
         for (int j = 0; j < 8; ++j)
             if (j < n0) v[j].load(w + 256 * j + 8 * lane);
     }
+    PDL_ENTRY();
     for (int c = tid; c < H; c += 32 * MR_WARPS) xs[c] = D::load(x, (long)t * H + c);
     __syncthreads();
     float* out = logits + (long)t * rows;
@@ -560,6 +561,13 @@ extern "C" __global__ void __launch_bounds__(512) moe_gate_up_kqg(const u64* tab
     __shared__ int s_U;
     __shared__ float so[8 * 32];
     const int P = T * K, y = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (y == P && shg && threadIdx.x == 0) {
+        const long rb = (long)(H / 256) * KQ_BLOCK(skind);
+        pdl_prefetch(shg + (long)blockIdx.x * 32 * rb, 32 * rb);
+        pdl_prefetch(shu + (long)blockIdx.x * 32 * rb, 32 * rb);
+    }
+    // late: moe_down_kqe reads the router's ids before its wait
+    PDL_ENTRY_LATE();
     kug_unique(ids, P, s_e, s_m, &s_U);
     __syncthreads();
     if (y != P && y >= s_U) return;
@@ -604,6 +612,13 @@ extern "C" __global__ void moe_down_kqe(const u64* tab, const float* act, const 
     if (tid == 0) kug_tokens(tab, 4, shd, s_e, s_m, s_U, y, T, K, KT, src, dst, &s_n);
     const u8* W = y == P ? shd : (const u8*)tab[(long)s_e[y] * 6 + 4];
     const int kd = y == P ? skind : kind, stride4 = KQ_PREP_STRIDE(I) / 4;
+    if (tid == 0 && W) {
+        const long rb = (long)(I / 256) * KQ_BLOCK(kd);
+        pdl_prefetch(W + (long)blockIdx.x * 64 * rb, 64 * rb);
+    }
+    // the ids are the router's: moe_gate_up_kqg, launched in between, let this kernel start only
+    // after the router had finished (PDL_ENTRY_LATE)
+    PDL_ENTRY();
     __syncthreads();
     const int n = s_n;
     for (int q = 0; q < n; ++q) {
@@ -664,6 +679,7 @@ __device__ void moe_combine_kqg(const float* part, const float* wts, const float
     }                                                                                                             \
     extern "C" __global__ void moe_combine_kqg_##SUFFIX(const float* part, const float* wts, const float* shw,    \
                                                         D::T* y, int T, int K, int H, int shared) {               \
+        PDL_ENTRY();                                                                                              \
         moe_combine_kqg<D>(part, wts, shw, y, T, K, H, shared);                                                   \
     }                                                                                                             \
     extern "C" __global__ void moe_router_##SUFFIX(const D::T* x, const D::T* gate, const D::T* shg,              \

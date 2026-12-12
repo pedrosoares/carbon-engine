@@ -82,6 +82,11 @@ __device__ __forceinline__ void kq_gemm_tc_tile(const u8* data, const float* pre
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const long r0 = tile * 16;
     if (r0 >= n) return;
+    if (lane == 0 && (split == 1 || warp == 0)) {
+        const long rb = (long)(k / 256) * KQ_BLOCK(kind);
+        pdl_prefetch(data + r0 * rb, kq_minl(16, n - r0) * rb);
+    }
+    PDL_ENTRY();
     // this warp's super-blocks
     const int nblk = k / 256;
     const int blk0 = split > 1 ? (int)((long)nblk * warp / split) : 0;

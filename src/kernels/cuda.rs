@@ -87,10 +87,10 @@ fn ptx() -> CResult<&'static str> {
     static PTX: OnceLock<Result<String, String>> = OnceLock::new();
     PTX.get_or_init(|| {
         let opts = CompileOptions {
-            arch: Some(nvrtc_arch(70)),
+            arch: Some(super::pdl::arch(70)),
             ..Default::default()
         };
-        compile_ptx_with_opts(include_str!("quant.cu"), opts)
+        compile_ptx_with_opts(super::pdl::source(include_str!("quant.cu")), opts)
             .map(|p| p.to_src())
             .map_err(|e| format!("{e:?}"))
     })
@@ -577,6 +577,12 @@ impl candle_core::CustomOp1 for KqPrep {
     }
 }
 
+/// `CARBON_GEMV_Q8S` (default on): multi-token Q8 GEMVs on kq_gemv_i8_q8s.
+fn q8s_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CARBON_GEMV_Q8S").map_or(true, |v| v != "0"))
+}
+
 struct KqGemvI8 {
     kind: crate::gguf::KKind,
     cols: usize,
@@ -598,9 +604,26 @@ impl CustomOp2 for KqGemvI8 {
             candle_core::bail!("kquant gemv: bad shapes {:?} x {:?}", wl.shape(), pl.shape());
         }
         let dev = w.device().clone();
-        let f = kernel!(dev, format!("kq_gemv_i8_{}", suffix(self.dtype)?));
         let (wv, pv) = (view::<u8>(w, wl)?, view::<f32>(p, pl)?);
         let (n32, k32, t32, kind) = (n as i32, k as i32, t as i32, self.kind as i32);
+        // Q8 with several tokens: the activations staged in shared memory (kq_gemv_i8_q8s)
+        let smem = t * (k / 4 + k / 32) * 4;
+        if self.kind == crate::gguf::KKind::Q8 && k % 512 == 0 && t >= 2 && smem <= 48 * 1024 && q8s_enabled() {
+            let f = kernel!(dev, format!("kq_gemv_i8_q8s_{}", suffix(self.dtype)?));
+            let out = with_out!(dev, self.dtype, t * n, |out| {
+                let mut b = f.builder();
+                b.arg(&wv);
+                b.arg(&pv);
+                b.arg(&out);
+                b.arg(&n32);
+                b.arg(&k32);
+                b.arg(&t32);
+                let cfg = LaunchConfig { grid_dim: (n.div_ceil(8) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem as u32 };
+                unsafe { b.launch(cfg) }.w()?;
+            });
+            return Ok((out, Shape::from((t, n))));
+        }
+        let f = kernel!(dev, format!("kq_gemv_i8_{}", suffix(self.dtype)?));
         let out = with_out!(dev, self.dtype, t * n, |out| {
             let mut b = f.builder();
             b.arg(&wv);
@@ -620,10 +643,10 @@ fn kq_tc_ptx() -> CResult<&'static str> {
     static PTX: OnceLock<Result<String, String>> = OnceLock::new();
     PTX.get_or_init(|| {
         let opts = CompileOptions {
-            arch: Some(nvrtc_arch(80)),
+            arch: Some(super::pdl::arch(80)),
             ..Default::default()
         };
-        let src = format!("{}\n{}", include_str!("quant.cu"), include_str!("kquant_tc.cu"));
+        let src = super::pdl::source(&format!("{}\n{}", include_str!("quant.cu"), include_str!("kquant_tc.cu")));
         compile_ptx_with_opts(src, opts)
             .map(|p| p.to_src())
             .map_err(|e| format!("{e:?}"))
@@ -2561,10 +2584,10 @@ fn gdn_ptx() -> CResult<&'static str> {
     static PTX: OnceLock<Result<String, String>> = OnceLock::new();
     PTX.get_or_init(|| {
         let opts = CompileOptions {
-            arch: Some(nvrtc_arch(70)),
+            arch: Some(super::pdl::arch(70)),
             ..Default::default()
         };
-        let src = format!("{}\n{}", include_str!("quant.cu"), include_str!("gdn.cu"));
+        let src = super::pdl::source(&format!("{}\n{}", include_str!("quant.cu"), include_str!("gdn.cu")));
         compile_ptx_with_opts(src, opts)
             .map(|p| p.to_src())
             .map_err(|e| format!("{e:?}"))
@@ -3865,10 +3888,10 @@ pub(crate) fn hc_ptx() -> CResult<&'static str> {
     static PTX: OnceLock<Result<String, String>> = OnceLock::new();
     PTX.get_or_init(|| {
         let opts = CompileOptions {
-            arch: Some(nvrtc_arch(70)),
+            arch: Some(super::pdl::arch(70)),
             ..Default::default()
         };
-        let src = format!("{}\n{}", include_str!("quant.cu"), include_str!("hyper.cu"));
+        let src = super::pdl::source(&format!("{}\n{}", include_str!("quant.cu"), include_str!("hyper.cu")));
         compile_ptx_with_opts(src, opts)
             .map(|p| p.to_src())
             .map_err(|e| format!("{e:?}"))

@@ -320,6 +320,7 @@ __device__ void hc_read_down_q8(const typename D::T* x, const typename D::T* y, 
                 f[2 * k + hf] = f16_to_f32(((const u16*)bk)[hf * 4 + (lane >> 3)]);
             }
     }
+    PDL_ENTRY();
     // the slice of every token, 4 columns a thread: all loads in flight together
     {
         const int c = c0 + 4 * tid;
@@ -410,6 +411,7 @@ __device__ void hc_read_up_q8(const typename D::T* x, const float* nw, const flo
             sc[q][k] = ((const u16*)b)[2 * k + (hl >> 3)];
         }
     }
+    PDL_ENTRY();
     // with at most 8 slices, every partial this thread folds below goes out now as well (they
     // depend on nothing), so the block waits for memory once
     const int rows = (inj && blockIdx.x == 0) ? HC_R + HC_G : HC_R;

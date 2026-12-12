@@ -6,6 +6,47 @@
 // for every architecture (compiled to compute_70 PTX, JIT-compiled by the driver).
 
 typedef unsigned char u8;
+
+// Programmatic dependent launch (sm_90+, kernels/pdl.rs): a kernel the host launches with the PDL
+// attribute may start while the previous one is still running. PDL_ENTRY lets the next kernel
+// launch, then waits until the previous kernel has finished and its writes are visible:
+// everything after it (reads of activations, every write) is ordered as without PDL. Before it
+// a kernel may only read immutable data (weights; pdl_prefetch starts them into L2).
+// PDL_ENTRY_LATE waits first and lets the next kernel launch only then, so that kernel may also
+// read, before its own wait, what the kernels before this one wrote. Without CARBON_PDL both are
+// empty.
+#if defined(CARBON_PDL) && !defined(CARBON_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#define PDL_ON 1
+#define PDL_ENTRY()                                                     \
+    do {                                                                \
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); \
+        asm volatile("griddepcontrol.wait;" ::: "memory");              \
+    } while (0)
+#define PDL_ENTRY_LATE()                                                \
+    do {                                                                \
+        asm volatile("griddepcontrol.wait;" ::: "memory");              \
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); \
+    } while (0)
+#else
+#define PDL_ENTRY() \
+    do {            \
+    } while (0)
+#define PDL_ENTRY_LATE() PDL_ENTRY()
+#endif
+
+// One thread: start reading bytes [p, p + n) into L2 (the whole 16-byte units inside it).
+__device__ __forceinline__ void pdl_prefetch(const void* p, long n) {
+#ifdef PDL_ON
+    unsigned long long a = ((unsigned long long)p + 15) & ~15ull, e = ((unsigned long long)p + n) & ~15ull;
+    for (; a < e; a += 65536) {
+        const unsigned sz = (unsigned)(e - a < 65536 ? e - a : 65536);
+        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(a), "r"(sz) : "memory");
+    }
+#else
+    (void)p;
+    (void)n;
+#endif
+}
 typedef unsigned short u16;
 
 __device__ __forceinline__ float e4m3_to_f32(u8 b) {
@@ -746,7 +787,78 @@ template <class D>
 __device__ void kq_gemv_i8(const u8* data, const float* prep, typename D::T* y, int n, int k, int t, int kind) {
     long row = (long)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     if (row >= n) return;
+    const long rb = (long)(k / 256) * KQ_BLOCK(kind);
+    if (threadIdx.x % 32 == 0) pdl_prefetch(data + row * rb, rb);
+    PDL_ENTRY();
     kq_gemv_i8_row<D>(data, prep, y, n, k, t, kind, row);
+}
+
+// kq_gemv_i8 for Q8 weights (k a multiple of 512) and 2+ tokens: 8 rows per 256-thread block, the
+// prepared activations staged in shared memory (t * (k / 4 + k / 32) words) while the rows' first
+// loads are in flight. Reading them from global memory per row made a 4-token step 1.6x a
+// 1-token one. The same arithmetic in the same order as kq_gemv_i8_row's Q8 path.
+template <class D>
+__device__ void kq_gemv_i8_q8s(const u8* data, const float* prep, typename D::T* y, int n, int k, int t) {
+    extern __shared__ float4 q8s_x4[];
+    float* sx = (float*)q8s_x4;
+    const int lane = threadIdx.x & 31, stride = KQ_PREP_STRIDE(k), ss = k / 4 + k / 32;
+    const long row = (long)blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int c = lane & 15, half = lane >> 4, pairs = k / 512;
+    const long rb = (long)(k / 256) * Q8B_BLOCK;
+    const u8* rp = data + (row < n ? row : 0) * rb;
+    if (lane == 0 && row < n) pdl_prefetch(rp, rb);
+    uint4 w[8];
+    float d[8];
+    if (row < n) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            if (j < pairs) {
+                const u8* b = rp + (long)(2 * j + half) * Q8B_BLOCK;
+                w[j] = *(const uint4*)(b + 16 + 16 * c);
+                d[j] = f16_to_f32(*(const u16*)(b + 2 * (c >> 1)));
+            }
+    }
+    PDL_ENTRY();
+    for (int ti = 0; ti < t; ++ti)
+        for (int i = threadIdx.x * 4; i < ss; i += 256 * 4)
+            *(float4*)(sx + ti * ss + i) = *(const float4*)(prep + (long)ti * stride + i);
+    __syncthreads();
+    if (row >= n) return;
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int i0 = 0; i0 < pairs; i0 += 8) {
+        if (i0 > 0) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                if (i0 + j < pairs) {
+                    const u8* b = rp + (long)(2 * (i0 + j) + half) * Q8B_BLOCK;
+                    w[j] = *(const uint4*)(b + 16 + 16 * c);
+                    d[j] = f16_to_f32(*(const u16*)(b + 2 * (c >> 1)));
+                }
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (i0 + j >= pairs) break;
+            const int blk = 2 * (i0 + j) + half;
+#pragma unroll
+            for (int ti = 0; ti < 8; ++ti) {
+                if (ti >= t) break;
+                const float* base = sx + ti * ss;
+                const uint4 x = ((const uint4*)base)[blk * 16 + c];
+                int s = kq_dp4a_s(w[j].x, (int)x.x, 0);
+                s = kq_dp4a_s(w[j].y, (int)x.y, s);
+                s = kq_dp4a_s(w[j].z, (int)x.z, s);
+                s = kq_dp4a_s(w[j].w, (int)x.w, s);
+                acc[ti] += kq_term_q8(d[j], base[k / 4 + blk * 8 + (c >> 1)], s);
+            }
+        }
+    }
+#pragma unroll
+    for (int ti = 0; ti < 8; ++ti) {
+        if (ti >= t) break;
+        float v = acc[ti];
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffff, v, off);
+        if (lane == 0) D::store(y, (long)ti * n + row, v);
+    }
 }
 
 // Up to 4 weights that read the same activations, in one launch (a decode step otherwise pays
@@ -768,7 +880,11 @@ __device__ void kq_gemv_i8_multi(const u8* d0, const u8* d1, const u8* d2, const
 #pragma unroll
     for (int s = 0; s < KQ_MULTI; ++s) {
         if (row < n[s]) {
-            kq_gemv_i8_row<D>(data[s], prep, y + before * t, n[s], k, t, (kinds >> (4 * s)) & 15, row);
+            const int kind = (kinds >> (4 * s)) & 15;
+            const long rb = (long)(k / 256) * KQ_BLOCK(kind);
+            if (threadIdx.x % 32 == 0) pdl_prefetch(data[s] + row * rb, rb);
+            PDL_ENTRY();
+            kq_gemv_i8_row<D>(data[s], prep, y + before * t, n[s], k, t, kind, row);
             return;
         }
         row -= n[s];
@@ -883,6 +999,7 @@ extern "C" __global__ void logit_pick_merge(const float* part, float* out, int R
         kq_gemv<D>(w, x, y, n, k, t, kind);                                                                   \
     }                                                                                                         \
     extern "C" __global__ void kq_prep_##SUFFIX(const D::T* x, float* o, int k, int t) {                     \
+        PDL_ENTRY();                                                                                          \
         kq_prep<D>(x, o, k, t);                                                                               \
     }                                                                                                         \
     extern "C" __global__ void kq_silu_mul_prep_##SUFFIX(const D::T* g, const D::T* u, float* o, int k,      \
@@ -892,6 +1009,10 @@ extern "C" __global__ void logit_pick_merge(const float* part, float* out, int R
     extern "C" __global__ void kq_gemv_i8_##SUFFIX(const u8* w, const float* p, D::T* y, int n, int k,       \
                                                    int t, int kind) {                                         \
         kq_gemv_i8<D>(w, p, y, n, k, t, kind);                                                                \
+    }                                                                                                         \
+    extern "C" __global__ void __launch_bounds__(256) kq_gemv_i8_q8s_##SUFFIX(const u8* w, const float* p, D::T* y, \
+                                                                        int n, int k, int t) {             \
+        kq_gemv_i8_q8s<D>(w, p, y, n, k, t);                                                                  \
     }                                                                                                         \
     extern "C" __global__ void kq_gemv_i8_multi_##SUFFIX(const u8* d0, const u8* d1, const u8* d2,           \
                                                          const u8* d3, const float* p, D::T* y, int n0,      \
