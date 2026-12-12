@@ -666,6 +666,12 @@ impl Ple {
             .broadcast_mul(&value.unsqueeze(1)?)?
             .reshape((t, c))?;
         let normed = self.norm_conv.forward(&gated)?;
+        #[cfg(feature = "cuda")]
+        if let Some((slots, links)) = &b.chain {
+            if let Some(conv) = crate::kernels::step::ple_conv_chain(&normed, slots, links, &self.conv, state, self.dilation)? {
+                return Ok((x + (gated + candle_nn::ops::silu(&conv)?)?)?);
+            }
+        }
         let multi = b.per_substep(&[&normed], |r, sub| {
             let read = sub.prev_idx.as_ref().unwrap_or(&sub.state_idx);
             Ok(Some(self.conv_decode(&r[0], read, &sub.state_idx, &sub.fresh, state)?))

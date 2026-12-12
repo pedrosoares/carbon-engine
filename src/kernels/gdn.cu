@@ -89,6 +89,48 @@ __device__ void gdn_conv(const typename D::T* qkv, typename D::T* pool, const un
     }
 }
 
+// PLE's dilated depthwise conv over a multi-token decode step (Ple::conv_decode per sub-step, in
+// one launch): per channel, a sequence's rows in turn, the history in registers. Same arithmetic
+// as the candle ops: prev * (1 - fresh), then y = ((0 + f0 * t0) + f1 * t1) + ... in f32, each
+// product and sum rounded on its own; y and the state rows rounded to the model dtype.
+// x, y [B, C]; state [slots, S, C]; taps [K, C]; S = (K - 1) * dil <= 16.
+#define PLE_MAX_S 16
+template <class D>
+__device__ void ple_conv(const typename D::T* x, typename D::T* state, const unsigned* idx, const unsigned* links,
+                         const typename D::T* taps, typename D::T* y, int B, int C, int S, int K, int dil) {
+    const long total = (long)B * C;
+    for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (long)gridDim.x * blockDim.x) {
+        const long b = i / C, c = i % C;
+        const unsigned link = links[b];
+        if (link & 2u) continue;
+        const int len = 1 + (int)(link >> 8);
+        const float keep = 1.0f - (float)(link & 1u);
+        float h[PLE_MAX_S + 1], tp[PLE_MAX_S + 1];
+        const typename D::T* src = state + (long)idx[b] * S * C;
+#pragma unroll
+        for (int s = 0; s < PLE_MAX_S; ++s)
+            if (s < S) h[s] = __fmul_rn(D::load(src, (long)s * C + c), keep);
+#pragma unroll
+        for (int j = 0; j <= PLE_MAX_S; ++j)
+            if (j < K) tp[j] = D::load(taps, (long)j * C + c);
+        for (int tk = 0; tk < len; ++tk) {
+            h[S] = D::load(x, i + (long)tk * C);
+            float acc = 0.0f;
+#pragma unroll
+            for (int j = 0; j <= PLE_MAX_S; ++j)
+                if (j < K) acc = __fadd_rn(acc, __fmul_rn(h[j * dil], tp[j]));
+            D::store(y, i + (long)tk * C, acc);
+            typename D::T* dst = state + (long)idx[b + tk] * S * C;
+#pragma unroll
+            for (int s = 0; s < PLE_MAX_S; ++s)
+                if (s < S) {
+                    h[s] = h[s + 1];
+                    D::store(dst, (long)s * C + c, h[s]);
+                }
+        }
+    }
+}
+
 // grid B * HV blocks. act [B, C] (C = 2*HK*DK + HV*DV); z [B, HV*DV]; braw, araw [B, HV];
 // ssm pool [slots, HV*DK*DV] f32; y [B, HV*DV].
 template <class D>
@@ -447,6 +489,11 @@ __device__ void gdn_step_cs(const float* act, const typename D::T* z, const type
         PDL_TRIGGER();                                                                                            \
         gdn_step_cs<D>(act, z, braw, araw, ssm, idx, fresh, dt_bias, a_neg, norm_w, y, HK, HV, DK, DV, eps,      \
                        gate_sigmoid, scr, prep);                                                                  \
+    }                                                                                                             \
+    extern "C" __global__ void ple_conv_##SUFFIX(const D::T* x, D::T* state, const unsigned* idx,                \
+                                                 const unsigned* links, const D::T* taps, D::T* y, int B, int C,  \
+                                                 int S, int K, int dil) {                                         \
+        ple_conv<D>(x, state, idx, links, taps, y, B, C, S, K, dil);                                              \
     }                                                                                                             \
     DEFINE_GDN_CL(SUFFIX, D)
 

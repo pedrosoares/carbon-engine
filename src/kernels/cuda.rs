@@ -2807,7 +2807,7 @@ pub fn device_address(t: &Tensor) -> CResult<u64> {
 
 // ---- Gated DeltaNet decode (gdn.cu) ----
 
-fn gdn_ptx() -> CResult<&'static str> {
+pub(crate) fn gdn_ptx() -> CResult<&'static str> {
     static PTX: OnceLock<Result<String, String>> = OnceLock::new();
     PTX.get_or_init(|| {
         let opts = CompileOptions {

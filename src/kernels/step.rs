@@ -586,3 +586,49 @@ pub fn moe_slot_retain(slots: &[(u32, bool)], usage: &Tensor, step: &Tensor) -> 
     let list = Tensor::from_vec(list, n, usage.device())?;
     launch(usage.device(), "carbon_moe", k::moe_ptx()?, "moe_slot_retain", (n.div_ceil(256), 1), 0, &[p(&list)?, i(n), p(usage)?, p(step)?])
 }
+
+/// `CARBON_PLE_CONV` (default on): PLE's conv over a multi-token decode step in one launch.
+fn ple_conv_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CARBON_PLE_CONV").map_or(true, |v| v != "0"))
+}
+
+/// PLE's dilated depthwise conv for a decode step whose sequences' rows are chained (`slots`,
+/// `links`: [`super::super::model::attention::DeviceBatch::chain`]): `x [T, C]` -> `[T, C]`, the
+/// conv state `[slots, S, C]` advanced row by row. `None` where the kernel does not apply.
+pub fn ple_conv_chain(x: &Tensor, slots: &Tensor, links: &Tensor, taps: &Tensor, state: &Tensor, dil: usize) -> Result<Option<Tensor>> {
+    let (t, c) = x.dims2()?;
+    let (_, sl, sc) = state.dims3()?;
+    let (kk, tc) = taps.dims2()?;
+    if !ple_conv_enabled()
+        || !x.device().is_cuda()
+        || sc != c
+        || tc != c
+        || kk == 0
+        || sl != (kk - 1) * dil
+        || sl > 16
+        || x.dtype() != state.dtype()
+        || taps.dtype() != x.dtype()
+        || slots.dims1()? != t
+        || links.dims1()? != t
+        || slots.dtype() != DType::U32
+        || links.dtype() != DType::U32
+        || !state.is_contiguous()
+        || !taps.is_contiguous()
+    {
+        return Ok(None);
+    }
+    let x = x.contiguous()?;
+    let y = empty((t, c), x.dtype(), x.device())?;
+    let total = t * c;
+    launch(
+        x.device(),
+        "carbon_gdn",
+        k::gdn_ptx()?,
+        &format!("ple_conv_{}", k::suffix(x.dtype())?),
+        (total.div_ceil(256).min(4096), 1),
+        0,
+        &[p(&x)?, p(state)?, p(slots)?, p(links)?, p(taps)?, p(&y)?, i(t), i(c), i(sl), i(kk), i(dil)],
+    )?;
+    Ok(Some(y))
+}
