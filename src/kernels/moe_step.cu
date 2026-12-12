@@ -691,3 +691,164 @@ __device__ void moe_combine_kqg(const float* part, const float* wts, const float
 DEFINE_MOE_STEP(f32, F32)
 DEFINE_MOE_STEP(bf16, BF16)
 DEFINE_MOE_STEP(f16, F16)
+
+// ---- The whole MoE step in one launch (T <= 8, T * K <= 32) ----
+// Blocks take tickets in the order they start: tickets [0, G * (P + 1)) are gate/up work (G = I / 32
+// blocks of 32 features for slot u = ticket / G: the u-th distinct expert, or u == P the shared
+// expert), the rest down work (64 rows of slot u). A down block waits for the G gate/up blocks of its slot
+// (which all started before it: no deadlock); the last down block of a 64-column range also sums
+// the range (moe_combine_kqg). The last block to finish clears the counters for the next launch.
+// cnt: [0] ticket, [1] finished, [2, 2 + 33) gate/up blocks done per slot, [35, 35 + H / 64) down
+// blocks done per column range. 256 threads; shared T * KQ_PREP_STRIDE(H) words.
+__device__ __forceinline__ unsigned mf_load_acquire(const unsigned* p) {
+    unsigned v;
+#if defined(CARBON_HIP)
+    v = *(volatile const unsigned*)p;
+    __threadfence();
+#else
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+#endif
+    return v;
+}
+
+template <class D>
+__device__ void moe_fused(const u64* tab, const float* prep, const unsigned* ids, const u8* shg, const u8* shu,
+                          const u8* shd, float* act, float* part, typename D::T* yout, unsigned* cnt, int T, int K,
+                          int KT, int I, int H, int kind, int kind_dn, int skind, int skind_dn) {
+    extern __shared__ uint4 mf_sp[];
+    __shared__ unsigned grid[512], s_e[32], s_m[32];
+    __shared__ int s_U, s_ticket, src[8], dst[8], s_n, s_last;
+    __shared__ float so[8 * 32];
+    const int P = T * K, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int gub = I / 32, ngu = gub * (P + 1), nhb = H / 64;
+    if (tid == 0) s_ticket = (int)atomicAdd(&cnt[0], 1u);
+    kug_unique(ids, P, s_e, s_m, &s_U);
+    __syncthreads();
+    const int ticket = s_ticket, U = s_U;
+    const bool has_sh = shg != 0;
+    if (ticket < ngu) {
+        // ---- gate/up: slot y, features bx * 32 .. + 32 ----
+        const int y = ticket / gub, bx = ticket % gub;
+        const bool live = y == P ? has_sh : y < U;
+        if (live) {
+            if (tid == 0) kug_tokens(tab, 0, shg, s_e, s_m, U, y, T, K, KT, src, dst, &s_n);
+            const u8* G = y == P ? shg : (const u8*)tab[(long)s_e[y] * 6];
+            const u8* Uw = y == P ? shu : (const u8*)tab[(long)s_e[y] * 6 + 2];
+            const int kd = y == P ? skind : kind, stride4 = KQ_PREP_STRIDE(H) / 4;
+            __syncthreads();
+            const int n = s_n;
+            for (int q = 0; q < n; ++q) {
+                const uint4* s = (const uint4*)(prep + (long)(src[q] / KT) * KQ_PREP_STRIDE(H));
+                for (int i = tid; i < stride4; i += blockDim.x) mf_sp[q * stride4 + i] = s[i];
+            }
+            ku_stage_grid(kd, grid);
+            __syncthreads();
+#define KU_CALL(N)                                                                                           \
+    for (int r = 0; r < 4; ++r)                                                                              \
+        kug_feature<N>(G, Uw, bx * 32 + warp + 8 * r, mf_sp, stride4, H, n, grid, so, warp + 8 * r);
+            KU_SWITCH(kd, KU_CALL)
+#undef KU_CALL
+            __syncthreads();
+            if (warp < n) kq_prep_warp(so[warp * 32 + lane], act + (long)src[warp] * KQ_PREP_STRIDE(I), I, bx);
+            __syncthreads();
+            if (tid == 0) {
+                __threadfence();
+                atomicAdd(&cnt[2 + y], 1u);
+            }
+        }
+    } else {
+        // ---- down: slot y, rows hb * 64 .. + 64 ----
+        const int dt = ticket - ngu, y = dt / nhb, hb = dt % nhb;
+        const bool live = y == P ? has_sh : y < U;
+        if (live) {
+            if (tid == 0) kug_tokens(tab, 4, shd, s_e, s_m, U, y, T, K, KT, src, dst, &s_n);
+            const u8* W = y == P ? shd : (const u8*)tab[(long)s_e[y] * 6 + 4];
+            const int kd = y == P ? skind_dn : kind_dn, stride4 = KQ_PREP_STRIDE(I) / 4;
+            if (tid == 0)
+                while (mf_load_acquire(&cnt[2 + y]) < (unsigned)gub) {
+#if !defined(CARBON_HIP)
+                    __nanosleep(64);
+#endif
+                }
+            __syncthreads();
+            const int n = s_n;
+            for (int q = 0; q < n; ++q) {
+                const uint4* s = (const uint4*)(act + (long)src[q] * KQ_PREP_STRIDE(I));
+                for (int i = tid; i < stride4; i += 256) mf_sp[q * stride4 + i] = __ldcg(s + i);
+            }
+            ku_stage_grid(kd, grid);
+            __syncthreads();
+            const int l = tid & 15, nb = I / 256;
+            const uint4* sp = mf_sp;
+#define KU_CALL(KIND)                                                                                              \
+    {                                                                                                              \
+        const long rb = (long)nb * KQ_BLOCK(KIND);                                                                 \
+        for (int pass = 0; pass < 4; ++pass) {                                                                     \
+            const long h = hb * 64 + pass * 16 + (tid >> 4);                                                       \
+            float acc[8];                                                                                          \
+            _Pragma("unroll") for (int q = 0; q < 8; ++q) acc[q] = 0.0f;                                           \
+            for (int it = W ? l : nb * 8; it < nb * 8; it += 16) {                                                \
+                const int sb = it >> 3, j = it & 7, col = 256 * sb + 32 * j;                                       \
+                KuW w;                                                                                             \
+                ku_decode<KIND>((const unsigned*)(W + h * rb + sb * KQ_BLOCK(KIND)), j, grid, w);                  \
+                _Pragma("unroll") for (int q = 0; q < 8; ++q) {                                                    \
+                    if (q >= n) break;                                                                             \
+                    const uint4* x = sp + q * stride4;                                                             \
+                    const float* xf = (const float*)x;                                                             \
+                    acc[q] += ku_apply<KIND>(w, x + col / 16, xf[I / 4 + col / 32], xf + I / 4 + I / 32 + col / 16); \
+                }                                                                                                  \
+            }                                                                                                      \
+            _Pragma("unroll") for (int q = 0; q < 8; ++q) {                                                        \
+                if (q >= n) break;                                                                                 \
+                float a = acc[q];                                                                                  \
+                for (int off = 1; off < 16; off <<= 1) a += __shfl_xor_sync(0xffffffffu, a, off);                  \
+                if (l == 0) part[(long)dst[q] * H + h] = a;                                                        \
+            }                                                                                                      \
+        }                                                                                                          \
+    }
+            KU_SWITCH(kd, KU_CALL)
+#undef KU_CALL
+            __syncthreads();
+            if (tid == 0) {
+                __threadfence();
+                const unsigned want = (unsigned)(U + (has_sh ? 1 : 0));
+                s_last = atomicAdd(&cnt[35 + hb], 1u) + 1u == want;
+            }
+            __syncthreads();
+            if (s_last) {
+                // every slot's rows of this range are written: sum them (moe_combine_kqg's order)
+                __threadfence();
+                const float* wts = (const float*)ids + P;
+                const float* shw = (const float*)ids + 2 * P;
+                for (int i = tid; i < T * 64; i += 256) {
+                    const int t = i / 64, h = hb * 64 + i % 64;
+                    float v = 0.0f;
+                    for (int k = 0; k < K; ++k) v += wts[t * K + k] * __ldcg(part + (long)(t * K + k) * H + h);
+                    if (has_sh) v += shw[t] * __ldcg(part + (long)(P + t) * H + h);
+                    D::store(yout, (long)t * H + h, v);
+                }
+            }
+        }
+    }
+    // the last block out clears the counters (every other block is done with them)
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        if (atomicAdd(&cnt[1], 1u) + 1u == gridDim.x) {
+            for (int i = 0; i < 35 + nhb; ++i) cnt[i] = 0;
+            __threadfence();
+        }
+    }
+}
+
+#define DEFINE_MOE_FUSED(SUFFIX, D)                                                                              \
+    extern "C" __global__ void __launch_bounds__(256) moe_fused_##SUFFIX(                                       \
+        const u64* tab, const float* prep, const unsigned* ids, const u8* shg, const u8* shu, const u8* shd,     \
+        float* act, float* part, D::T* y, unsigned* cnt, int T, int K, int KT, int I, int H, int kind,          \
+        int kind_dn, int skind, int skind_dn) {                                                                  \
+        moe_fused<D>(tab, prep, ids, shg, shu, shd, act, part, y, cnt, T, K, KT, I, H, kind, kind_dn, skind,     \
+                     skind_dn);                                                                                  \
+    }
+DEFINE_MOE_FUSED(f32, F32)
+DEFINE_MOE_FUSED(bf16, BF16)
+DEFINE_MOE_FUSED(f16, F16)

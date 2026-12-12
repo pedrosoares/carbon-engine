@@ -308,6 +308,29 @@ fn moe_grouped_enabled(dev: &Device) -> bool {
     }
 }
 
+/// Column ranges (`H / 64`) the fused MoE step's counters cover.
+const MOE_FUSED_RANGES: usize = 256;
+
+/// `CARBON_MOE_FUSED` (default on): multi-token MoE steps in one launch ([`MoeStep::compute`]).
+fn moe_fused_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CARBON_MOE_FUSED").map_or(true, |v| v != "0"))
+}
+
+/// The fused MoE step's ticket and completion counters on `dev`: zero between launches (each
+/// launch's last block clears them), so launches on one device must not overlap.
+fn moe_fused_counters(dev: &Device) -> Result<Tensor> {
+    static CNT: OnceLock<parking_lot::Mutex<Vec<(candle_core::DeviceLocation, Tensor)>>> = OnceLock::new();
+    let mut v = CNT.get_or_init(Default::default).lock();
+    let loc = dev.location();
+    if let Some((_, t)) = v.iter().find(|(l, _)| *l == loc) {
+        return Ok(t.clone());
+    }
+    let t = Tensor::zeros(35 + MOE_FUSED_RANGES, DType::U32, dev)?;
+    v.push((loc, t.clone()));
+    Ok(t)
+}
+
 /// `CARBON_MOE_STEP`: a step's MoE block in three launches with 8-bit activations, and the same
 /// arithmetic in prefill.
 pub fn moe_step_enabled(dev: &Device) -> bool {
@@ -363,6 +386,45 @@ impl<'a> MoeStep<'a> {
         let act = empty(t * kt * stride, DType::F32, dev)?;
         let y = empty((t, h), self.dtype, dev)?;
         let ids = raw_ptr(&self.route)?;
+        if t >= 2 && t <= 8 && t * kk <= 32 && h % 64 == 0 && n % 32 == 0 && h / 64 <= MOE_FUSED_RANGES && moe_fused_enabled() {
+            // one launch: gate/up, down and the sum (moe_fused); same arithmetic as the three below
+            let cnt = moe_fused_counters(dev)?;
+            let part = empty((t * kk + t) * h, DType::F32, dev)?;
+            let blocks = (n / 32 + h / 64) * (t * kk + 1);
+            let sh = |j: usize| A::I(self.shared.as_ref().map_or(0, |s| s.proj[j].kind as i32));
+            launch_n(
+                dev,
+                "carbon_moe_step",
+                moe_step_ptx()?,
+                &format!("moe_fused_{}", k::suffix(self.dtype)?),
+                (blocks, 1),
+                256,
+                // gate/up stages the tokens' inputs, down their activations
+                t * k::kq_prep_stride(h).max(stride) * 4,
+                &[
+                    p(&tb.tab)?,
+                    p(&self.prep)?,
+                    A::P(ids),
+                    w(0)?,
+                    w(1)?,
+                    w(2)?,
+                    p(&act)?,
+                    p(&part)?,
+                    p(&y)?,
+                    p(&cnt)?,
+                    i(t),
+                    i(kk),
+                    i(kt),
+                    i(n),
+                    i(h),
+                    A::I(kind_gu),
+                    A::I(kind_dn),
+                    sh(0),
+                    sh(2),
+                ],
+            )?;
+            return Ok(y);
+        }
         if t <= 8 && t * kk <= 32 && h % 64 == 0 && moe_grouped_enabled(dev) {
             launch_n(
                 dev,
