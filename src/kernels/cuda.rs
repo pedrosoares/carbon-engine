@@ -2893,8 +2893,10 @@ impl candle_core::CustomOp1 for GdnDecode<'_> {
             dev.get_or_load_custom_func(&format!("gdn_conv_{sfx}"), "carbon_gdn", gdn_ptx()?)?;
         // the column-split step (gdn_step_cs): GDN_CS = 4 slices of 32 columns, GDN_MAXB rows
         let cs = dv == 128 && dk % 8 == 0 && dk / 8 <= 32 && b <= 8 && gdn_cs_enabled();
+        // its cluster form (sm_90+ PTX, which PDL builds: kernels/pdl.rs)
+        let cl = cs && gdn_cl_enabled();
         let f_step = dev.get_or_load_custom_func(
-            &format!("gdn_step_{}{sfx}", if cs { "cs_" } else { "" }),
+            &format!("gdn_step_{}{sfx}", if cl { "cl_" } else if cs { "cs_" } else { "" }),
             "carbon_gdn",
             gdn_ptx()?,
         )?;
@@ -2988,6 +2990,13 @@ impl candle_core::CustomOp1 for GdnDecode<'_> {
         };
         Ok((out, Shape::from((b, hv * dv))))
     }
+}
+
+/// `CARBON_GDN_CL` (default on where the gdn kernels build for sm_90+, i.e. with PDL): the
+/// column-split step's head norm across a thread-block cluster (gdn_step_cl).
+fn gdn_cl_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::pdl::enabled() && std::env::var("CARBON_GDN_CL").map_or(true, |v| v != "0"))
 }
 
 /// `CARBON_GDN_CS` (default on): decode steps on `gdn_step_cs`, each head's state columns

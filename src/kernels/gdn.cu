@@ -226,7 +226,26 @@ __device__ void gdn_step(const float* act, const typename D::T* z, const typenam
 // once; the recurrence then needs one barrier per token (its partial sums double-buffered) and
 // the outputs are summed after it: a 4-token step took 1.8x as long with ~7 barriers per token.
 #define GDN_CS 4
-template <class D>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(CARBON_HIP)
+#define GDN_CLUSTER 1
+// thread-block clusters (sm_90+): every thread of the cluster's blocks arrives and waits
+__device__ __forceinline__ void gdn_cluster_sync() {
+    asm volatile("barrier.cluster.arrive.release.aligned;\n\tbarrier.cluster.wait.acquire.aligned;" ::: "memory");
+}
+// the float at `p` in the shared memory of the cluster's block `rank`
+__device__ __forceinline__ float gdn_dsmem_ld(const float* p, unsigned rank) {
+    const unsigned a = (unsigned)__cvta_generic_to_shared(p);
+    unsigned r;
+    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(rank));
+    float v;
+    asm volatile("ld.shared::cluster.f32 %0, [%1];" : "=f"(v) : "r"(r) : "memory");
+    return v;
+}
+#endif
+// CL: the head's GDN_CS blocks form a cluster (gdn_step_cl): each block normalises, gates and
+// prepares its own 32 columns with the head's sum of squares read from the others' shared memory,
+// instead of the last block doing the whole head from global scratch. Same sums in the same order.
+template <class D, bool CL = false>
 __device__ void gdn_step_cs(const float* act, const typename D::T* z, const typename D::T* braw,
                              const typename D::T* araw, float* ssm, const unsigned* idx, const unsigned* fresh,
                              const float* dt_bias, const float* a_neg, const typename D::T* norm_w, typename D::T* y,
@@ -314,6 +333,38 @@ __device__ void gdn_step_cs(const float* act, const typename D::T* z, const type
         so[tk][part][jl] = o;
     }
     __syncthreads();
+#ifdef GDN_CLUSTER
+    if (CL) {
+        __shared__ float sps[GDN_MAXB];
+        float oo = 0.0f;
+        if (part < len) {
+            for (int q = 0; q < 8; ++q) oo += so[part][q][jl];
+            float ps = oo * oo;
+            for (int off = 16; off > 0; off >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, off);
+            if (jl == 0) sps[part] = ps;
+        }
+        gdn_cluster_sync();
+        if (part < len) {
+            const int b = b0 + part;
+            float pss = 0.0f;
+            for (int s2 = 0; s2 < GDN_CS; ++s2) pss += gdn_dsmem_ld(&sps[part], (unsigned)s2);
+            const float inv = rsqrtf(pss / (float)DV + eps);
+            const long base = (long)b * HV * DV + (long)h * DV;
+            typename D::T r;
+            D::store(&r, 0, oo * inv);
+            D::store(&r, 0, D::load(&r, 0) * D::load(norm_w, jc));
+            const float zg = D::load(z, base + jc);
+            typename D::T yv;
+            D::store(&yv, 0, D::load(&r, 0) * (gate_sigmoid ? gdn_sigmoid(zg) : zg * gdn_sigmoid(zg)));
+            y[base + jc] = yv;
+            if (prep)
+                kq_prep_warp(D::load(&yv, 0), prep + (long)b * KQ_PREP_STRIDE(HV * DV), HV * DV, (h * DV + blockIdx.y * 32) / 32);
+        }
+        // the other blocks may still be reading sps
+        gdn_cluster_sync();
+        return;
+    }
+#endif
     // warp w < len: token w's outputs of this block's 32 columns and their sum of squares
     if (part < len) {
         const int b = b0 + part;
@@ -356,6 +407,20 @@ __device__ void gdn_step_cs(const float* act, const typename D::T* z, const type
     }
 }
 
+#ifdef GDN_CLUSTER
+#define DEFINE_GDN_CL(SUFFIX, D)                                                                                  \
+    extern "C" __global__ void __launch_bounds__(256) __cluster_dims__(1, GDN_CS, 1) gdn_step_cl_##SUFFIX(        \
+        const float* act, const D::T* z, const D::T* braw, const D::T* araw, float* ssm, const unsigned* idx,    \
+        const unsigned* fresh, const float* dt_bias, const float* a_neg, const D::T* norm_w, D::T* y, int HK,    \
+        int HV, int DK, int DV, float eps, int gate_sigmoid, float* scr, float* prep) {                          \
+        PDL_ENTRY();                                                                                              \
+        gdn_step_cs<D, true>(act, z, braw, araw, ssm, idx, fresh, dt_bias, a_neg, norm_w, y, HK, HV, DK, DV,     \
+                             eps, gate_sigmoid, scr, prep);                                                       \
+    }
+#else
+#define DEFINE_GDN_CL(SUFFIX, D)
+#endif
+
 #define DEFINE_GDN(SUFFIX, D)                                                                                     \
     extern "C" __global__ void gdn_conv_##SUFFIX(const D::T* qkv, D::T* pool, const unsigned* idx,              \
                                                  const unsigned* fresh, const D::T* taps, float* act, int B,      \
@@ -378,7 +443,8 @@ __device__ void gdn_step_cs(const float* act, const typename D::T* z, const type
         PDL_ENTRY();                                                                                              \
         gdn_step_cs<D>(act, z, braw, araw, ssm, idx, fresh, dt_bias, a_neg, norm_w, y, HK, HV, DK, DV, eps,      \
                        gate_sigmoid, scr, prep);                                                                  \
-    }
+    }                                                                                                             \
+    DEFINE_GDN_CL(SUFFIX, D)
 
 DEFINE_GDN(f32, F32)
 DEFINE_GDN(bf16, BF16)
