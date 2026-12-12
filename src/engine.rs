@@ -476,9 +476,11 @@ impl Engine {
         // pinned memory, while every token needs rows from random places of the PLE table: fill
         // the memory left with the table (CARBON_PLE_PRELOAD=0: only cache rows as they are used)
         let offloads = stages.iter().any(|s| s.expert_bank().is_some());
-        if offloads && !prefetchers.is_empty() && !std::env::var("CARBON_PLE_PRELOAD").is_ok_and(|v| v == "0") {
+        // Without offloaded experts too: a step's rows are then mapped pages rather than page
+        // faults (~250 -> ~50 us of host time before each 10-request decode step)
+        if !prefetchers.is_empty() && !std::env::var("CARBON_PLE_PRELOAD").is_ok_and(|v| v == "0") {
             let p = prefetchers.clone();
-            if let Some(g) = src.gguf() {
+            if let Some(g) = src.gguf().filter(|_| offloads) {
                 g.release_loaded_files();
             }
             std::thread::Builder::new()

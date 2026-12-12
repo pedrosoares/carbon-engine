@@ -420,6 +420,9 @@ pub struct Scheduler {
     last_step_end: Option<Instant>,
     prof_mark: Option<Instant>,
     prof_meta_start: Option<Instant>,
+    /// Host profile of plain decode steps: end of the last one, steps counted.
+    prof_step_end: Option<Instant>,
+    prof_plain_steps: u64,
     prefill_rate: RateWindow,
     last_was_prefill: bool,
     pending_rebuild: Option<(RebuildRequest, oneshot::Sender<Result<(), String>>)>,
@@ -477,6 +480,8 @@ pub fn spawn(engine: Engine, mut cfg: SchedulerConfig) -> Result<EngineHandle> {
         last_step_end: None,
         prof_mark: None,
         prof_meta_start: None,
+        prof_step_end: None,
+        prof_plain_steps: 0,
         prefill_rate: RateWindow::default(),
         last_was_prefill: false,
         pending_rebuild: None,
@@ -1693,20 +1698,38 @@ impl Scheduler {
             }
         }
         let meta = Arc::new(meta);
+        let tb = Instant::now();
+        if let Some(prev) = self.prof_step_end.take() {
+            crate::hostprof::add("b.between", prev);
+        }
         let result = self
             .engine
             .forward_hidden_with(meta.clone(), tokens, rows, inject)
             .and_then(|(logits, hidden)| {
+                crate::hostprof::add("b.forward", tb);
+                let ts = Instant::now();
                 let hidden = self.engine.has_mtp().then_some(hidden);
-                Ok((self.sample_rows(&logits, samplers)?, hidden))
+                let toks = self.sample_rows(&logits, samplers)?;
+                crate::hostprof::add("b.sample", ts);
+                Ok((toks, hidden))
             });
         let result = result.and_then(|(toks, hidden)| {
+            let ts = Instant::now();
             if let Some(hidden) = hidden {
                 self.mtp_shadow(&meta, tokens, rows, samplers, &batch, &toks, &hidden)?;
             }
+            crate::hostprof::add("b.shadow", ts);
             Ok(toks)
         });
         self.last_step_end = Some(Instant::now());
+        if crate::hostprof::on() && meta.is_decode {
+            crate::hostprof::add("b.total", tb);
+            self.prof_plain_steps += 1;
+            if self.prof_plain_steps % 200 == 0 {
+                tracing::info!("hostprof per decode step: {}", crate::hostprof::dump(200));
+            }
+            self.prof_step_end = Some(Instant::now());
+        }
         match result {
             Ok(toks) => {
                 for (row, &i) in samplers.iter().enumerate() {
