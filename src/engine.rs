@@ -710,7 +710,7 @@ impl Engine {
         let ready = self.cuda_graphs && chained && m.flash().is_some_and(|f| meta.seqs.iter().all(|s| s.q_len == 1) && f.inputs_ready(rows.len()));
         #[cfg(not(feature = "cuda"))]
         let ready = false;
-        let emb = if ready { hidden.clone() } else { self.head.embed_single(next)? };
+        let mut emb = if ready { hidden.clone() } else { self.head.embed_single(next)? };
         crate::hostprof::add("d.embed", t0);
         #[cfg(feature = "cuda")]
         if let (true, Some(f)) = (self.cuda_graphs, m.flash()) {
@@ -748,6 +748,11 @@ impl Engine {
                     .map(|r| (vocab.map_or(r[0].to_bits(), |v| v[r[0].to_bits() as usize]), r[1]))
                     .unzip();
                 return Ok((ids, probs, multi));
+            }
+            if ready {
+                // not replayed (the batch outgrew the graph): the real embedding for the eager step
+                f.unchain();
+                emb = self.head.embed_single(next)?;
             }
         }
         let (mixed, multi) = m.forward(meta, hidden, &emb, rows, chained)?;

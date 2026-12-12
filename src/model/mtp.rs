@@ -250,8 +250,9 @@ impl FlashMtp {
             if !ready {
                 let h = DeviceBatch::build_host(meta, &self.rotary, self.kv_width, &self.device)?;
                 if !packed_batches() || !e.batch.graph_fits(&h) || e.batch.upload_packed(&h).is_err() {
+                    // the caller runs the step eagerly with its real inputs
                     e.inputs_ready = false;
-                    anyhow::bail!("a draft step with chained inputs does not fit its graph");
+                    return Ok(None);
                 }
             }
             e.inputs_ready = false;
