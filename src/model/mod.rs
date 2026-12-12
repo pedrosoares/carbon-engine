@@ -957,9 +957,28 @@ fn draft_head(lm_head: &layers::QLinear, path: &str) -> Result<Option<(layers::Q
         bail!("the draft vocabulary {path} has no token of this model");
     }
     let idx = Tensor::from_slice(&ids, ids.len(), q.data.device())?;
-    let data = q.data.index_select(&idx, 0)?;
-    tracing::info!("MTP drafts score {} of {} tokens ({path})", ids.len(), q.rows);
-    Ok(Some((layers::QLinear::KQuant(crate::gguf::KQuant { kind: q.kind, data, rows: ids.len(), cols: q.cols }), ids)))
+    let mut data = q.data.index_select(&idx, 0)?;
+    let mut kind = q.kind;
+    // the drafts only propose tokens (the verify pass scores them with the full head): their
+    // head in 4 bits reads less per draft step (Qwen4's Q6_K head: 178 -> 122 MB for 106k rows)
+    let requant = std::env::var("CARBON_MTP_DRAFT_Q4K").map_or(true, |v| v != "0");
+    if requant && q.kind != crate::gguf::KKind::Q4K && !q.kind.is_iq() && q.cols % crate::gguf::QK_K == 0 {
+        use rayon::prelude::*;
+        let rb = q.cols / crate::gguf::QK_K * q.kind.block_bytes();
+        let host: Vec<u8> = data.flatten_all()?.to_vec1()?;
+        let packed: Vec<u8> = host
+            .par_chunks(rb * 1024)
+            .flat_map_iter(|rows| {
+                let n = rows.len() / rb;
+                crate::gguf::quantize_q4k(&crate::gguf::dequant_kquant(q.kind, rows, n, q.cols))
+            })
+            .collect();
+        let qrb = q.cols / crate::gguf::QK_K * crate::gguf::KKind::Q4K.block_bytes();
+        data = Tensor::from_vec(packed, (ids.len(), qrb), q.data.device())?;
+        kind = crate::gguf::KKind::Q4K;
+    }
+    tracing::info!("MTP drafts score {} of {} tokens ({path}){}", ids.len(), q.rows, if kind != q.kind { ", their head in Q4_K" } else { "" });
+    Ok(Some((layers::QLinear::KQuant(crate::gguf::KQuant { kind, data, rows: ids.len(), cols: q.cols }), ids)))
 }
 
 impl ModelHead {
