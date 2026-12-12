@@ -425,40 +425,69 @@ __device__ void moe_router(const typename D::T* x, const typename D::T* gate, co
     if (!last) return;
     __threadfence();
     if (tid == 0) count[t] = 0;
+    __shared__ float red[MR_WARPS], topv[16], cv[1024];
+    __shared__ int ci[1024], nc;
+    if (tid == 0) nc = 0;
     for (int j = tid; j < E; j += 32 * MR_WARPS) lg[j] = *(volatile float*)(out + j);
     __syncthreads();
-    if (warp != 0) return;
-    float mx = -3.4e38f, sum = 0.0f, topsum = 0.0f;
-    for (int j = lane; j < E; j += 32) mx = fmaxf(mx, lg[j]);
+    // softmax, then the K best (larger first, ties to the lower index) as the warp-wide argmax
+    // rounds would pick them: only values at least the least of the 8 warps' maxima can be among
+    // the K <= 8 best, and those few are ranked against each other. The sums run in one warp's
+    // order (lane-strided, then the xor tree), so the results are the rounds' bit for bit.
+    float mx = -3.4e38f;
+    for (int j = tid; j < E; j += 32 * MR_WARPS) mx = fmaxf(mx, lg[j]);
     for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, off));
-    for (int j = lane; j < E; j += 32) {
-        lg[j] = expf(lg[j] - mx);
-        sum += lg[j];
+    if (lane == 0) red[warp] = mx;
+    __syncthreads();
+    mx = red[0];
+    for (int w = 1; w < MR_WARPS; ++w) mx = fmaxf(mx, red[w]);
+    __syncthreads();
+    float em = -1.0f;
+    for (int j = tid; j < E; j += 32 * MR_WARPS) {
+        const float e = expf(lg[j] - mx);
+        lg[j] = e;
+        em = fmaxf(em, e);
     }
+    for (int off = 16; off > 0; off >>= 1) em = fmaxf(em, __shfl_xor_sync(0xffffffff, em, off));
+    if (lane == 0) red[warp] = em;
+    __syncthreads();
+    float tau = red[0];
+    if (K <= MR_WARPS) {
+        for (int w = 1; w < MR_WARPS; ++w) tau = fminf(tau, red[w]);
+    } else {
+        tau = -1.0f;
+    }
+    for (int j = tid; j < E; j += 32 * MR_WARPS)
+        if (lg[j] >= tau) {
+            const int c = atomicAdd(&nc, 1);
+            cv[c] = lg[j];
+            ci[c] = j;
+        }
+    __syncthreads();
+    const int n = nc;
+    for (int c = tid; c < n; c += 32 * MR_WARPS) {
+        const float v = cv[c];
+        const int j = ci[c];
+        int rank = 0;
+        for (int d = 0; d < n; ++d) {
+            const float u = cv[d];
+            rank += (u > v) || (u == v && ci[d] < j);
+        }
+        if (rank < K) {
+            ids[(long)t * K + rank] = (unsigned)j;
+            topv[rank] = v;
+        }
+    }
+    __syncthreads();
+    if (warp != 0) return;
+    float sum = 0.0f;
+    for (int j = lane; j < E; j += 32) sum += lg[j];
     for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, off);
-    __syncwarp();
-    for (int r = 0; r < K; ++r) {
-        float best = -2.0f;
-        int bi = 0x7fffffff;
-        for (int j = lane; j < E; j += 32)
-            if (lg[j] > best) { best = lg[j]; bi = j; }
-        const int mine = bi;
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffff, best, off);
-            const int oi = __shfl_xor_sync(0xffffffff, bi, off);
-            if (ov > best || (ov == best && oi < bi)) { best = ov; bi = oi; }
-        }
-        if (lane == 0) {
-            ids[(long)t * K + r] = (unsigned)bi;
-            wts[(long)t * K + r] = best;
-        }
-        if (mine == bi) lg[bi] = -1.0f;  // taken
-        topsum += best;
-        __syncwarp();
-    }
     if (lane == 0) {
+        float topsum = 0.0f;
+        for (int r = 0; r < K; ++r) topsum += topv[r];
         const float inv = 1.0f / (norm ? topsum : sum);
-        for (int r = 0; r < K; ++r) wts[(long)t * K + r] *= inv;
+        for (int r = 0; r < K; ++r) wts[(long)t * K + r] = topv[r] * inv;
     }
 }
 
