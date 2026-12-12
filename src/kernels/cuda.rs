@@ -623,14 +623,16 @@ impl CustomOp2 for KqGemvI8 {
         let (n, row_bytes) = wl.shape().dims2()?;
         let (t, stride) = pl.shape().dims2()?;
         let k = self.cols;
-        if stride != kq_prep_stride(k) || t > MAX_GEMV_ROWS || row_bytes != k / 256 * self.kind.block_bytes() {
+        if stride != kq_prep_stride(k) || t > MAX_DECODE_ROWS || row_bytes != k / 256 * self.kind.block_bytes() {
             candle_core::bail!("kquant gemv: bad shapes {:?} x {:?}", wl.shape(), pl.shape());
         }
         let dev = w.device().clone();
         let (wv, pv) = (view::<u8>(w, wl)?, view::<f32>(p, pl)?);
         let (n32, k32, t32, kind) = (n as i32, k as i32, t as i32, self.kind as i32);
+        // past 8 tokens: blockIdx.z picks a group of 8 (the kernels' register tiles)
+        let groups = t.div_ceil(MAX_GEMV_ROWS) as u32;
         // Q8 with several tokens: the activations staged in shared memory (kq_gemv_i8_q8s)
-        let smem = t * (k / 4 + k / 32) * 4;
+        let smem = t.min(MAX_GEMV_ROWS) * (k / 4 + k / 32) * 4;
         if self.kind == crate::gguf::KKind::Q8 && k % 512 == 0 && t >= 2 && smem <= 48 * 1024 && q8s_enabled() {
             let f = kernel!(dev, format!("kq_gemv_i8_q8s_{}", suffix(self.dtype)?));
             let out = with_out!(dev, self.dtype, t * n, |out| {
@@ -641,7 +643,7 @@ impl CustomOp2 for KqGemvI8 {
                 b.arg(&n32);
                 b.arg(&k32);
                 b.arg(&t32);
-                let cfg = LaunchConfig { grid_dim: (n.div_ceil(8) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem as u32 };
+                let cfg = LaunchConfig { grid_dim: (n.div_ceil(8) as u32, 1, groups), block_dim: (256, 1, 1), shared_mem_bytes: smem as u32 };
                 unsafe { b.launch(cfg) }.w()?;
             });
             return Ok((out, Shape::from((t, n))));
@@ -656,7 +658,9 @@ impl CustomOp2 for KqGemvI8 {
             b.arg(&k32);
             b.arg(&t32);
             b.arg(&kind);
-            unsafe { b.launch(warp_per_row(n)) }.w()?;
+            let mut cfg = warp_per_row(n);
+            cfg.grid_dim.2 = groups;
+            unsafe { b.launch(cfg) }.w()?;
         });
         Ok((out, Shape::from((t, n))))
     }
@@ -846,8 +850,7 @@ pub fn kquant_silu_mul_prep(g: &Tensor, u: &Tensor) -> CResult<Tensor> {
 
 /// A packed K-quant weight times prepared activations -> `[T, rows]` of `dtype`.
 pub fn kquant_gemv_prepared(prep: &Tensor, q: &crate::gguf::KQuant, dtype: DType) -> CResult<Tensor> {
-    let w = q.data.contiguous()?;
-    by_gemv_rows(prep, |p| w.apply_op2_no_bwd(p, &KqGemvI8 { kind: q.kind, cols: q.cols, dtype }))
+    q.data.contiguous()?.apply_op2_no_bwd(prep, &KqGemvI8 { kind: q.kind, cols: q.cols, dtype })
 }
 
 /// `CARBON_KQ_EXACT=1`: K-quant GEMVs in float arithmetic on unquantized activations.

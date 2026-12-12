@@ -1018,11 +1018,14 @@ extern "C" __global__ void logit_pick_merge(const float* part, float* out, int R
     }                                                                                                         \
     extern "C" __global__ void kq_gemv_i8_##SUFFIX(const u8* w, const float* p, D::T* y, int n, int k,       \
                                                    int t, int kind) {                                         \
-        kq_gemv_i8<D>(w, p, y, n, k, t, kind);                                                                \
+        /* blockIdx.z: tokens 8z .. 8z + 7 (steps of up to 16 tokens in one launch) */                        \
+        const long z = blockIdx.z;                                                                            \
+        kq_gemv_i8<D>(w, p + 8 * z * KQ_PREP_STRIDE(k), y + 8 * z * n, n, k, min(8, t - 8 * (int)z), kind);   \
     }                                                                                                         \
     extern "C" __global__ void __launch_bounds__(256) kq_gemv_i8_q8s_##SUFFIX(const u8* w, const float* p, D::T* y, \
                                                                         int n, int k, int t) {             \
-        kq_gemv_i8_q8s<D>(w, p, y, n, k, t);                                                                  \
+        const long z = blockIdx.z;                                                                            \
+        kq_gemv_i8_q8s<D>(w, p + 8 * z * KQ_PREP_STRIDE(k), y + 8 * z * n, n, k, min(8, t - 8 * (int)z));     \
     }                                                                                                         \
     extern "C" __global__ void kq_gemv_i8_multi_##SUFFIX(const u8* d0, const u8* d1, const u8* d2,           \
                                                          const u8* d3, const float* p, D::T* y, int n0,      \
