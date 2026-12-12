@@ -535,12 +535,19 @@ __device__ void hc_read_up_q8(const typename D::T* x, const float* nw, const flo
     extern "C" __global__ void hc_read_down_q8_##SUFFIX(const D::T* x, const D::T* y, const D::T* yi,          \
                                                         D::T* xo, const float* nw, const u8* dn, const u8* ij, \
                                                         float* part, int C, int T) {                           \
-        hc_read_down_q8<D>(x, y, yi, xo, nw, dn, ij, part, C, T);                                              \
+        /* blockIdx.z: tokens 8z .. 8z + 7 (steps of up to 16 tokens in one launch) */                         \
+        const long z = blockIdx.z, H = C / HC_G;                                                               \
+        hc_read_down_q8<D>(x + 8 * z * C, y ? y + 8 * z * H : y, yi ? yi + 8 * z * HC_G : yi,                  \
+                           xo ? xo + 8 * z * C : xo, nw, dn, ij, part + 8 * z * (C / HC_QSL) * HC_PART, C,     \
+                           min(8, T - 8 * (int)z));                                                            \
     }                                                                                                          \
     extern "C" __global__ void hc_read_up_q8_##SUFFIX(const D::T* x, const float* nw, const float* part,       \
                                                       const u8* up, D::T* o, D::T* inj, float* prep, int C,    \
                                                       int T, float eps) {                                      \
-        hc_read_up_q8<D>(x, nw, part, up, o, inj, prep, C, T, eps);                                            \
+        const long z = blockIdx.z, H = C / HC_G;                                                               \
+        hc_read_up_q8<D>(x + 8 * z * C, nw, part + 8 * z * (C / HC_QSL) * HC_PART, up, o + 8 * z * H,          \
+                         inj ? inj + 8 * z * HC_G : inj, prep + 8 * z * KQ_PREP_STRIDE(H), C,                  \
+                         min(8, T - 8 * (int)z), eps);                                                         \
     }
 
 DEFINE_HC_Q8(f32, F32)

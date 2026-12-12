@@ -37,6 +37,11 @@ fn launch(dev: &Device, module: &'static str, src: &str, name: &str, grid: (usiz
 
 #[allow(clippy::too_many_arguments)]
 fn launch_n(dev: &Device, module: &'static str, src: &str, name: &str, grid: (usize, usize), threads: u32, smem: usize, args: &[A]) -> Result<()> {
+    launch_z(dev, module, src, name, (grid.0, grid.1, 1), threads, smem, args)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_z(dev: &Device, module: &'static str, src: &str, name: &str, grid: (usize, usize, usize), threads: u32, smem: usize, args: &[A]) -> Result<()> {
     let Device::Cuda(d) = dev else { candle_core::bail!("{name}: cuda only") };
     let f = d.get_or_load_custom_func(name, module, src)?;
     let mut b = f.builder();
@@ -47,7 +52,7 @@ fn launch_n(dev: &Device, module: &'static str, src: &str, name: &str, grid: (us
             A::F(x) => b.arg(x),
         };
     }
-    let cfg = LaunchConfig { grid_dim: (grid.0 as u32, grid.1 as u32, 1), block_dim: (threads, 1, 1), shared_mem_bytes: smem as u32 };
+    let cfg = LaunchConfig { grid_dim: (grid.0 as u32, grid.1 as u32, grid.2 as u32), block_dim: (threads, 1, 1), shared_mem_bytes: smem as u32 };
     unsafe { b.launch(cfg) }.w()?;
     Ok(())
 }
@@ -149,7 +154,8 @@ pub fn hc_read_supported(t: usize, channels: usize, hc: usize, rank: usize) -> b
 /// `prev = (y [T, H], inj [T, hc])` (the previous block's output) injected first when given.
 pub fn hc_read(x: &Tensor, prev: Option<(&Tensor, &Tensor)>, w: &HcWeights) -> Result<HcOut> {
     let (t, c) = x.dims2()?;
-    if t > k::MAX_GEMV_ROWS {
+    let q8_path = w.q8 && c % (HC_QSL * HC) == 0 && c / HC_QSL <= 16 && hc_q8_enabled(x.device());
+    if t > k::MAX_GEMV_ROWS && !q8_path {
         // the kernels take 8 rows: pieces of rows, stacked (a row's read is its own)
         let (mut xs, mut ms, mut is, mut ps) = (vec![], vec![], vec![], vec![]);
         for r in (0..t).step_by(k::MAX_GEMV_ROWS) {
@@ -252,22 +258,25 @@ fn hc_read_q8(x: Tensor, prev: Option<(Tensor, Tensor, Tensor)>, w: &HcWeights, 
         Some((y, yi, xo)) => (Some(y), Some(yi), Some(xo)),
         None => (None, None, None),
     };
-    launch(
+    // past 8 tokens: blockIdx.z picks a group of 8 (the kernels' register tiles)
+    let groups = t.div_ceil(k::MAX_GEMV_ROWS);
+    launch_z(
         &dev,
         "carbon_hc",
         k::hc_ptx()?,
         &format!("hc_read_down_q8_{sfx}"),
-        (c / HC_QSL, HC_RS),
-        t * HC_QSL * 4,
+        (c / HC_QSL, HC_RS, groups),
+        256,
+        t.min(k::MAX_GEMV_ROWS) * HC_QSL * 4,
         &[p(&x)?, opt(y)?, opt(yi)?, opt(xo)?, p(w.norm)?, p(w.down)?, opt(w.inject)?, p(&part)?, i(c), i(t)],
     )?;
     let x = prev.map_or(x, |(_, _, xo)| xo);
-    launch_n(
+    launch_z(
         &dev,
         "carbon_hc",
         k::hc_ptx()?,
         &format!("hc_read_up_q8_{sfx}"),
-        (h / 32, 1),
+        (h / 32, 1, groups),
         512,
         0,
         &[p(&x)?, p(w.norm)?, p(&part)?, p(w.up)?, p(&mixed)?, opt(inject.as_ref())?, p(&prep)?, i(c), i(t), A::F(w.eps)],

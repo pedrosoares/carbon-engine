@@ -2976,7 +2976,7 @@ impl candle_core::CustomOp1 for GdnDecode<'_> {
         let f_conv =
             dev.get_or_load_custom_func(&format!("gdn_conv_{sfx}"), "carbon_gdn", gdn_ptx()?)?;
         // the column-split step (gdn_step_cs): GDN_CS = 4 slices of 32 columns, GDN_MAXB rows
-        let cs = dv == 128 && dk % 8 == 0 && dk / 8 <= 32 && b <= 8 && gdn_cs_enabled();
+        let cs = dv == 128 && dk % 8 == 0 && dk / 8 <= 32 && b <= GDN_SCR_ROWS && gdn_cs_enabled();
         // its cluster form (sm_90+ PTX, which PDL builds: kernels/pdl.rs)
         let cl = cs && gdn_cl_enabled();
         let f_step = dev.get_or_load_custom_func(
@@ -2984,7 +2984,7 @@ impl candle_core::CustomOp1 for GdnDecode<'_> {
             "carbon_gdn",
             gdn_ptx()?,
         )?;
-        let scr_t = if cs { Some(gdn_scratch(&candle_core::Device::Cuda(dev.clone()), 8 * hv * (dv + 4 + 1))?) } else { None };
+        let scr_t = if cs { Some(gdn_scratch(&candle_core::Device::Cuda(dev.clone()), GDN_SCR_ROWS * hv * (dv + 4 + 1))?) } else { None };
         let scr_side = scr_t.as_ref().map(|t| Side::new(t, "gdn scratch")).transpose()?;
         let scr = scr_side.as_ref().map(|s| s.view::<f32>()).transpose()?;
         let prep_ptr: u64 = match self.prep {
@@ -3368,8 +3368,11 @@ pub fn gdn_decode_act(
 
 /// Whether [`gdn_decode`] fills a `prep` buffer for `b` rows of this geometry (the column-split step).
 pub fn gdn_decode_preps(b: usize, dk: usize, dv: usize) -> bool {
-    dv == 128 && dk % 8 == 0 && dk / 8 <= 32 && b <= 8 && gdn_cs_enabled()
+    dv == 128 && dk % 8 == 0 && dk / 8 <= 32 && b <= GDN_SCR_ROWS && gdn_cs_enabled()
 }
+
+/// Rows of a step the column-split GDN step's scratch holds (GDN_SCR_ROWS in gdn.cu).
+const GDN_SCR_ROWS: usize = 16;
 
 // ---- prefill attention (attention.cu) ----
 

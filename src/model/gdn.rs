@@ -926,6 +926,34 @@ pub fn fused_decode_selftest(device: &Device, dtype: DType) -> Result<(f32, f32)
             .max(rel(&b.ssm, &a.ssm)?)
             .max(rel(&b.conv, &a.conv)?);
     }
+    // 12 sequences in one step (decode batches past 8 rows) against two steps of 6, bit for bit
+    let n = 12usize;
+    let w = GatedDeltaNet::new_state(&lc, 1, n, dtype, device)?;
+    w.conv.slice_set(&r(&[n, (kernel - 1) * c], 1.0)?, 0, 0)?;
+    w.ssm.slice_set(&(Tensor::randn(0f32, 0.1, (n, hv * dk * dv), device)?), 0, 0)?;
+    let h = LinearState { conv: w.conv.copy()?, ssm: w.ssm.copy()? };
+    let (qkv, z, braw, araw) = (r(&[n, c], 1.0)?, r(&[n, hv * dv], 1.0)?, r(&[n, hv], 1.0)?, r(&[n, hv], 1.0)?);
+    let ids: Vec<u32> = (0..n as u32).collect();
+    let fresh = |m: usize| Tensor::zeros(m, DType::U32, device);
+    let unavailable = || anyhow::anyhow!("fused gdn decode unavailable");
+    let one = layer
+        .decode_fused(&qkv, &z, &braw, &araw, &Tensor::new(ids.as_slice(), device)?, &Some(fresh(n)?), &w)
+        .ok_or_else(unavailable)?;
+    let mut halves = vec![];
+    for (r0, m) in [(0usize, 6usize), (6, 6)] {
+        let sl = |t: &Tensor| t.narrow(0, r0, m);
+        halves.push(
+            layer
+                .decode_fused(&sl(&qkv)?, &sl(&z)?, &sl(&braw)?, &sl(&araw)?, &Tensor::new(&ids[r0..r0 + m], device)?, &Some(fresh(m)?), &h)
+                .ok_or_else(unavailable)?,
+        );
+    }
+    let bits = |t: &Tensor| -> Result<Vec<u32>> {
+        Ok(t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?.into_iter().map(f32::to_bits).collect())
+    };
+    if bits(&one)? != bits(&Tensor::cat(&halves, 0)?)? || bits(&w.ssm)? != bits(&h.ssm)? || bits(&w.conv)? != bits(&h.conv)? {
+        anyhow::bail!("fused gdn decode: 12 rows in one step differ from two steps of 6");
+    }
     Ok((worst_y, worst_s))
 }
 

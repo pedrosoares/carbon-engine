@@ -609,6 +609,48 @@ fn check_hc_kernels(d: &Device, dtype: DType) -> candle_core::Result<()> {
             }
         }
     }
+    // the coalesced Q8 kernels (channels a multiple of 4096) on 12 tokens in one launch (two
+    // groups of the blocks' 8) against two reads of 6, bit for bit
+    {
+        let (g, h, r, t) = (4usize, 1024usize, 256usize, 12usize);
+        let c = g * h;
+        let kind = crate::gguf::KKind::Q8;
+        let weight = |rows: usize, cols: usize| -> candle_core::Result<Tensor> {
+            let mut b = Tensor::rand(0f32, 255.99, rows * cols / 256 * kind.block_bytes(), &cpu)?.to_dtype(DType::U8)?.to_vec1::<u8>()?;
+            for (i, blk) in b.chunks_exact_mut(kind.block_bytes()).enumerate() {
+                for j in 0..8 {
+                    blk[2 * j..2 * j + 2].copy_from_slice(&half::f16::from_f32(0.0002 + 0.00005 * ((i + j) % 7) as f32).to_le_bytes());
+                }
+            }
+            let n = b.len() / rows;
+            on(&Tensor::from_vec(b, (rows, n), &cpu)?)
+        };
+        let (down, up, ij) = (weight(r, c)?, weight(c, r)?, weight(g, c)?);
+        let nwd = on(&Tensor::rand(0.5f32, 1.5, c, &cpu)?)?;
+        let w = st::HcWeights { norm: &nwd, down: &down, up: &up, inject: Some(&ij), q8: true, eps: 1e-6 };
+        let x = on(&Tensor::randn(0f32, 1.0, (t, c), &cpu)?.to_dtype(dtype)?)?;
+        let py = on(&Tensor::randn(0f32, 1.0, (t, h), &cpu)?.to_dtype(dtype)?)?;
+        let pi = on(&Tensor::rand(0f32, 2.0, (t, g), &cpu)?.to_dtype(dtype)?)?;
+        let bits = |p: &Tensor| -> candle_core::Result<Vec<u32>> {
+            Ok(p.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?.iter().map(|v| v.to_bits()).collect())
+        };
+        let all = st::hc_read(&x, Some((&py, &pi)), &w)?;
+        let prep_all = bits(&st::prepared(&all.mixed).expect("just read"))?;
+        let mut parts = vec![];
+        for r0 in [0usize, 6] {
+            let o = st::hc_read(&x.narrow(0, r0, 6)?, Some((&py.narrow(0, r0, 6)?, &pi.narrow(0, r0, 6)?)), &w)?;
+            let p = bits(&st::prepared(&o.mixed).expect("just read"))?;
+            parts.push((o, p));
+        }
+        let cat = |f: &dyn Fn(&st::HcOut) -> Tensor| Tensor::cat(&[f(&parts[0].0), f(&parts[1].0)], 0);
+        if bits(&all.x)? != bits(&cat(&|o| o.x.clone())?)?
+            || bits(&all.mixed)? != bits(&cat(&|o| o.mixed.clone())?)?
+            || bits(all.inject.as_ref().unwrap())? != bits(&cat(&|o| o.inject.clone().unwrap())?)?
+            || prep_all != [parts[0].1.clone(), parts[1].1.clone()].concat()
+        {
+            candle_core::bail!("q8 read of 12 tokens differs from two reads of 6");
+        }
+    }
     Ok(())
 }
 

@@ -265,7 +265,9 @@ __device__ void gdn_step(const float* act, const typename D::T* z, const typenam
 // keeps columns 32s .. 32s + 31, 8 parts of DK / 8 rows each. The output norm spans the head:
 // every block leaves its columns' raw outputs and sum of squares in `scr`, and the head's last
 // block to finish (a counter it resets) normalises and gates the head for every token.
-// scr: [GDN_MAXB * HV * DV] outputs, [GDN_MAXB * HV * GDN_CS] sums, [GDN_MAXB * HV] counters.
+// scr: [GDN_SCR_ROWS * HV * DV] outputs, [GDN_SCR_ROWS * HV * GDN_CS] sums, [GDN_SCR_ROWS * HV]
+// counters (rows of the step: up to 16 sequences, each chain at most GDN_MAXB rows).
+#define GDN_SCR_ROWS 16
 // The chain's q / k normalisation and gates come first, one warp per token for all tokens at
 // once; the recurrence then needs one barrier per token (its partial sums double-buffered) and
 // the outputs are summed after it: a 4-token step took 1.8x as long with ~7 barriers per token.
@@ -308,8 +310,8 @@ __device__ void gdn_step_cs(const float* act, const typename D::T* z, const type
     const int part = threadIdx.x >> 5, jl = threadIdx.x & 31, jc = blockIdx.y * 32 + jl;
     const int nr = DK / 8, i0 = part * nr;
     float* opart = scr;
-    float* spart = scr + (long)GDN_MAXB * HV * DV;
-    unsigned* cnt = (unsigned*)(spart + (long)GDN_MAXB * HV * GDN_CS);
+    float* spart = scr + (long)GDN_SCR_ROWS * HV * DV;
+    unsigned* cnt = (unsigned*)(spart + (long)GDN_SCR_ROWS * HV * GDN_CS);
     // this thread's state rows of column jc: written only by this layer's earlier steps, so they
     // load before the wait for the conv
     float sreg[GDN_PART_ROWS];
