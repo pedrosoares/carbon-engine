@@ -1263,6 +1263,55 @@ __device__ void attn_prep_tq4(const u16* q, int qrow, int qhead, const u16* k, c
     if (d == 0) *(float*)(row + D / 2) = scale * TQ4_UNBIAS;
 }
 
+// The QSA indexer's work after its projection, in one launch: qk [T, row] holds NH query heads of
+// D values then the key; block (t, j < NH) RMSNorms (candle's order) and ropes (as rope_thd) query
+// head j into qo [T, NH, D]; block (t, NH) stores the raw key at pool row idx[t * W]. D threads
+// (a multiple of 32, at most PD_MAXD).
+template <class A>
+__device__ void qsa_prep(const u16* qk, int row, int NH, int D, const u16* qn, float eps, const u16* cos,
+                         const u16* sin, int half, u16* qo, u16* pool, const unsigned* idx, int W) {
+    __shared__ float xs[PD_MAXD];
+    __shared__ float s_scale;
+    const int t = blockIdx.x / (NH + 1), j = blockIdx.x % (NH + 1), d = threadIdx.x;
+    const u16* src = qk + (long)t * row + (long)j * D;
+    if (j == NH) {
+        pool[(long)idx[(long)t * W] * D + d] = src[d];
+        return;
+    }
+    float x = A::load(src, d);
+    u16 r16;
+    xs[d] = x;
+    __syncthreads();
+    if (d < 32) {
+        float tmp = 0.0f;
+        for (int c = d; c < D; c += 32) tmp += xs[c] * xs[c];
+        for (int m = 16; m > 0; m >>= 1) tmp += __shfl_xor_sync(0xffffffffu, tmp, m, 32);
+        if (d == 0) s_scale = rsqrtf(tmp / (float)D + eps);
+    }
+    __syncthreads();
+    A::store(&r16, 0, s_scale * x * A::load(qn, d));
+    x = A::load(&r16, 0);
+    __syncthreads();
+    xs[d] = x;
+    __syncthreads();
+    if (d < 2 * half) {
+        const int i = d < half ? d : d - half;
+        const float c = A::load(cos, (long)t * half + i), sn = A::load(sin, (long)t * half + i);
+        u16 p1, p2;
+        if (d < half) {
+            A::store(&p1, 0, xs[d] * c);
+            A::store(&p2, 0, xs[d + half] * sn);
+            A::store(&r16, 0, A::load(&p1, 0) - A::load(&p2, 0));
+        } else {
+            A::store(&p1, 0, xs[d - half] * sn);
+            A::store(&p2, 0, xs[d] * c);
+            A::store(&r16, 0, A::load(&p1, 0) + A::load(&p2, 0));
+        }
+        x = A::load(&r16, 0);
+    }
+    A::store(qo, ((long)t * NH + j) * D + d, x);
+}
+
 // At most PD_NCL blocks per (row, KV head) for paged_decode_tc: the grid does not grow with
 // the pool (most of which is past a step's context), and a short context still spreads its
 // 16-position tiles over every block's warps.
@@ -1316,6 +1365,10 @@ __device__ void attn_prep_tq4(const u16* q, int qrow, int qhead, const u16* k, c
                                                                 int pairs) {                                  \
         paged_decode_tc_rows<A, 2>(q, k, v, slots, starts, links, part, H, KVH, D, scale, NCW, pairs,                   \
                                      blockIdx.x % PDR_NCL, (blockIdx.x / PDR_NCL) % KVH, blockIdx.x / PDR_NCL / KVH);     \
+    }                                                                                                         \
+    extern "C" __global__ void qsa_prep_##SUFFIX(const u16* qk, int row, int NH, int D, const u16* qn,         \
+        float eps, const u16* cos, const u16* sin, int half, u16* qo, u16* pool, const unsigned* idx, int W) {  \
+        qsa_prep<A>(qk, row, NH, D, qn, eps, cos, sin, half, qo, pool, idx, W);                              \
     }                                                                                                         \
     extern "C" __global__ void attn_prep_tq4_##SUFFIX(const u16* q, int qrow, int qhead, const u16* k,        \
         const u16* v, const u16* qn, const u16* kn, float eps, const u16* cos, const u16* sin, int half,      \

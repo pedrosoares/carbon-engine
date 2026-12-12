@@ -793,6 +793,13 @@ impl Indexer {
         let t = b.num_tokens;
         let (nh, d) = (self.heads, self.dim);
         let qk = self.qk.forward(x)?;
+        #[cfg(feature = "cuda")]
+        if attn_prep_enabled() && qk.device().is_cuda() && qk.dims() == [t, (nh + 1) * d] && qk.is_contiguous() {
+            let (qn, eps) = self.q_norm.parts();
+            if let Ok(q) = crate::kernels::cuda::qsa_prep(&qk, nh, d, qn, eps, &b.cos, &b.sin, pool, &b.scatter_idx) {
+                return Ok(q);
+            }
+        }
         let q = self.q_norm.forward(&qk.narrow(1, 0, nh * d)?.reshape((t, nh, d))?)?;
         let q = Rotary::apply(&q, &b.cos, &b.sin)?;
         let k = qk.narrow(1, nh * d, d)?.contiguous()?;

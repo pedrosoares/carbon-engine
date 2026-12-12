@@ -1334,6 +1334,25 @@ fn check_attn_prep(d: &Device, dtype: DType) -> candle_core::Result<()> {
             candle_core::bail!("{what}: {diff} of {n} codes differ");
         }
     }
+    // the QSA indexer's prep: queries normed and roped, raw keys into the pool
+    let (nh, id) = (4usize, 128usize);
+    let qk = r(&[t, (nh + 1) * id], 1.0)?;
+    let iqn = (r(&[id], 0.2)? + 1.0)?;
+    let iq = candle_nn::ops::rms_norm(&qk.narrow(1, 0, nh * id)?.reshape((t, nh, id))?.contiguous()?, &iqn, eps)?;
+    let iq = crate::model::layers::Rotary::apply(&iq, &cos, &sin).map_err(|e| candle_core::Error::Msg(format!("{e:#}")))?;
+    let pool = Tensor::zeros((slots, id), dtype, d)?;
+    let iq2 = kc::qsa_prep(&qk, nh, id, &iqn, eps, &cos, &sin, &pool, &idx)?;
+    let ei = rel(&iq2, &iq)?;
+    if ei > 1e-2 {
+        candle_core::bail!("indexer queries: rel err {ei:.2e}");
+    }
+    let keys = pool.to_dtype(DType::F32)?.to_vec2::<f32>()?;
+    let want = qk.narrow(1, nh * id, id)?.to_dtype(DType::F32)?.to_vec2::<f32>()?;
+    for (ti, &sl) in slot_of.iter().enumerate() {
+        if keys[sl as usize] != want[ti] {
+            candle_core::bail!("indexer keys: token {ti} not stored at slot {sl}");
+        }
+    }
     Ok(())
 }
 

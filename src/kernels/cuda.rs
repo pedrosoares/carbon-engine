@@ -1619,6 +1619,53 @@ pub fn attn_prep_tq4(
     Ok((qo, qr))
 }
 
+/// The QSA indexer after its projection in one launch (`qsa_prep`): `qk` `[T, NH * D + D]` (query
+/// heads, then the key). Returns the normed, roped queries `[T, NH, D]`; the raw keys go into
+/// `pool` `[slots, D]` at the slots of `scatter_idx` `[T, W]`.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_prep(qk: &Tensor, nh: usize, d: usize, qn: &Tensor, eps: f32, cos: &Tensor, sin: &Tensor, pool: &Tensor, scatter_idx: &Tensor) -> CResult<Tensor> {
+    let t = qk.dim(0)?;
+    let dtype = qk.dtype();
+    let half = cos.dim(1)?;
+    if !matches!(dtype, DType::BF16 | DType::F16)
+        || d % 32 != 0
+        || d > 256
+        || 2 * half > d
+        || qk.dims() != [t, (nh + 1) * d]
+        || qn.dims() != [d]
+        || cos.dims() != [t, half]
+        || sin.dims() != [t, half]
+        || pool.dim(1)? != d
+        || [qn.dtype(), cos.dtype(), sin.dtype(), pool.dtype()].iter().any(|&x| x != dtype)
+        || scatter_idx.dim(0)? != t
+    {
+        candle_core::bail!("qsa prep: unsupported shapes");
+    }
+    let candle_core::Device::Cuda(dev) = qk.device() else { candle_core::bail!("qsa prep: cuda only") };
+    let w = scatter_idx.elem_count() / t.max(1);
+    let qo = unsafe { Tensor::empty((t, nh, d), dtype, qk.device())? };
+    let f = dev.get_or_load_custom_func(&format!("qsa_prep_{}", suffix(dtype)?), "carbon_attn_tc", attn_tc_ptx()?)?;
+    let (qp, np, cp, sp, op, pp, ip) = (raw_ptr(qk)?, raw_ptr(qn)?, raw_ptr(cos)?, raw_ptr(sin)?, raw_ptr(&qo)?, raw_ptr(pool)?, raw_ptr(scatter_idx)?);
+    let (row, nh32, d32, half32, w32) = (((nh + 1) * d) as i32, nh as i32, d as i32, half as i32, w as i32);
+    let mut b = f.builder();
+    b.arg(&qp);
+    b.arg(&row);
+    b.arg(&nh32);
+    b.arg(&d32);
+    b.arg(&np);
+    b.arg(&eps);
+    b.arg(&cp);
+    b.arg(&sp);
+    b.arg(&half32);
+    b.arg(&op);
+    b.arg(&pp);
+    b.arg(&ip);
+    b.arg(&w32);
+    let cfg = LaunchConfig { grid_dim: ((t * (nh + 1)) as u32, 1, 1), block_dim: (d as u32, 1, 1), shared_mem_bytes: 0 };
+    unsafe { b.launch(cfg) }.w()?;
+    Ok(qo)
+}
+
 /// Pack new keys or values `x [T, kv_heads * D]` (TurboQuant: already rotated) into a packed
 /// pool at the slots of `scatter_idx` (`[T, W]` u32, a row's elements all its slot).
 pub fn kv_packed_write(x: &Tensor, pool: &Tensor, scatter_idx: &Tensor, kv_heads: usize, fmt: KvFormat) -> CResult<()> {
