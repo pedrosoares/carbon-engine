@@ -546,6 +546,78 @@ __device__ __forceinline__ const u8* kug_tokens(const u64* tab, int col, const u
     return W;
 }
 
+
+// moe_fused's form of the two above for up to 64 pairs (T * K <= 64): threads 0..63, the distinct
+// experts in order of first use as kug_unique gives them, the pairs of each as a 64-bit mask
+#define MF_MAXP 64
+__device__ __forceinline__ void kug_unique64(const unsigned* ids, int P, unsigned* s_e, u64* s_m, int* s_U,
+                                             int* s_lead) {
+    if (P <= 32) {
+        // one warp's match (kug_unique)
+        if (threadIdx.x >= 32) return;
+        const int lane = threadIdx.x;
+        const bool on = lane < P;
+        const unsigned key = on ? ids[lane] : 0x80000000u | lane;
+        const unsigned m = __match_any_sync(0xffffffffu, key);
+        const bool lead = on && (__ffs(m) - 1) == lane;
+        const unsigned leads = __ballot_sync(0xffffffffu, lead);
+        if (lead) {
+            const int u = __popc(leads & ((1u << lane) - 1u));
+            s_e[u] = key;
+            s_m[u] = m;
+        }
+        if (lane == 0) *s_U = __popc(leads);
+        return;
+    }
+    const int i = threadIdx.x;
+    unsigned key = 0;
+    bool lead = false;
+    if (i < P) {
+        key = ids[i];
+        lead = true;
+        for (int j = 0; j < i; ++j)
+            if (ids[j] == key) { lead = false; break; }
+        s_lead[i] = lead;
+    }
+    __syncthreads();
+    if (i < P && lead) {
+        int u = 0;
+        for (int j = 0; j < i; ++j) u += s_lead[j];
+        u64 m = 0;
+        for (int j = i; j < P; ++j)
+            if (ids[j] == key) m |= 1ull << j;
+        s_e[u] = key;
+        s_m[u] = m;
+    }
+    if (i == 0) {
+        int c = 0;
+        for (int j = 0; j < P; ++j) c += s_lead[j];
+        *s_U = c;
+    }
+}
+__device__ __forceinline__ void kug_tokens64(const unsigned* s_e, const u64* s_m, int U, int y, int T, int K,
+                                             int KT, int* src, int* dst, int* n) {
+    const int P = T * K;
+    int c = 0;
+    if (y == P) {
+        for (int t = 0; t < T; ++t) {
+            src[c] = t * KT + K;
+            dst[c++] = P + t;
+        }
+    } else if (y < U) {
+        const u64 m = s_m[y], kmask = (1ull << K) - 1ull;
+        for (int t = 0; t < T; ++t) {
+            const u64 mt = (m >> (t * K)) & kmask;
+            if (mt) {
+                const int k = __ffsll((long long)mt) - 1;
+                src[c] = t * KT + k;
+                dst[c++] = t * K + k;
+            }
+        }
+    }
+    *n = c;
+}
+
 template <int KIND>
 __device__ void kug_feature(const u8* G, const u8* Uw, long f, const uint4* sp, int stride4, int H, int n,
                             const unsigned* grid, float* so, int slot) {
@@ -729,8 +801,9 @@ DEFINE_MOE_STEP(f16, F16)
 // down ticket waits for the G gate/up tickets of its slot (all taken before it, by running blocks:
 // no deadlock); the last down ticket of a 64-column range also sums the range (moe_combine_kqg).
 // The last block to finish clears the counters for the next launch.
-// cnt: [0] ticket, [1] finished, [2, 2 + 33) gate/up blocks done per slot, [35, 35 + H / 64) down
+// cnt: [0] ticket, [1] finished, [2, 2 + 65) gate/up blocks done per slot, [67, 67 + H / 64) down
 // blocks done per column range. 256 threads; shared T * KQ_PREP_STRIDE(H) words.
+#define MF_DOWN0 (2 + MF_MAXP + 1)
 __device__ __forceinline__ unsigned mf_load_acquire(const unsigned* p) {
     unsigned v;
 #if defined(CARBON_HIP)
@@ -747,12 +820,14 @@ __device__ void moe_fused(const u64* tab, const float* prep, const unsigned* ids
                           const u8* shd, float* act, float* part, typename D::T* yout, unsigned* cnt, int T, int K,
                           int KT, int I, int H, int kind, int kind_dn, int skind, int skind_dn) {
     extern __shared__ uint4 mf_sp[];
-    __shared__ unsigned grid[512], s_e[32], s_m[32];
+    __shared__ unsigned grid[512], s_e[MF_MAXP];
+    __shared__ u64 s_m[MF_MAXP];
+    __shared__ int s_lead[MF_MAXP];
     __shared__ int s_U, s_ticket, src[8], dst[8], s_n, s_last;
     __shared__ float so[8 * 32];
     const int P = T * K, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int gub = I / 32, nhb = H / 64;
-    kug_unique(ids, P, s_e, s_m, &s_U);
+    kug_unique64(ids, P, s_e, s_m, &s_U, s_lead);
     __syncthreads();
     const int U = s_U;
     const bool has_sh = shg != 0;
@@ -770,7 +845,7 @@ __device__ void moe_fused(const u64* tab, const float* prep, const unsigned* ids
         const int y = ys < sh0 ? P : ys - sh0;
         const bool live = true;
         if (live) {
-            if (tid == 0) kug_tokens(tab, 0, shg, s_e, s_m, U, y, T, K, KT, src, dst, &s_n);
+            if (tid == 0) kug_tokens64(s_e, s_m, U, y, T, K, KT, src, dst, &s_n);
             const u8* G = y == P ? shg : (const u8*)tab[(long)s_e[y] * 6];
             const u8* Uw = y == P ? shu : (const u8*)tab[(long)s_e[y] * 6 + 2];
             const int kd = y == P ? skind : kind, stride4 = KQ_PREP_STRIDE(H) / 4;
@@ -801,7 +876,7 @@ __device__ void moe_fused(const u64* tab, const float* prep, const unsigned* ids
         const int y = ys < sh0 ? P : ys - sh0;
         const bool live = true;
         if (live) {
-            if (tid == 0) kug_tokens(tab, 4, shd, s_e, s_m, U, y, T, K, KT, src, dst, &s_n);
+            if (tid == 0) kug_tokens64(s_e, s_m, U, y, T, K, KT, src, dst, &s_n);
             const u8* W = y == P ? shd : (const u8*)tab[(long)s_e[y] * 6 + 4];
             const int kd = y == P ? skind_dn : kind_dn, stride4 = KQ_PREP_STRIDE(I) / 4;
             if (tid == 0)
@@ -852,7 +927,7 @@ __device__ void moe_fused(const u64* tab, const float* prep, const unsigned* ids
             if (tid == 0) {
                 __threadfence();
                 const unsigned want = (unsigned)(U + (has_sh ? 1 : 0));
-                s_last = atomicAdd(&cnt[35 + hb], 1u) + 1u == want;
+                s_last = atomicAdd(&cnt[MF_DOWN0 + hb], 1u) + 1u == want;
             }
             __syncthreads();
             if (s_last) {
@@ -878,7 +953,7 @@ __device__ void moe_fused(const u64* tab, const float* prep, const unsigned* ids
     if (tid == 0) {
         __threadfence();
         if (atomicAdd(&cnt[1], 1u) + 1u == gridDim.x) {
-            for (int i = 0; i < 35 + nhb; ++i) cnt[i] = 0;
+            for (int i = 0; i < MF_DOWN0 + nhb; ++i) cnt[i] = 0;
             __threadfence();
         }
     }

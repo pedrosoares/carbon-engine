@@ -1418,6 +1418,29 @@ impl Scheduler {
         let idxs: Vec<usize> = (0..self.running.len())
             .filter(|&i| !self.running[i].in_prefill())
             .collect();
+        // more rows than the decode kernels take at once (8): balanced chunks, one forward each,
+        // instead of the generic path (weights dequantized for a dense GEMM, per-token MoE)
+        let max = decode_chunk_rows();
+        if max > 0 && idxs.len() > max {
+            let per = idxs.len().div_ceil(idxs.len().div_ceil(max));
+            for chunk in idxs.chunks(per) {
+                if !self.decode_rows(chunk.to_vec()) {
+                    // a failed forward removed its requests: the other indices moved
+                    self.reap();
+                    return;
+                }
+            }
+            self.decode_done();
+            return;
+        }
+        if self.decode_rows(idxs) {
+            self.decode_done();
+        }
+    }
+
+    /// One decode forward over the running requests `idxs`; false if it failed (its requests
+    /// were removed, so indices into `running` changed).
+    fn decode_rows(&mut self, idxs: Vec<usize>) -> bool {
         let mut tokens = Vec::with_capacity(idxs.len());
         let mut meta = BatchMeta {
             is_decode: true,
@@ -1449,11 +1472,17 @@ impl Scheduler {
         self.attach_mrope(&mut meta, &idxs);
         let rows: Vec<u32> = (0..idxs.len() as u32).collect();
         let t0 = Instant::now();
-        if self.run_and_sample(meta, &tokens, &rows, &idxs, idxs.clone()) {
-            self.step_costs.record(idxs.len(), 1, t0.elapsed().as_secs_f64() * 1e3);
-            self.stats.last_decode_tokens_per_s =
-                idxs.len() as f64 / t0.elapsed().as_secs_f64().max(1e-9);
-            self.decode_rate.add(Instant::now(), idxs.len());
+        if !self.run_and_sample(meta, &tokens, &rows, &idxs, idxs.clone()) {
+            return false;
+        }
+        self.step_costs.record(idxs.len(), 1, t0.elapsed().as_secs_f64() * 1e3);
+        self.stats.last_decode_tokens_per_s = idxs.len() as f64 / t0.elapsed().as_secs_f64().max(1e-9);
+        self.decode_rate.add(Instant::now(), idxs.len());
+        true
+    }
+
+    fn decode_done(&mut self) {
+        {
             // the anchor token's state was just computed: keep a reuse point right after it,
             // so a client that re-renders the tool call only invalidates the call body
             for i in 0..self.running.len() {
@@ -1872,4 +1901,11 @@ fn mtp_chain2() -> bool {
 fn mtp_prepare_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("CARBON_MTP_PREPARE").map_or(true, |v| v != "0"))
+}
+
+/// `CARBON_DECODE_CHUNK` (default 8, 0 = off): the most rows of one decode forward; a larger
+/// decode batch runs as balanced chunks.
+fn decode_chunk_rows() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("CARBON_DECODE_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(8))
 }

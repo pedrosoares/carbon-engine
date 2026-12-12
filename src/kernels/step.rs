@@ -331,7 +331,8 @@ fn moe_fused_counters(dev: &Device) -> Result<Tensor> {
     if let Some((_, t)) = v.iter().find(|(l, _)| *l == loc) {
         return Ok(t.clone());
     }
-    let t = Tensor::zeros(35 + MOE_FUSED_RANGES, DType::U32, dev)?;
+    // moe_step.cu: MF_DOWN0 (67) counters before the column ranges
+    let t = Tensor::zeros(67 + MOE_FUSED_RANGES, DType::U32, dev)?;
     v.push((loc, t.clone()));
     Ok(t)
 }
@@ -391,7 +392,7 @@ impl<'a> MoeStep<'a> {
         let act = empty(t * kt * stride, DType::F32, dev)?;
         let y = empty((t, h), self.dtype, dev)?;
         let ids = raw_ptr(&self.route)?;
-        if t >= 2 && t <= 8 && t * kk <= 32 && h % 64 == 0 && n % 32 == 0 && h / 64 <= MOE_FUSED_RANGES && moe_fused_enabled() {
+        if t >= 2 && t <= 8 && t * kk <= 64 && h % 64 == 0 && n % 32 == 0 && h / 64 <= MOE_FUSED_RANGES && moe_fused_enabled() {
             // one launch: gate/up, down and the sum (moe_fused); same arithmetic as the three below
             let cnt = moe_fused_counters(dev)?;
             let part = empty((t * kk + t) * h, DType::F32, dev)?;
