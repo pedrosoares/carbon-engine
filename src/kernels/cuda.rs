@@ -1536,6 +1536,89 @@ impl CustomOp2 for KvPackedWrite<'_> {
     }
 }
 
+/// The attention block's work between its projections and the paged decode, for a TurboQuant
+/// pool, in one launch (`attn_prep_tq4`): `q` `[T, H * qhead]` (a head's query in its first D
+/// values), `k`, `v` `[T, KVH * D]`; q / k RMSNorm weights, rotary tables `[T, half]`, the pool
+/// rotation `[D, D]`. Keys and values go into the pools at the slots of `scatter_idx` `[T, W]`;
+/// returns the queries `[T, H, D]` and the same in the pool's space.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_prep_tq4(
+    q: &Tensor,
+    qhead: usize,
+    k: &Tensor,
+    v: &Tensor,
+    norms: Option<(&Tensor, &Tensor, f32)>,
+    cos: &Tensor,
+    sin: &Tensor,
+    rot: &Tensor,
+    kpool: &Tensor,
+    vpool: &Tensor,
+    scatter_idx: &Tensor,
+    h: usize,
+    kvh: usize,
+    d: usize,
+) -> CResult<(Tensor, Tensor)> {
+    let t = q.dim(0)?;
+    let dtype = q.dtype();
+    let half = cos.dim(1)?;
+    if !matches!(dtype, DType::BF16 | DType::F16)
+        || d % 64 != 0
+        || d > 256
+        || 2 * half > d
+        || q.dims() != [t, h * qhead]
+        || k.dims() != [t, kvh * d]
+        || v.dims() != [t, kvh * d]
+        || cos.dims() != [t, half]
+        || sin.dims() != [t, half]
+        || rot.dims() != [d, d]
+        || [k.dtype(), v.dtype(), cos.dtype(), sin.dtype(), rot.dtype()].iter().any(|&x| x != dtype)
+        || norms.is_some_and(|(a, b, _)| a.dims() != [d] || b.dims() != [d] || a.dtype() != dtype || b.dtype() != dtype)
+        || scatter_idx.dim(0)? != t
+    {
+        candle_core::bail!("attn prep: unsupported shapes");
+    }
+    let candle_core::Device::Cuda(dev) = q.device() else { candle_core::bail!("attn prep: cuda only") };
+    let w = scatter_idx.elem_count() / t.max(1);
+    let qo = unsafe { Tensor::empty((t, h, d), dtype, q.device())? };
+    let qr = unsafe { Tensor::empty((t, h, d), dtype, q.device())? };
+    let f = dev.get_or_load_custom_func(&format!("attn_prep_tq4_{}", suffix(dtype)?), "carbon_attn_tc", attn_tc_ptx()?)?;
+    // (raw_ptr refuses views that are not contiguous)
+    let ptr = raw_ptr;
+    let (qp, kp, vp) = (ptr(q)?, ptr(k)?, ptr(v)?);
+    let (qn, kn, eps) = match norms {
+        Some((a, b, e)) => (ptr(a)?, ptr(b)?, e),
+        None => (0, 0, 0.0),
+    };
+    let (cp, sp, rp) = (ptr(cos)?, ptr(sin)?, ptr(rot)?);
+    let (qop, qrp, kpp, vpp, ip) = (raw_ptr(&qo)?, raw_ptr(&qr)?, raw_ptr(kpool)?, raw_ptr(vpool)?, ptr(scatter_idx)?);
+    let (qrow, qh, half32, w32, h32, kvh32, d32) = ((h * qhead) as i32, qhead as i32, half as i32, w as i32, h as i32, kvh as i32, d as i32);
+    let mut b = f.builder();
+    b.arg(&qp);
+    b.arg(&qrow);
+    b.arg(&qh);
+    b.arg(&kp);
+    b.arg(&vp);
+    b.arg(&qn);
+    b.arg(&kn);
+    b.arg(&eps);
+    b.arg(&cp);
+    b.arg(&sp);
+    b.arg(&half32);
+    b.arg(&rp);
+    b.arg(&qop);
+    b.arg(&qrp);
+    b.arg(&kpp);
+    b.arg(&vpp);
+    b.arg(&ip);
+    b.arg(&w32);
+    b.arg(&h32);
+    b.arg(&kvh32);
+    b.arg(&d32);
+    let cfg = LaunchConfig { grid_dim: ((t * (h + 2 * kvh)) as u32, 1, 1), block_dim: (d as u32, 1, 1), shared_mem_bytes: 0 };
+    unsafe { b.launch(cfg) }.w()?;
+    Ok((qo, qr))
+}
+
 /// Pack new keys or values `x [T, kv_heads * D]` (TurboQuant: already rotated) into a packed
 /// pool at the slots of `scatter_idx` (`[T, W]` u32, a row's elements all its slot).
 pub fn kv_packed_write(x: &Tensor, pool: &Tensor, scatter_idx: &Tensor, kv_heads: usize, fmt: KvFormat) -> CResult<()> {

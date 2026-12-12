@@ -1177,6 +1177,92 @@ __device__ void kv_tq4_write(const u16* x, unsigned char* pool, const unsigned* 
     if (d == 0) *(float*)(row + D / 2) = scale * TQ4_UNBIAS;
 }
 
+// The attention block's per-vector work between the QKV projections and the paged decode, in one
+// launch, for TurboQuant pools. Block (t, j): j < H query head j, then KVH key heads, then KVH value
+// heads; D threads (D a multiple of 64, at most PD_MAXD). Queries and keys: RMSNorm (candle's
+// rms_norm: one warp's sums in its order, the weight in f32, rounded), NeoX rotary over the first
+// 2 * half dims (candle's rope_thd: each product rounded, then the difference); queries go out as
+// qo [T, H, D] and, through the pool rotation rot [D, D], qr [T, H, D]; keys and values through the
+// rotation into the pools at slot idx[t * W], as kv_tq4_write packs them.
+template <class A>
+__device__ void attn_prep_tq4(const u16* q, int qrow, int qhead, const u16* k, const u16* v, const u16* qn,
+                              const u16* kn, float eps, const u16* cos, const u16* sin, int half, const u16* rot,
+                              u16* qo, u16* qr, unsigned char* kpool, unsigned char* vpool, const unsigned* idx,
+                              int W, int H, int KVH, int D) {
+    __shared__ float xs[PD_MAXD];
+    __shared__ float red[8];
+    __shared__ float s_scale;
+    __shared__ unsigned char codes[PD_MAXD];
+    const int nv = H + 2 * KVH, t = blockIdx.x / nv, j = blockIdx.x % nv, d = threadIdx.x;
+    const int kind = j < H ? 0 : j < H + KVH ? 1 : 2;
+    const int kh = kind == 1 ? j - H : j - H - KVH;
+    const u16* src = kind == 0 ? q + (long)t * qrow + (long)j * qhead : (kind == 1 ? k : v) + ((long)t * KVH + kh) * D;
+    float x = A::load(src, d);
+    u16 r16;
+    if (kind < 2) {
+        const u16* nw = kind == 0 ? qn : kn;
+        if (nw) {
+            xs[d] = x;
+            __syncthreads();
+            if (d < 32) {
+                float tmp = 0.0f;
+                for (int c = d; c < D; c += 32) tmp += xs[c] * xs[c];
+                for (int m = 16; m > 0; m >>= 1) tmp += __shfl_xor_sync(0xffffffffu, tmp, m, 32);
+                if (d == 0) s_scale = rsqrtf(tmp / (float)D + eps);
+            }
+            __syncthreads();
+            A::store(&r16, 0, s_scale * x * A::load(nw, d));
+            x = A::load(&r16, 0);
+            __syncthreads();
+        }
+        if (half > 0) {
+            xs[d] = x;
+            __syncthreads();
+            if (d < 2 * half) {
+                const int i = d < half ? d : d - half;
+                const float c = A::load(cos, (long)t * half + i), sn = A::load(sin, (long)t * half + i);
+                u16 p1, p2;
+                if (d < half) {
+                    A::store(&p1, 0, xs[d] * c);
+                    A::store(&p2, 0, xs[d + half] * sn);
+                    A::store(&r16, 0, A::load(&p1, 0) - A::load(&p2, 0));
+                } else {
+                    A::store(&p1, 0, xs[d - half] * sn);
+                    A::store(&p2, 0, xs[d] * c);
+                    A::store(&r16, 0, A::load(&p1, 0) + A::load(&p2, 0));
+                }
+                x = A::load(&r16, 0);
+            }
+            __syncthreads();
+        }
+        if (kind == 0) A::store(qo, ((long)t * H + j) * D + d, x);
+    }
+    xs[d] = x;
+    __syncthreads();
+    float y = 0.0f;
+    for (int i = 0; i < D; ++i) y += xs[i] * A::load(rot, (long)i * D + d);
+    A::store(&r16, 0, y);
+    if (kind == 0) {
+        qr[((long)t * H + j) * D + d] = r16;
+        return;
+    }
+    // kv_tq4_write on the rotated vector
+    const float vv = A::load(&r16, 0);
+    float ss = vv * vv;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffff, ss, off);
+    if (d % 32 == 0) red[d / 32] = ss;
+    __syncthreads();
+    float tot = 0.0f;
+    for (int w = 0; w < (int)(blockDim.x / 32); ++w) tot += red[w];
+    const float scale = sqrtf(tot / (float)D);
+    codes[d] = (unsigned char)tq4_code(scale > 0.0f ? vv / scale : 0.0f);
+    __syncthreads();
+    unsigned char* row = (kind == 1 ? kpool : vpool) + ((long)idx[(long)t * W] * KVH + kh) * (D / 2 + TQ_PAD);
+    if (d < D / 2) row[d] = (unsigned char)(codes[2 * d] | (codes[2 * d + 1] << 4));
+    if (d == 0) *(float*)(row + D / 2) = scale * TQ4_UNBIAS;
+}
+
 // At most PD_NCL blocks per (row, KV head) for paged_decode_tc: the grid does not grow with
 // the pool (most of which is past a step's context), and a short context still spreads its
 // 16-position tiles over every block's warps.
@@ -1230,6 +1316,13 @@ __device__ void kv_tq4_write(const u16* x, unsigned char* pool, const unsigned* 
                                                                 int pairs) {                                  \
         paged_decode_tc_rows<A, 2>(q, k, v, slots, starts, links, part, H, KVH, D, scale, NCW, pairs,                   \
                                      blockIdx.x % PDR_NCL, (blockIdx.x / PDR_NCL) % KVH, blockIdx.x / PDR_NCL / KVH);     \
+    }                                                                                                         \
+    extern "C" __global__ void attn_prep_tq4_##SUFFIX(const u16* q, int qrow, int qhead, const u16* k,        \
+        const u16* v, const u16* qn, const u16* kn, float eps, const u16* cos, const u16* sin, int half,      \
+        const u16* rot, u16* qo, u16* qr, unsigned char* kpool, unsigned char* vpool, const unsigned* idx,     \
+        int W, int H, int KVH, int D) {                                                                       \
+        attn_prep_tq4<A>(q, qrow, qhead, k, v, qn, kn, eps, cos, sin, half, rot, qo, qr, kpool, vpool, idx, W, \
+                         H, KVH, D);                                                                          \
     }                                                                                                         \
     extern "C" __global__ void kv_tq4_write_##SUFFIX(const u16* x, unsigned char* pool, const unsigned* idx, \
                                                      int KVH, int D, int W) {                                 \

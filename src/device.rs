@@ -429,6 +429,12 @@ pub fn kernel_selftest(device: &Device, dtype: DType) -> Vec<(&'static str, Resu
                 "carbon paged decode attention (vs cpu)",
                 Box::new(move || check_paged_decode(d, dtype)),
             ));
+            if dtype != DType::F32 {
+                ops.push((
+                    "carbon attention prep, turbo4 pools (vs tensor ops)",
+                    Box::new(move || check_attn_prep(d, dtype)),
+                ));
+            }
         }
         ops
     };
@@ -1256,6 +1262,81 @@ fn check_gdn_sequence(d: &Device) -> candle_core::Result<()> {
 }
 
 /// Compare carbon's fused paged decode attention with a CPU softmax reference (GQA, ragged).
+/// attn_prep_tq4 against the tensor ops it replaces: RMSNorm, partial rotary, the pool rotation
+/// and kv_packed_write.
+#[cfg(feature = "cuda")]
+fn check_attn_prep(d: &Device, dtype: DType) -> candle_core::Result<()> {
+    use crate::kernels::cuda as kc;
+    use crate::kvcache::KvFormat;
+    let (t, h, kvh, hd, half, slots) = (3usize, 4usize, 2usize, 256usize, 32usize, 8usize);
+    let r = |shape: &[usize], s: f64| -> candle_core::Result<Tensor> { (Tensor::randn(0f32, 1.0, shape, d)? * s)?.to_dtype(dtype) };
+    let qp = r(&[t, h * 2 * hd], 1.0)?;
+    let (k, v) = (r(&[t, kvh * hd], 1.0)?, r(&[t, kvh * hd], 1.0)?);
+    let (qn, kn) = ((r(&[hd], 0.2)? + 1.0)?, (r(&[hd], 0.2)? + 1.0)?);
+    let ang = Tensor::rand(0f32, 6.0, (t, half), d)?;
+    let (cos, sin) = (ang.cos()?.to_dtype(dtype)?, ang.sin()?.to_dtype(dtype)?);
+    let rot = r(&[hd, hd], 1.0 / (hd as f64).sqrt())?;
+    let row = kvh * (hd / 2 + 4);
+    let pools = || -> candle_core::Result<(Tensor, Tensor)> { Ok((Tensor::zeros((slots, row), DType::U8, d)?, Tensor::zeros((slots, row), DType::U8, d)?)) };
+    let slot_of = [5u32, 1, 6];
+    let idx: Vec<u32> = slot_of.iter().flat_map(|&s| std::iter::repeat_n(s, kvh * hd)).collect();
+    let idx = Tensor::from_vec(idx, (t, kvh * hd), d)?;
+    let eps = 1e-6f32;
+    // the tensor ops
+    let q = qp.reshape((t, h, 2 * hd))?.narrow(2, 0, hd)?;
+    let q = candle_nn::ops::rms_norm(&q.contiguous()?, &qn, eps)?;
+    let kk = candle_nn::ops::rms_norm(&k.reshape((t, kvh, hd))?.contiguous()?, &kn, eps)?;
+    let q = crate::model::layers::Rotary::apply(&q, &cos, &sin).map_err(|e| candle_core::Error::Msg(format!("{e:#}")))?;
+    let kk = crate::model::layers::Rotary::apply(&kk, &cos, &sin).map_err(|e| candle_core::Error::Msg(format!("{e:#}")))?;
+    let qr = q.reshape((t * h, hd))?.matmul(&rot)?.reshape((t, h, hd))?;
+    let (kp, vp) = pools()?;
+    let kr = kk.reshape((t * kvh, hd))?.matmul(&rot)?.reshape((t, kvh * hd))?;
+    let vr = v.reshape((t * kvh, hd))?.matmul(&rot)?.reshape((t, kvh * hd))?;
+    kc::kv_packed_write(&kr, &kp, &idx, kvh, KvFormat::Turbo4)?;
+    kc::kv_packed_write(&vr, &vp, &idx, kvh, KvFormat::Turbo4)?;
+    // the fused launch
+    let (kp2, vp2) = pools()?;
+    let (q2, qr2) = kc::attn_prep_tq4(&qp, 2 * hd, &k, &v, Some((&qn, &kn, eps)), &cos, &sin, &rot, &kp2, &vp2, &idx, h, kvh, hd)?;
+    let f = |x: &Tensor| x.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>();
+    let rel = |a: &Tensor, b: &Tensor| -> candle_core::Result<f32> {
+        let (a, b) = (f(a)?, f(b)?);
+        let top = b.iter().fold(0f32, |m, x| m.max(x.abs())) + 1e-6;
+        Ok(a.iter().zip(&b).fold(0f32, |m, (x, y)| m.max((x - y).abs())) / top)
+    };
+    let eq = rel(&q2, &q)?;
+    if eq > 1e-2 {
+        candle_core::bail!("queries: rel err {eq:.2e}");
+    }
+    let er = rel(&qr2, &qr)?;
+    if er > 2e-2 {
+        candle_core::bail!("rotated queries: rel err {er:.2e}");
+    }
+    // packed vectors: nibble codes may differ where a rounding lands on a boundary; scales close
+    for (a, b, what) in [(&kp2, &kp, "keys"), (&vp2, &vp, "values")] {
+        let (a, b) = (a.to_vec2::<u8>()?, b.to_vec2::<u8>()?);
+        let (mut diff, mut n) = (0usize, 0usize);
+        for &sl in &slot_of {
+            let (ra, rb) = (&a[sl as usize], &b[sl as usize]);
+            for g in 0..kvh {
+                let o = g * (hd / 2 + 4);
+                for i in 0..hd / 2 {
+                    diff += usize::from(ra[o + i] & 15 != rb[o + i] & 15) + usize::from(ra[o + i] >> 4 != rb[o + i] >> 4);
+                    n += 2;
+                }
+                let sc = |r: &[u8]| f32::from_le_bytes([r[o + hd / 2], r[o + hd / 2 + 1], r[o + hd / 2 + 2], r[o + hd / 2 + 3]]);
+                let (x, y) = (sc(ra), sc(rb));
+                if !((x - y).abs() <= 1e-2 * y.abs() && y > 0.0) {
+                    candle_core::bail!("{what}: scale {x} vs {y}");
+                }
+            }
+        }
+        if diff * 50 > n {
+            candle_core::bail!("{what}: {diff} of {n} codes differ");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 fn check_paged_decode(d: &Device, dtype: DType) -> candle_core::Result<()> {
     // short ragged rows; then several chunks of the chunked kernel at Qwen3.5's head geometry

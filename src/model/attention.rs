@@ -26,6 +26,14 @@ static FUSED_DECODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 
 /// carbon's CUDA attention kernels (decode and prefill) are on unless `CARBON_FUSED_ATTN=0`
 /// or one failed once.
+/// `CARBON_ATTN_PREP` (default on): a decode step's norms, rotary, pool rotation and KV write in
+/// one launch (`attn_prep_tq4`, TurboQuant pools).
+#[cfg(feature = "cuda")]
+fn attn_prep_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CARBON_ATTN_PREP").map_or(true, |v| v != "0"))
+}
+
 pub(crate) fn fused_decode_enabled() -> bool {
     use std::sync::atomic::Ordering;
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1064,6 +1072,10 @@ impl Attention {
         let v = qkv.pop().expect("v").reshape((t, kvh * d))?;
         let mut k = qkv.pop().expect("k").reshape((t, kvh, d))?;
         let qp = qkv.pop().expect("q");
+        #[cfg(feature = "cuda")]
+        if let Some(o) = self.forward_prep_fused(x, &qp, &k.reshape((t, kvh * d))?, &v, b, kv)? {
+            return Ok(o);
+        }
         let (mut q, gate) = if self.output_gate {
             let qg = qp.reshape((t, h, 2 * d))?;
             (
@@ -1080,23 +1092,61 @@ impl Attention {
         let q = Rotary::apply(&q, &b.cos, &b.sin)?;
         let k = Rotary::apply(&k, &b.cos, &b.sin)?.reshape((t, kvh * d))?;
         kv.write(&b.scatter_idx, &k, &v, kvh)?;
+        self.finish(x, q, None, gate, b, kv)
+    }
+
+    /// The norms, rotary, pool rotation and KV write of a decode step in one launch
+    /// (TurboQuant pools): `None` when the step does not qualify.
+    #[cfg(feature = "cuda")]
+    fn forward_prep_fused(&self, x: &Tensor, qp: &Tensor, k: &Tensor, v: &Tensor, b: &DeviceBatch, kv: &LayerKv) -> Result<Option<Tensor>> {
+        let (h, kvh, d) = (self.heads, self.kv_heads, self.head_dim);
+        let (Some((rot, _)), Some(_)) = (&kv.rot, &b.paged) else { return Ok(None) };
+        if kv.fmt != crate::kvcache::KvFormat::Turbo4 || kv.simulated() || !attn_prep_enabled() || !fused_decode_enabled()
+            || !crate::kernels::cuda::paged_decode_supported(h, kvh, d) || qp.dtype() != kv.dtype
+        {
+            return Ok(None);
+        }
+        let t = b.num_tokens;
+        let norms = match (&self.q_norm, &self.k_norm) {
+            (Some(qn), Some(kn)) => {
+                let ((qw, eps), (kw, keps)) = (qn.parts(), kn.parts());
+                if eps != keps {
+                    return Ok(None);
+                }
+                Some((qw, kw, eps))
+            }
+            (None, None) => None,
+            _ => return Ok(None),
+        };
+        let qhead = if self.output_gate { 2 * d } else { d };
+        let (q, qr) = crate::kernels::cuda::attn_prep_tq4(
+            qp, qhead, k, v, norms, &b.cos, &b.sin, rot, &kv.k, &kv.v, &b.scatter_idx, h, kvh, d,
+        )?;
+        let gate = if self.output_gate { Some(qp.reshape((t, h, 2 * d))?.narrow(2, d, d)?.reshape((t, h * d))?) } else { None };
+        Ok(Some(self.finish(x, q, Some(qr), gate, b, kv)?))
+    }
+
+    /// Attention over the stored keys and values, the output gate and projection. `qr`: the
+    /// queries already in the pool's rotated space (for the fused decode).
+    fn finish(&self, x: &Tensor, q: Tensor, qr: Option<Tensor>, gate: Option<Tensor>, b: &DeviceBatch, kv: &LayerKv) -> Result<Tensor> {
+        let qr = qr.as_ref();
         let out = match (&self.indexer, &kv.idx) {
             (Some(ix), Some(pool)) => {
                 let qi = ix.queries(x, b, pool)?;
-                match self.qsa_decode_fused(ix, &qi, &q, b, kv, pool) {
+                match self.qsa_decode_fused(ix, &qi, &q, qr, b, kv, pool) {
                     Some(o) => o,
                     None => {
                         let sel = ix.select(&qi, b, pool)?;
                         if sel.iter().all(|s| matches!(s, Selection::All)) {
-                            self.attend_all(&q, b, kv)?
+                            self.attend_all(&q, qr, b, kv)?
                         } else {
-                            self.attend_selected(&q, b, kv, &sel)?
+                            self.attend_selected(&q, qr, b, kv, &sel)?
                         }
                     }
                 }
             }
             (Some(_), None) => bail!("QSA layer without an indexer key pool"),
-            _ => self.attend_all(&q, b, kv)?,
+            _ => self.attend_all(&q, qr, b, kv)?,
         };        let out = out.to_dtype(x.dtype())?;
         let out = match gate {
             Some(g) => (out * candle_nn::ops::sigmoid(&g)?)?,
@@ -1108,12 +1158,12 @@ impl Attention {
     /// QSA decode entirely on the device: selection kernel, then the paged decode kernel over
     /// the selected slots. `None` (the host path runs) when either is unavailable.
     #[cfg(feature = "cuda")]
-    fn qsa_decode_fused(&self, ix: &Indexer, qi: &Tensor, q: &Tensor, b: &DeviceBatch, kv: &LayerKv, pool: &Tensor) -> Option<Tensor> {
+    fn qsa_decode_fused(&self, ix: &Indexer, qi: &Tensor, q: &Tensor, qr: Option<&Tensor>, b: &DeviceBatch, kv: &LayerKv, pool: &Tensor) -> Option<Tensor> {
         if !fused_decode_enabled() {
             return None;
         }
         match ix.select_device(qi, b, pool)? {
-            Ok(pc) => self.decode_fused(q, &pc, kv, None),
+            Ok(pc) => self.decode_fused(q, qr, &pc, kv, None),
             Err(e) => {
                 disable_fused_decode(&e);
                 None
@@ -1122,15 +1172,16 @@ impl Attention {
     }
 
     #[cfg(not(feature = "cuda"))]
-    fn qsa_decode_fused(&self, _: &Indexer, _: &Tensor, _: &Tensor, _: &DeviceBatch, _: &LayerKv, _: &Tensor) -> Option<Tensor> {
+    fn qsa_decode_fused(&self, _: &Indexer, _: &Tensor, _: &Tensor, _: Option<&Tensor>, _: &DeviceBatch, _: &LayerKv, _: &Tensor) -> Option<Tensor> {
         None
     }
 
     /// Every query over its whole causal history.
-    fn attend_all(&self, q: &Tensor, b: &DeviceBatch, kv: &LayerKv) -> Result<Tensor> {
+    fn attend_all(&self, q: &Tensor, qr: Option<&Tensor>, b: &DeviceBatch, kv: &LayerKv) -> Result<Tensor> {
         let fused = match (&b.paged, &b.prefill) {
             (Some(pc), _) => self.decode_fused(
                 q,
+                qr,
                 pc,
                 kv,
                 b.chain.as_ref().map(|c| (&c.1, b.seqs.iter().map(|s| s.q_len).max().unwrap_or(1))),
@@ -1156,7 +1207,7 @@ impl Attention {
     }
 
     /// QSA: queries restricted to the indexer's selection.
-    fn attend_selected(&self, q: &Tensor, b: &DeviceBatch, kv: &LayerKv, sel: &[Selection]) -> Result<Tensor> {
+    fn attend_selected(&self, q: &Tensor, qr: Option<&Tensor>, b: &DeviceBatch, kv: &LayerKv, sel: &[Selection]) -> Result<Tensor> {
         let device = q.device();
         // a decode batch goes through the fused paged kernel with one slot list per query row:
         // a multi-token step (speculative verify) gives each row its own selection and causal end
@@ -1197,7 +1248,7 @@ impl Attention {
                 slots: Tensor::from_vec(slots, n, device)?,
                 starts: Tensor::from_vec(starts, rows, device)?,
             };
-            if let Some(o) = self.decode_fused(q, &pc, kv, None) {
+            if let Some(o) = self.decode_fused(q, qr, &pc, kv, None) {
                 return Ok(o);
             }
         }
@@ -1301,7 +1352,7 @@ impl Attention {
 
     /// carbon's fused paged-attention kernel; `None` when unavailable (the caller falls back).
     #[cfg(feature = "cuda")]
-    fn decode_fused(&self, q: &Tensor, pc: &PagedCtx, kv: &LayerKv, links: Option<(&Tensor, usize)>) -> Option<Tensor> {
+    fn decode_fused(&self, q: &Tensor, qr: Option<&Tensor>, pc: &PagedCtx, kv: &LayerKv, links: Option<(&Tensor, usize)>) -> Option<Tensor> {
         use crate::kernels::cuda;
         let (h, kvh, d) = (self.heads, self.kv_heads, self.head_dim);
         if !cuda::paged_decode_supported(h, kvh, d) {
@@ -1309,7 +1360,10 @@ impl Attention {
         }
         let run = || -> Result<Tensor> {
             let b = q.dim(0)?;
-            let q = kv.rotate_queries(&q.to_dtype(kv.dtype)?.reshape((b, h, d))?)?;
+            let q = match qr {
+                Some(r) => r.clone(),
+                None => kv.rotate_queries(&q.to_dtype(kv.dtype)?.reshape((b, h, d))?)?,
+            };
             let o = cuda::paged_decode(
                 &q,
                 &kv.k,
@@ -1399,7 +1453,7 @@ impl Attention {
     }
 
     #[cfg(not(feature = "cuda"))]
-    fn decode_fused(&self, _: &Tensor, _: &PagedCtx, _: &LayerKv, _: Option<(&Tensor, usize)>) -> Option<Tensor> {
+    fn decode_fused(&self, _: &Tensor, _: Option<&Tensor>, _: &PagedCtx, _: &LayerKv, _: Option<(&Tensor, usize)>) -> Option<Tensor> {
         None
     }
 
