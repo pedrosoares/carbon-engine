@@ -21,6 +21,14 @@ const MASK_VALUE: f64 = -1e30;
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 static FUSED_GDN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// `CARBON_GDN_CONV_FUSED` (default on): a multi-token decode step's conv in the input
+/// projection's epilogue.
+#[cfg(feature = "cuda")]
+fn conv_fused_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CARBON_GDN_CONV_FUSED").map_or(true, |v| v != "0"))
+}
+
 /// The fused GDN decode kernels are on unless `CARBON_FUSED_GDN=0` or they failed once.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn fused_gdn_enabled() -> bool {
@@ -257,6 +265,13 @@ impl GatedDeltaNet {
 
     /// `x: [T, hidden]` -> `[T, hidden]` (partial sum under tensor parallelism).
     pub fn forward(&self, x: &Tensor, b: &DeviceBatch, st: &LinearState) -> Result<Tensor> {
+        // multi-token decode: the conv in the input projection's epilogue
+        #[cfg(feature = "cuda")]
+        if let Some((slots, links)) = &b.chain {
+            if let Some(y) = self.decode_conv_fused(x, slots, links, st)? {
+                return Ok(self.out.forward(&y)?);
+            }
+        }
         let mut proj = QLinear::forward_many(&[&self.in_qkv, &self.in_z, &self.in_b, &self.in_a], x)?;
         let araw = proj.pop().expect("a");
         let braw = proj.pop().expect("b");
@@ -459,6 +474,60 @@ impl GatedDeltaNet {
                 None
             }
         }
+    }
+
+    /// A multi-token decode step with the conv run by the input projection's kernel
+    /// (`kquant_gemv_multi_cv`), then the step. `None` (nothing touched) when unavailable.
+    #[cfg(feature = "cuda")]
+    fn decode_conv_fused(&self, x: &Tensor, slots: &Tensor, links: &Tensor, st: &LinearState) -> Result<Option<Tensor>> {
+        use crate::kernels::cuda;
+        let (QLinear::KQuant(qkv), QLinear::KQuant(qz), QLinear::KQuant(qb), QLinear::KQuant(qa)) =
+            (&self.in_qkv, &self.in_z, &self.in_b, &self.in_a)
+        else {
+            return Ok(None);
+        };
+        let t = x.dim(0)?;
+        if !x.device().is_cuda()
+            || x.rank() != 2
+            || t > 8
+            || !conv_fused_enabled()
+            || !fused_gdn_enabled()
+            || cuda::kquant_exact()
+            || !cuda::gdn_decode_supported(self.dk, self.dv)
+            || !cuda::gdn_decode_preps(t, self.dk, self.dv)
+            || self.kernel < 1
+            || self.kernel > 5
+            || qkv.rows != self.conv_dim()
+            || slots.dim(0)? != t
+            || links.dim(0)? != t
+        {
+            return Ok(None);
+        }
+        let act = unsafe { Tensor::empty((t, self.conv_dim()), DType::F32, x.device())? };
+        let cv = cuda::KqCv {
+            pool: cuda::raw_ptr(&st.conv)?,
+            idx: cuda::raw_ptr(slots)?,
+            fresh: cuda::raw_ptr(links)?,
+            taps: cuda::raw_ptr(&self.taps_stacked)?,
+            act: cuda::raw_ptr(&act)?,
+            km1: (self.kernel - 1) as i32,
+        };
+        if self.taps_stacked.dtype() != x.dtype() || st.conv.dtype() != x.dtype() {
+            return Ok(None);
+        }
+        let prep_x = cuda::kquant_prep(x)?;
+        let Some(mut proj) = cuda::kquant_gemv_multi_cv(&prep_x, &[qkv, qz, qb, qa], x.dtype(), cv)? else {
+            return Ok(None);
+        };
+        let araw = proj.pop().expect("a");
+        let braw = proj.pop().expect("b");
+        let z = proj.pop().expect("z");
+        let layer = self.cuda_layer(st);
+        // SAFETY: the step's epilogue writes every element
+        let prep = unsafe { Tensor::empty((t, cuda::kq_prep_stride(self.hv * self.dv)), DType::F32, x.device())? };
+        let y = cuda::gdn_decode_act(&layer, &act, &z, &braw, &araw, slots, links, Some(&prep))?;
+        crate::kernels::step::set_prepared(&y, prep);
+        Ok(Some(y))
     }
 
     /// The whole-sequence recurrence in carbon's CUDA kernel (one warp per state column).

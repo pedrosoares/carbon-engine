@@ -31,6 +31,7 @@ const ALLOWED: &[&str] = &[
     "moe_down_kqe",
     "moe_combine_kqg",
     "kq_gemm_tc_multi",
+    "kq_gemm_tc_multi_cv",
     "kq_gemm_tc",
     "kq_gemv_i8",
     "kq_gemv_i8_multi",
@@ -38,6 +39,7 @@ const ALLOWED: &[&str] = &[
     "kq_prep",
     "gdn_conv",
     "gdn_step_cs",
+    "gdn_step_cl",
 ];
 
 /// Whether PDL is used: every device is sm_90+ and `CARBON_PDL` is not 0.

@@ -27,7 +27,17 @@ typedef unsigned char u8;
         asm volatile("griddepcontrol.wait;" ::: "memory");              \
         asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); \
     } while (0)
+// PDL_ENTRY in two halves, for a kernel that reads state no kernel of this step writes before
+// its wait (PDL_TRIGGER at the top, PDL_WAIT before the first read of a previous kernel's output)
+#define PDL_TRIGGER() asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
+#define PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
 #else
+#define PDL_TRIGGER() \
+    do {              \
+    } while (0)
+#define PDL_WAIT() \
+    do {           \
+    } while (0)
 #define PDL_ENTRY() \
     do {            \
     } while (0)
@@ -1023,3 +1033,12 @@ extern "C" __global__ void logit_pick_merge(const float* part, float* out, int R
 DEFINE_KERNELS(f32, F32)
 DEFINE_KERNELS(bf16, BF16)
 DEFINE_KERNELS(f16, F16)
+
+// Token ids from logit_pick rows (picks [R, 2], column 0 the index bits): map[index] when a draft
+// vocabulary maps them (map non-null), else the index.
+extern "C" __global__ void pick_ids(const float* picks, const unsigned* map, unsigned* out, int R) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= R) return;
+    const unsigned i = __float_as_uint(picks[2 * r]);
+    out[r] = map ? map[i] : i;
+}

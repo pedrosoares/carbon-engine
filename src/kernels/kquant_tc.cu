@@ -71,6 +71,111 @@ __device__ __forceinline__ void kq_mma16(int* c, const unsigned* a, unsigned b) 
 __device__ __forceinline__ long kq_minl(long a, long b) { return a < b ? a : b; }
 __device__ __forceinline__ int kq_mini(int a, int b) { return a < b ? a : b; }
 
+// The GDN causal conv + SiLU in the epilogue of the qkv projection (kq_gemm_tc_multi_cv): a
+// channel's outputs for every token of the step sit in one warp, so the conv (gdn_conv in gdn.cu,
+// the same arithmetic in the same order) needs no launch of its own. pool [slots, KM1, C] and taps
+// [KM1 + 1, C] of the activation dtype, act [t, C] f32; fresh / idx as gdn_conv's (bit 1: the row
+// continues the chain of the row before, bit 0: the chain starts from zero, len in bits 8+).
+struct KqCv {
+    const void* pool;
+    const unsigned* idx;
+    const unsigned* fresh;
+    const void* taps;
+    float* act;
+    int km1;
+};
+#define KQ_CV_MAXK 4
+
+// What the epilogue reads besides the products, loaded before the GEMM (weights and state no
+// kernel of the step writes): the channel's taps and the first chain's state.
+struct KqCvPre {
+    float tp[KQ_CV_MAXK + 1];
+    float p[KQ_CV_MAXK];
+    unsigned link[8], slot[8];
+};
+
+template <class D>
+__device__ __forceinline__ void kq_cv_pre(const KqCv& cv, KqCvPre& pre, long r0, int n, int t, int g, int tg) {
+    typedef typename D::T T;
+    const long c = r0 + g + 8 * (tg & 1);
+    const int KM1 = cv.km1;
+    const long C = n;
+    const bool live = tg < 2 && c < n;
+    const T* taps = (const T*)cv.taps;
+#pragma unroll
+    for (int j = 0; j <= KQ_CV_MAXK; ++j) pre.tp[j] = (live && j <= KM1) ? D::load(taps, (long)j * C + c) : 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        pre.link[j] = j < t ? cv.fresh[j] : 2u;
+        pre.slot[j] = j < t ? cv.idx[j] : 0u;
+    }
+    const bool zero = (pre.link[0] & 1u) != 0;
+    const T* src = (const T*)cv.pool + (long)pre.slot[0] * KM1 * C;
+#pragma unroll
+    for (int m = 0; m < KQ_CV_MAXK; ++m) pre.p[m] = (live && m < KM1 && !zero) ? D::load(src, (long)m * C + c) : 0.0f;
+}
+
+template <class D>
+__device__ __forceinline__ void kq_cv_epilogue(const KqCv& cv, const KqCvPre& pre, const float* acc, long r0, int n,
+                                               int t, int g, int tg) {
+    typedef typename D::T T;
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        T r;
+        D::store(&r, 0, acc[i]);
+        v[i] = D::load(&r, 0);
+    }
+    // lane (g, 0) takes channel r0 + g, lane (g, 1) channel r0 + g + 8: token j of either from
+    // lane 4 g + j / 2
+    float xs[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int sl = 4 * g + (j >> 1);
+        const float a0 = __shfl_sync(0xffffffffu, v[0], sl), a1 = __shfl_sync(0xffffffffu, v[1], sl);
+        const float a2 = __shfl_sync(0xffffffffu, v[2], sl), a3 = __shfl_sync(0xffffffffu, v[3], sl);
+        xs[j] = (tg & 1) ? ((j & 1) ? a3 : a2) : ((j & 1) ? a1 : a0);
+    }
+    const long c = r0 + g + 8 * (tg & 1);
+    if (tg >= 2 || c >= n) return;
+    const int KM1 = cv.km1;
+    const long C = n;
+    T* pool = (T*)cv.pool;
+    float tp[KQ_CV_MAXK + 1];
+#pragma unroll
+    for (int j = 0; j <= KQ_CV_MAXK; ++j) tp[j] = pre.tp[j];
+    // the window: the chain's state then its tokens so far, the last KM1 entries
+    float p[KQ_CV_MAXK];
+#pragma unroll
+    for (int j = 0; j < KQ_CV_MAXK; ++j) p[j] = pre.p[j];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        if (j >= t) break;
+        const unsigned link = pre.link[j];
+        if (j > 0 && !(link & 2u)) {
+            // a chain starts: its state
+            const bool zero = (link & 1u) != 0;
+            const T* src = pool + (long)pre.slot[j] * KM1 * C;
+#pragma unroll
+            for (int m = 0; m < KQ_CV_MAXK; ++m) p[m] = (m < KM1 && !zero) ? D::load(src, (long)m * C + c) : 0.0f;
+        }
+        const float x = xs[j];
+        float a = tp[KM1] * x;
+#pragma unroll
+        for (int m = 0; m < KQ_CV_MAXK; ++m)
+            if (m < KM1) a += tp[m] * p[m];
+#pragma unroll
+        for (int m = 0; m + 1 < KQ_CV_MAXK; ++m)
+            if (m + 1 < KM1) p[m] = p[m + 1];
+        if (KM1 > 0) p[KM1 - 1] = x;
+        T* dst = pool + (long)pre.slot[j] * KM1 * C;
+#pragma unroll
+        for (int m = 0; m < KQ_CV_MAXK; ++m)
+            if (m < KM1) D::store(dst, (long)m * C + c, p[m]);
+        cv.act[(long)j * C + c] = a * (1.0f / (1.0f + expf(-a)));
+    }
+}
+
 // split = 1: each warp of a block takes its own 16 rows and all the columns.
 // split = KQ_TC_WARPS: the block's warps share 16 rows and take a quarter of the columns each
 // (wide weights with few rows: a warp walks its columns serially), then add up their sums.
@@ -78,7 +183,8 @@ __device__ __forceinline__ int kq_mini(int a, int b) { return a < b ? a : b; }
 template <class D>
 __device__ __forceinline__ void kq_gemm_tc_tile(const u8* data, const float* prep, typename D::T* y, int n, int k,
                                                 int t, int kind, int split, long tile,
-                                                unsigned (*stage)[16][KQ_STAGE_WORDS], float (*red)[32][4]) {
+                                                unsigned (*stage)[16][KQ_STAGE_WORDS], float (*red)[32][4],
+                                                const KqCv* cv = nullptr) {
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const long r0 = tile * 16;
     if (r0 >= n) return;
@@ -86,6 +192,8 @@ __device__ __forceinline__ void kq_gemm_tc_tile(const u8* data, const float* pre
         const long rb = (long)(k / 256) * KQ_BLOCK(kind);
         pdl_prefetch(data + r0 * rb, kq_minl(16, n - r0) * rb);
     }
+    KqCvPre cvp;
+    if (cv && (split == 1 || warp == 0)) kq_cv_pre<D>(*cv, cvp, r0, n, t, lane >> 2, lane & 3);
     PDL_ENTRY();
     // this warp's super-blocks
     const int nblk = k / 256;
@@ -251,6 +359,10 @@ __device__ __forceinline__ void kq_gemm_tc_tile(const u8* data, const float* pre
             acc[3] += red[w][lane][3];
         }
     }
+    if (cv) {
+        kq_cv_epilogue<D>(*cv, cvp, acc, r0, n, t, g, tg);
+        return;
+    }
     const int t0 = 2 * tg;
     if (r0 + g < n) {
         if (t0 < t) D::store(y, (long)t0 * n + r0 + g, acc[0]);
@@ -278,7 +390,7 @@ __device__ void kq_gemm_tc(const u8* data, const float* prep, typename D::T* y, 
 template <class D>
 __device__ void kq_gemm_tc_multi(const u8* d0, const u8* d1, const u8* d2, const u8* d3, const float* prep,
                                  typename D::T* y, int n0, int n1, int n2, int n3, int kinds, int k, int t,
-                                 int split) {
+                                 int split, const KqCv* cv = nullptr) {
     __shared__ unsigned stage[KQ_TC_WARPS][16][KQ_STAGE_WORDS];
     __shared__ float red[KQ_TC_WARPS][32][4];
     long tile = split > 1 ? (long)blockIdx.x : (long)blockIdx.x * KQ_TC_WARPS + threadIdx.x / 32;
@@ -289,7 +401,8 @@ __device__ void kq_gemm_tc_multi(const u8* d0, const u8* d1, const u8* d2, const
     for (int s = 0; s < 4; ++s) {
         long tiles = (n[s] + 15) / 16;
         if (tile < tiles) {
-            kq_gemm_tc_tile<D>(data[s], prep, y + before * t, n[s], k, t, (kinds >> (4 * s)) & 15, split, tile, stage, red);
+            kq_gemm_tc_tile<D>(data[s], prep, y + before * t, n[s], k, t, (kinds >> (4 * s)) & 15, split, tile, stage, red,
+                               s == 0 ? cv : nullptr);
             return;
         }
         tile -= tiles;
@@ -304,6 +417,21 @@ __device__ void kq_gemm_tc_multi(const u8* d0, const u8* d1, const u8* d2, const
                                                          int split) {                                         \
         kq_gemm_tc_multi<D>(d0, d1, d2, d3, p, y, n0, n1, n2, n3, kinds, k, t, split);                        \
     }
+
+// kq_gemm_tc_multi with the GDN conv in the first weight's epilogue (KqCv); that weight's rows of
+// y are not written
+#define DEFINE_KQ_TC_MULTI_CV(SUFFIX, D)                                                                     \
+    extern "C" __global__ void kq_gemm_tc_multi_cv_##SUFFIX(                                                  \
+        const u8* d0, const u8* d1, const u8* d2, const u8* d3, const float* p, D::T* y, int n0, int n1,     \
+        int n2, int n3, int kinds, int k, int t, int split, const void* pool, const unsigned* idx,           \
+        const unsigned* fresh, const void* taps, float* act, int km1) {                                       \
+        const KqCv cv = {pool, idx, fresh, taps, act, km1};                                                   \
+        kq_gemm_tc_multi<D>(d0, d1, d2, d3, p, y, n0, n1, n2, n3, kinds, k, t, split, &cv);                   \
+    }
+
+DEFINE_KQ_TC_MULTI_CV(f32, F32)
+DEFINE_KQ_TC_MULTI_CV(bf16, BF16)
+DEFINE_KQ_TC_MULTI_CV(f16, F16)
 
 DEFINE_KQ_TC_MULTI(f32, F32)
 DEFINE_KQ_TC_MULTI(bf16, BF16)

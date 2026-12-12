@@ -687,9 +687,30 @@ impl Engine {
         chained: bool,
         scored: bool,
     ) -> Result<(Vec<u32>, Vec<f32>, Tensor)> {
+        self.mtp_draft_scored_then(meta, hidden, next, rows, chained, scored, None)
+    }
+
+    /// [`Engine::mtp_draft_scored`]; `then`: the draft step likely to follow (one token per
+    /// sequence, drafted from every row), whose tables are uploaded while this one runs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mtp_draft_scored_then(
+        &self,
+        meta: &BatchMeta,
+        hidden: &Tensor,
+        next: &[u32],
+        rows: &[u32],
+        chained: bool,
+        scored: bool,
+        then: Option<&BatchMeta>,
+    ) -> Result<(Vec<u32>, Vec<f32>, Tensor)> {
         let m = self.mtp.as_ref().context("no MTP head")?;
         let t0 = std::time::Instant::now();
-        let emb = self.head.embed_single(next)?;
+        // queued on the device already (chain_inputs): the replay does not read it
+        #[cfg(feature = "cuda")]
+        let ready = self.cuda_graphs && chained && m.flash().is_some_and(|f| meta.seqs.iter().all(|s| s.q_len == 1) && f.inputs_ready(rows.len()));
+        #[cfg(not(feature = "cuda"))]
+        let ready = false;
+        let emb = if ready { hidden.clone() } else { self.head.embed_single(next)? };
         crate::hostprof::add("d.embed", t0);
         #[cfg(feature = "cuda")]
         if let (true, Some(f)) = (self.cuda_graphs, m.flash()) {
@@ -701,6 +722,23 @@ impl Engine {
             let dg = f.draft_graphed(meta, hidden, &emb, rows, &post)?;
             crate::hostprof::add("d.graphed", t0);
             if let Some((picks, multi)) = dg {
+                if let Some(nm) = then {
+                    f.prepare_graphed(nm, nm.seqs.len())?;
+                    // the next step's inputs from this one's outputs, on the device
+                    if nm.seqs.len() == rows.len() && mtp_chain_inputs() {
+                        let t0 = std::time::Instant::now();
+                        match self.head.embed_picks(&picks) {
+                            Ok(emb) => {
+                                f.chain_inputs(rows.len(), &multi, &emb)?;
+                            }
+                            Err(e) => {
+                                tracing::warn!("MTP draft inputs stay on the host: {e:#}");
+                                MTP_CHAIN_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                        crate::hostprof::add("d.chain", t0);
+                    }
+                }
                 let vocab = self.head.draft_ids();
                 let t0 = std::time::Instant::now();
                 let pv = picks.to_vec2::<f32>()?;
@@ -748,6 +786,14 @@ impl Engine {
     }
 
     /// Drafts per verify step (`--mtp-drafts`).
+    /// Forget draft-step inputs queued ahead (the drafting is over).
+    pub fn mtp_unchain(&self) {
+        #[cfg(feature = "cuda")]
+        if let Some(f) = self.mtp.as_ref().and_then(|m| m.flash()) {
+            f.unchain();
+        }
+    }
+
     pub fn mtp_drafts(&self) -> usize {
         self.mtp_max_drafts
     }
@@ -791,3 +837,16 @@ impl Engine {
         self.stages.iter().flat_map(|s| s.stats()).collect()
     }
 }
+
+/// `CARBON_MTP_CHAIN_INPUTS` (default on): a draft step's inputs queued on the device behind the
+/// step before (with `CARBON_MTP_PREPARE`).
+#[cfg(feature = "cuda")]
+fn mtp_chain_inputs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CARBON_MTP_CHAIN_INPUTS").map_or(true, |v| v != "0"))
+        && !MTP_CHAIN_OFF.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Set when [`mtp_chain_inputs`] failed once.
+#[cfg(feature = "cuda")]
+static MTP_CHAIN_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

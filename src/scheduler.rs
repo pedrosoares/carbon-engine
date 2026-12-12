@@ -980,7 +980,7 @@ impl Scheduler {
             .map(|&i| {
                 let r = &self.running[i];
                 // chains of more than two drafts were already cut by confidence when drafted
-                let want = if ngram.is_some() || self.engine.mtp_drafts() > 2 {
+                let want = if ngram.is_some() || self.engine.mtp_drafts() > 2 || mtp_chain2() {
                     usize::MAX
                 } else if r.wants_two_drafts() {
                     2
@@ -1246,9 +1246,23 @@ impl Scheduler {
     /// slots freed again here, since the head rewrites its KV for the tokens that get verified.
     fn mtp_redraft(&mut self, meta: &BatchMeta, hidden: &Tensor, next: &[u32], rows: &[u32], idxs: &[usize]) -> Result<()> {
         let max = self.engine.mtp_drafts();
-        let chain = max > 2;
+        let chain = max > 2 || mtp_chain2();
         let p_min = self.engine.mtp_min_prob();
-        let (first, mut probs, mut multi) = self.engine.mtp_draft_scored(meta, hidden, next, rows, false, chain)?;
+        let max_steps = self.engine.mtp_drafts().min((8 / idxs.len().max(1)).saturating_sub(1));
+        // the next step's batch, built (and its tables uploaded) while this one runs
+        let mut ahead: Option<(BatchMeta, Vec<Vec<u32>>, Vec<u32>)> = if chain
+            && max_steps >= 2
+            && self.engine.mtp_speculates()
+            && !idxs.is_empty()
+            && self.engine.mtp_oracle.is_none()
+            && mtp_prepare_enabled()
+        {
+            self.mtp_step_meta(1, idxs)
+        } else {
+            None
+        };
+        let (first, mut probs, mut multi) =
+            self.engine.mtp_draft_scored_then(meta, hidden, next, rows, false, chain, ahead.as_ref().map(|a| &a.0))?;
         for (q, &i) in idxs.iter().enumerate() {
             let r = &mut self.running[i];
             r.mtp_drafts = vec![match &self.engine.mtp_oracle {
@@ -1263,6 +1277,8 @@ impl Scheduler {
         let max = max.min((8 / idxs.len()).saturating_sub(1));
         let mut temp: Vec<Vec<u32>> = vec![vec![]; idxs.len()];
         let mut result = Ok(());
+        // each sequence's drafts' probabilities, for the cut below
+        let mut hist: Vec<Vec<f32>> = idxs.iter().enumerate().map(|(q, _)| probs.get(q).copied().into_iter().collect()).collect();
         for step in 1..max {
             let go = if chain {
                 self.engine.mtp_oracle.is_some() || probs.iter().all(|&p| p >= p_min)
@@ -1273,45 +1289,24 @@ impl Scheduler {
                 break;
             }
             // this step's input token (the last draft) sits at position pos + step - 1
-            let need = idxs
-                .iter()
-                .filter(|&&i| step > 1 || self.running[i].mtp_next_slot.is_none())
-                .count();
-            let Some(mut extra) = self.alloc_slots(need) else {
-                break;
+            let (mut meta2, temp_add) = match ahead.take() {
+                Some((m, add, _)) => (m, add),
+                None => match self.mtp_step_meta_alloc(step, idxs, &temp) {
+                    Some((m, add, _)) => (m, add),
+                    None => break,
+                },
             };
-            let mut meta2 = BatchMeta {
-                is_decode: true,
-                ..Default::default()
-            };
-            let mut toks2 = Vec::with_capacity(idxs.len());
-            for (q, &i) in idxs.iter().enumerate() {
-                let r = &mut self.running[i];
-                let first_slot = *r.mtp_next_slot.get_or_insert_with(|| extra.pop().unwrap());
-                if step > 1 {
-                    temp[q].push(extra.pop().unwrap());
-                }
-                let pos = r.slots.len() + step - 1;
-                let mut slots = r.slots.clone();
-                slots.push(first_slot);
-                slots.extend(&temp[q]);
-                meta2.positions.push(pos as u32);
-                meta2.out_loc.push(*slots.last().unwrap());
-                meta2.seqs.push(SeqMeta {
-                    seq_id: r.id,
-                    q_len: 1,
-                    kv_len: pos + 1,
-                    state_slot: r.state_slot,
-                    slots: Arc::new(slots),
-                    prev_tokens: vec![],
-                    token_state_slots: vec![],
-                });
-                toks2.push(*r.mtp_drafts.last().unwrap());
+            for (q, add) in temp_add.into_iter().enumerate() {
+                temp[q].extend(add);
             }
+            let toks2: Vec<u32> = idxs.iter().map(|&i| *self.running[i].mtp_drafts.last().unwrap()).collect();
             meta2.tokens = toks2.clone();
-            self.attach_mrope(&mut meta2, idxs);
+            if step + 1 < max && mtp_prepare_enabled() && self.engine.mtp_oracle.is_none() {
+                ahead = self.mtp_step_meta_alloc(step + 1, idxs, &temp);
+            }
             let rows2: Vec<u32> = (0..idxs.len() as u32).collect();
-            let (ids, p, m) = match self.engine.mtp_draft_scored(&meta2, &multi, &toks2, &rows2, true, chain) {
+            let then = ahead.as_ref().map(|a| &a.0);
+            let (ids, p, m) = match self.engine.mtp_draft_scored_then(&meta2, &multi, &toks2, &rows2, true, chain, then) {
                 Ok(x) => x,
                 Err(e) => {
                     result = Err(e);
@@ -1319,6 +1314,11 @@ impl Scheduler {
                 }
             };
             (probs, multi) = (p, m);
+            for (q, h) in hist.iter_mut().enumerate() {
+                if let Some(&x) = probs.get(q) {
+                    h.push(x);
+                }
+            }
             for (q, &i) in idxs.iter().enumerate() {
                 let r = &mut self.running[i];
                 let d = match &self.engine.mtp_oracle {
@@ -1335,7 +1335,83 @@ impl Scheduler {
         for t in &temp {
             self.alloc.free(t);
         }
+        self.engine.mtp_unchain();
+        // a step built ahead that did not run
+        if let Some((_, add, _)) = ahead {
+            for t in &add {
+                self.alloc.free(t);
+            }
+        }
+        // only drafts whose own probability, and every earlier one's, reach the cut go to the
+        // verify step: a doubtful draft costs a verify row and is likely rejected
+        let keep = mtp_keep_prob();
+        if chain && keep > 0.0 && self.engine.mtp_oracle.is_none() {
+            for (q, &i) in idxs.iter().enumerate() {
+                let r = &mut self.running[i];
+                if hist[q].len() == r.mtp_drafts.len() {
+                    let n = if mtp_keep_prod() {
+                        // the chance that every draft so far is accepted
+                        let mut c = 1.0f32;
+                        hist[q].iter().position(|&p| {
+                            c *= p;
+                            c < keep
+                        })
+                    } else {
+                        hist[q].iter().position(|&p| p < keep)
+                    }
+                    .unwrap_or(r.mtp_drafts.len());
+                    r.mtp_drafts.truncate(n);
+                }
+            }
+        }
         result
+    }
+
+    /// The batch of draft step `step` (>= 1) of the sequences `idxs` (one token each, at
+    /// position pos + step - 1), allocating its KV slots: `(meta, the step's new temporary slots
+    /// per sequence, unused)`. `temp`: the temporary slots of the steps before.
+    fn mtp_step_meta_alloc(&mut self, step: usize, idxs: &[usize], temp: &[Vec<u32>]) -> Option<(BatchMeta, Vec<Vec<u32>>, Vec<u32>)> {
+        let need = idxs
+            .iter()
+            .filter(|&&i| step > 1 || self.running[i].mtp_next_slot.is_none())
+            .count();
+        let mut extra = self.alloc_slots(need)?;
+        let mut meta2 = BatchMeta {
+            is_decode: true,
+            ..Default::default()
+        };
+        let mut add: Vec<Vec<u32>> = vec![vec![]; idxs.len()];
+        for (q, &i) in idxs.iter().enumerate() {
+            let r = &mut self.running[i];
+            let first_slot = *r.mtp_next_slot.get_or_insert_with(|| extra.pop().unwrap());
+            if step > 1 {
+                add[q].push(extra.pop().unwrap());
+            }
+            let pos = r.slots.len() + step - 1;
+            let mut slots = r.slots.clone();
+            slots.push(first_slot);
+            slots.extend(&temp[q]);
+            slots.extend(&add[q]);
+            meta2.positions.push(pos as u32);
+            meta2.out_loc.push(*slots.last().unwrap());
+            meta2.seqs.push(SeqMeta {
+                seq_id: r.id,
+                q_len: 1,
+                kv_len: pos + 1,
+                state_slot: r.state_slot,
+                slots: Arc::new(slots),
+                prev_tokens: vec![],
+                token_state_slots: vec![],
+            });
+        }
+        self.attach_mrope(&mut meta2, idxs);
+        Some((meta2, add, vec![]))
+    }
+
+    /// [`Self::mtp_step_meta_alloc`] for the first draft step after the verify (no temporaries yet).
+    fn mtp_step_meta(&mut self, step: usize, idxs: &[usize]) -> Option<(BatchMeta, Vec<Vec<u32>>, Vec<u32>)> {
+        let temp = vec![vec![]; idxs.len()];
+        self.mtp_step_meta_alloc(step, idxs, &temp)
     }
 
     fn decode_step(&mut self) {
@@ -1771,4 +1847,29 @@ impl Scheduler {
         });
         debug_assert!(self.radix.check().is_ok(), "{:?}", self.radix.check());
     }
+}
+
+/// `CARBON_MTP_KEEP_PROB`: MTP drafts below this probability (or after one that is) are not verified.
+fn mtp_keep_prob() -> f32 {
+    static P: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var("CARBON_MTP_KEEP_PROB").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0))
+}
+
+/// `CARBON_MTP_KEEP_PROD=1`: the cut applies to the product of the drafts' probabilities.
+fn mtp_keep_prod() -> bool {
+    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var("CARBON_MTP_KEEP_PROD").is_ok_and(|v| v == "1"))
+}
+
+/// `CARBON_MTP_CHAIN2=1`: two drafts also go by the drafts' probabilities (`--mtp-min-prob`).
+fn mtp_chain2() -> bool {
+    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var("CARBON_MTP_CHAIN2").is_ok_and(|v| v == "1"))
+}
+
+/// `CARBON_MTP_PREPARE` (default on): a draft step's batch tables uploaded while the step before
+/// runs.
+fn mtp_prepare_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CARBON_MTP_PREPARE").map_or(true, |v| v != "0"))
 }

@@ -243,16 +243,43 @@ impl FlashMtp {
         let kvg = self.kv.read();
         let kv = kvg.as_ref().context("MTP KV pool not allocated")?;
         let key = (meta.seqs.len(), q, rows.len());
+        if let Some(e) = g.entries.get_mut(&key).filter(|e| e.inputs_ready) {
+            // the inputs are in place (chain_inputs): the tables too, or upload them
+            let t0 = std::time::Instant::now();
+            let ready = e.prepared.take().is_some_and(|sig| sig == batch_sig(meta));
+            if !ready {
+                let h = DeviceBatch::build_host(meta, &self.rotary, self.kv_width, &self.device)?;
+                if !packed_batches() || !e.batch.graph_fits(&h) || e.batch.upload_packed(&h).is_err() {
+                    e.inputs_ready = false;
+                    anyhow::bail!("a draft step with chained inputs does not fit its graph");
+                }
+            }
+            e.inputs_ready = false;
+            crate::hostprof::add("d.build", t0);
+            let t0 = std::time::Instant::now();
+            e.graph.launch()?;
+            crate::hostprof::add("d.launch", t0);
+            let t0 = std::time::Instant::now();
+            let r = (e.picks.copy()?, e.multi.copy()?);
+            crate::hostprof::add("d.out", t0);
+            return Ok(Some(r));
+        }
         let rows_t = Tensor::from_slice(rows, rows.len(), &self.device)?;
         let hidden = hidden.to_device(&self.device)?.to_dtype(self.dtype)?.contiguous()?;
         let emb = next_emb.to_device(&self.device)?.to_dtype(self.dtype)?.contiguous()?;
-        if let Some(e) = g.entries.get(&key) {
-            // replay: the tables in one packed upload (the device batch only if that fails)
+        if let Some(e) = g.entries.get_mut(&key) {
+            // replay: the tables in one packed upload (the device batch only if that fails), or
+            // already there (`prepare_graphed` while the step before ran)
             let t0 = std::time::Instant::now();
-            let packed = packed_batches()
-                && DeviceBatch::build_host(meta, &self.rotary, self.kv_width, &self.device)
-                    .and_then(|h| if e.batch.graph_fits(&h) { e.batch.upload_packed(&h).map(|_| true) } else { Ok(false) })
-                    .unwrap_or(false);
+            let ready = e.prepared.take().is_some_and(|sig| sig == batch_sig(meta));
+            if ready {
+                crate::hostprof::add("d.ready", t0);
+            }
+            let packed = ready
+                || packed_batches()
+                    && DeviceBatch::build_host(meta, &self.rotary, self.kv_width, &self.device)
+                        .and_then(|h| if e.batch.graph_fits(&h) { e.batch.upload_packed(&h).map(|_| true) } else { Ok(false) })
+                        .unwrap_or(false);
             crate::hostprof::add("d.build", t0);
             let t0 = std::time::Instant::now();
             if !packed {
@@ -316,7 +343,7 @@ impl FlashMtp {
             if want.iter().zip(&got).any(|(a, b)| a[0].to_bits() != b[0].to_bits()) {
                 anyhow::bail!("the captured MTP step picks other drafts than the eager one");
             }
-            Ok(graphs::Entry { graph, h_in, e_in, r_in, batch, picks: picks_out, multi: multi_out })
+            Ok(graphs::Entry { graph, h_in, e_in, r_in, batch, picks: picks_out, multi: multi_out, prepared: None, inputs_ready: false })
         })();
         match captured {
             Ok(e) => {
@@ -330,6 +357,67 @@ impl FlashMtp {
             }
         }
         Ok(Some((picks, multi)))
+    }
+
+    /// Upload the tables of the draft step `meta` (one token per sequence, drafted from `rows`
+    /// rows) into its captured graph's batch ahead of time: queued behind the step running now,
+    /// so the host builds them while the GPU works. The step's replay checks `meta` is the one
+    /// prepared.
+    #[cfg(feature = "cuda")]
+    pub fn prepare_graphed(&self, meta: &BatchMeta, rows: usize) -> Result<()> {
+        if !packed_batches() || !graphs::enabled() || meta.seqs.iter().any(|s| s.q_len != 1) || !meta.mrope_layout.is_empty() {
+            return Ok(());
+        }
+        let mut g = self.graphs.lock();
+        let key = (meta.seqs.len(), 1, rows);
+        let Some(e) = g.entries.get_mut(&key) else {
+            return Ok(());
+        };
+        e.prepared = None;
+        let t0 = std::time::Instant::now();
+        let h = DeviceBatch::build_host(meta, &self.rotary, self.kv_width, &self.device)?;
+        if e.batch.graph_fits(&h) && e.batch.upload_packed(&h).is_ok() {
+            e.prepared = Some(batch_sig(meta));
+        }
+        crate::hostprof::add("d.prepare", t0);
+        Ok(())
+    }
+
+    /// Queue the inputs of the draft step after the one just launched (its streams `multi`, the
+    /// embeddings of its picks `emb`, made on the device) into that step's captured graph: the
+    /// replay then only launches. `rows` sequences, one token each.
+    #[cfg(feature = "cuda")]
+    pub fn chain_inputs(&self, rows: usize, multi: &Tensor, emb: &Tensor) -> Result<bool> {
+        let mut g = self.graphs.lock();
+        let key = (rows, 1, rows);
+        let Some(e) = g.entries.get_mut(&key) else {
+            return Ok(false);
+        };
+        e.inputs_ready = false;
+        if e.h_in.dims() != multi.dims() || e.e_in.dims() != emb.dims() || e.r_in.dim(0)? != rows {
+            return Ok(false);
+        }
+        let r: Vec<u32> = (0..rows as u32).collect();
+        e.h_in.slice_set(&multi.to_dtype(e.h_in.dtype())?, 0, 0)?;
+        e.e_in.slice_set(&emb.to_dtype(e.e_in.dtype())?, 0, 0)?;
+        e.r_in.slice_set(&Tensor::from_slice(&r, rows, e.r_in.device())?, 0, 0)?;
+        e.inputs_ready = true;
+        Ok(true)
+    }
+
+    /// Whether the draft step of `rows` sequences (one token each) has its inputs queued.
+    #[cfg(feature = "cuda")]
+    pub fn inputs_ready(&self, rows: usize) -> bool {
+        self.graphs.lock().entries.get(&(rows, 1, rows)).is_some_and(|e| e.inputs_ready)
+    }
+
+    /// Forget inputs queued by [`FlashMtp::chain_inputs`] (the step they were for did not run).
+    #[cfg(feature = "cuda")]
+    pub fn unchain(&self) {
+        for e in self.graphs.lock().entries.values_mut() {
+            e.inputs_ready = false;
+            e.prepared = None;
+        }
     }
 
     /// Drop the captured draft steps (they point into the KV pool about to be freed).
@@ -643,6 +731,23 @@ impl MtpHead {
 }
 
 #[cfg(feature = "cuda")]
+/// What a draft step's device tables depend on: positions, output slots and each sequence's
+/// KV slots (a step prepared ahead must be the step that runs).
+fn batch_sig(meta: &BatchMeta) -> Vec<u64> {
+    let mut v: Vec<u64> = Vec::with_capacity(4 * meta.seqs.len() + 2 * meta.positions.len());
+    v.extend(meta.positions.iter().map(|&x| u64::from(x)));
+    v.extend(meta.out_loc.iter().map(|&x| u64::from(x) | 1 << 40));
+    for s in &meta.seqs {
+        v.push(s.kv_len as u64 | (s.q_len as u64) << 40);
+        v.push(u64::from(s.state_slot) | 2 << 40);
+        v.push(std::sync::Arc::as_ptr(&s.slots) as u64);
+        v.push(s.slots.len() as u64);
+        // and the slots themselves at both ends (an Arc's address can come back)
+        v.extend(s.slots.iter().take(4).chain(s.slots.iter().rev().take(8)).map(|&x| u64::from(x) | 3 << 40));
+    }
+    v
+}
+
 mod graphs {
     use super::super::attention::DeviceBatch;
     use candle_core::cuda_backend::cudarc::driver::CudaGraph;
@@ -663,6 +768,10 @@ mod graphs {
         pub batch: DeviceBatch,
         pub picks: Tensor,
         pub multi: Tensor,
+        /// The step whose tables `batch` already holds (`prepare`), by [`super::batch_sig`].
+        pub prepared: Option<Vec<u64>>,
+        /// `h_in`, `e_in` and `r_in` already hold the next replay's inputs (`chain_inputs`).
+        pub inputs_ready: bool,
     }
 
     /// Keyed by (sequences, tokens per sequence, rows drafted from).

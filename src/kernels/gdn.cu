@@ -53,11 +53,13 @@ __device__ void gdn_conv(const typename D::T* qkv, typename D::T* pool, const un
         float p[GDN_MAX_KM1], tp[GDN_MAX_KM1 + 1], xs[GDN_MAXB];
         const typename D::T* src = pool + (long)idx[b] * KM1 * C;
         // every load before the first store (the chain's rows write the state slots in turn):
-        // a verify step's 4 tokens then wait for memory once
+        // a verify step's 4 tokens then wait for memory once. The slots, the conv state (written
+        // only by this layer's earlier steps) and the taps load before the wait for the projection.
 #pragma unroll
         for (int j = 0; j < GDN_MAX_KM1; ++j) p[j] = (j < KM1 && !zero) ? D::load(src, (long)j * C + c) : 0.0f;
 #pragma unroll
         for (int j = 0; j <= GDN_MAX_KM1; ++j) tp[j] = j <= KM1 ? D::load(taps, (long)j * C + c) : 0.0f;
+        PDL_WAIT();
 #pragma unroll
         for (int tk = 0; tk < GDN_MAXB; ++tk) xs[tk] = tk < len ? D::load(qkv, i + (long)tk * C) : 0.0f;
 #pragma unroll
@@ -266,6 +268,17 @@ __device__ void gdn_step_cs(const float* act, const typename D::T* z, const type
     float* opart = scr;
     float* spart = scr + (long)GDN_MAXB * HV * DV;
     unsigned* cnt = (unsigned*)(spart + (long)GDN_MAXB * HV * GDN_CS);
+    // this thread's state rows of column jc: written only by this layer's earlier steps, so they
+    // load before the wait for the conv
+    float sreg[GDN_PART_ROWS];
+    {
+        const bool zero = (link & 1u) != 0;
+        const float* Sr = ssm + (long)idx[b0] * HV * DK * DV + (long)h * DK * DV;
+#pragma unroll
+        for (int r = 0; r < GDN_PART_ROWS; ++r)
+            if (r < nr) sreg[r] = zero ? 0.0f : Sr[(long)(i0 + r) * DV + jc];
+    }
+    PDL_WAIT();
     // warp w: token w's q and k, l2-normalised (q also by 1/sqrt(DK)), and its gates
     if (part < len) {
         const int b = b0 + part;
@@ -293,15 +306,6 @@ __device__ void gdn_step_cs(const float* act, const typename D::T* z, const type
             const float softplus = fmaxf(ga, 0.0f) + logf(1.0f + expf(-fabsf(ga)));
             sdecay[part] = expf(softplus * a_neg[h]);
         }
-    }
-    // this thread's state rows of column jc
-    float sreg[GDN_PART_ROWS];
-    {
-        const bool zero = (link & 1u) != 0;
-        const float* Sr = ssm + (long)idx[b0] * HV * DK * DV + (long)h * DK * DV;
-#pragma unroll
-        for (int r = 0; r < GDN_PART_ROWS; ++r)
-            if (r < nr) sreg[r] = zero ? 0.0f : Sr[(long)(i0 + r) * DV + jc];
     }
     __syncthreads();
     for (int tk = 0; tk < len; ++tk) {
@@ -413,7 +417,7 @@ __device__ void gdn_step_cs(const float* act, const typename D::T* z, const type
         const float* act, const D::T* z, const D::T* braw, const D::T* araw, float* ssm, const unsigned* idx,    \
         const unsigned* fresh, const float* dt_bias, const float* a_neg, const D::T* norm_w, D::T* y, int HK,    \
         int HV, int DK, int DV, float eps, int gate_sigmoid, float* scr, float* prep) {                          \
-        PDL_ENTRY();                                                                                              \
+        PDL_TRIGGER();                                                                                            \
         gdn_step_cs<D, true>(act, z, braw, araw, ssm, idx, fresh, dt_bias, a_neg, norm_w, y, HK, HV, DK, DV,     \
                              eps, gate_sigmoid, scr, prep);                                                       \
     }
@@ -425,7 +429,7 @@ __device__ void gdn_step_cs(const float* act, const typename D::T* z, const type
     extern "C" __global__ void gdn_conv_##SUFFIX(const D::T* qkv, D::T* pool, const unsigned* idx,              \
                                                  const unsigned* fresh, const D::T* taps, float* act, int B,      \
                                                  int C, int KM1) {                                                \
-        PDL_ENTRY();                                                                                              \
+        PDL_TRIGGER();                                                                                            \
         gdn_conv<D>(qkv, pool, idx, fresh, taps, act, B, C, KM1);                                                 \
     }                                                                                                             \
     extern "C" __global__ void gdn_step_##SUFFIX(const float* act, const D::T* z, const D::T* braw,              \
@@ -440,7 +444,7 @@ __device__ void gdn_step_cs(const float* act, const typename D::T* z, const type
         const float* act, const D::T* z, const D::T* braw, const D::T* araw, float* ssm, const unsigned* idx,    \
         const unsigned* fresh, const float* dt_bias, const float* a_neg, const D::T* norm_w, D::T* y, int HK,    \
         int HV, int DK, int DV, float eps, int gate_sigmoid, float* scr, float* prep) {                          \
-        PDL_ENTRY();                                                                                              \
+        PDL_TRIGGER();                                                                                            \
         gdn_step_cs<D>(act, z, braw, araw, ssm, idx, fresh, dt_bias, a_neg, norm_w, y, HK, HV, DK, DV, eps,      \
                        gate_sigmoid, scr, prep);                                                                  \
     }                                                                                                             \

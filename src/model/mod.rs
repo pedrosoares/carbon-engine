@@ -939,6 +939,8 @@ pub struct ModelHead {
     /// MTP drafts score only these tokens: the LM head's rows for them, and their ids
     /// (`--mtp-draft-vocab` / `CARBON_MTP_DRAFT_VOCAB`: a file of little-endian 32-bit token ids).
     draft: Option<(layers::QLinear, Vec<u32>)>,
+    /// The draft vocabulary's embedding rows on the head device (for [`ModelHead::embed_picks`]).
+    draft_map_dev: std::sync::OnceLock<Tensor>,
     pub device: Device,
     pub dtype: DType,
 }
@@ -991,6 +993,7 @@ impl ModelHead {
                 inkling: Some(inkling::Head::load(src, cfg, &p.device)?),
                 lm_head: layers::QLinear::Dense(Linear::new(Tensor::zeros((1, 1), p.dtype, &p.device)?, None)),
                 draft: None,
+                draft_map_dev: Default::default(),
                 norm: FinalNorm::Rms(RmsNorm::load(src, "output_norm.weight", cfg.rms_norm_eps, p)?),
                 embed,
                 streams: 1,
@@ -1044,6 +1047,7 @@ impl ModelHead {
             streams,
             lm_head,
             draft,
+            draft_map_dev: Default::default(),
             device: p.device.clone(),
             dtype: p.dtype,
         })
@@ -1076,6 +1080,27 @@ impl ModelHead {
             return h.embed_norm(&e);
         }
         Ok(e)
+    }
+
+    /// The embeddings of the tokens picked by `logit_pick_dev` rows (`picks` [R, 2] f32, of the
+    /// draft vocabulary when there is one), without reading them back.
+    /// Only with a draft vocabulary: its embedding rows are copied to the head device once.
+    #[cfg(feature = "cuda")]
+    pub fn embed_picks(&self, picks: &Tensor) -> Result<Tensor> {
+        let Some((_, ids)) = &self.draft else {
+            bail!("embed_picks: no draft vocabulary");
+        };
+        if self.inkling.is_some() || !self.device.is_cuda() {
+            bail!("embed_picks: not on a CUDA head");
+        }
+        if self.draft_map_dev.get().is_none() {
+            let idx = Tensor::from_slice(ids, ids.len(), self.embed.device())?;
+            let rows = self.embed.index_select(&idx, 0)?.to_device(&self.device)?;
+            let _ = self.draft_map_dev.set(rows);
+        }
+        let table = self.draft_map_dev.get().expect("draft embeddings");
+        let at = crate::kernels::cuda::pick_ids_dev(&picks.to_device(&self.device)?, None)?;
+        Ok(table.index_select(&at, 0)?)
     }
 
     /// Logits in f32 for already mixed states `[R, H]` (the MTP head's output).

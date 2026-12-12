@@ -836,6 +836,19 @@ struct KqMulti<'a> {
     weights: &'a [&'a crate::gguf::KQuant],
     dtype: DType,
     tc: bool,
+    cv: Option<KqCv>,
+}
+
+/// The GDN conv of [`kquant_gemv_multi_cv`]: device pointers of the layer's conv state pool and
+/// taps (model dtype), the step's state slots and chain links (u32) and the f32 output.
+#[derive(Clone, Copy)]
+pub struct KqCv {
+    pub pool: u64,
+    pub idx: u64,
+    pub fresh: u64,
+    pub taps: u64,
+    pub act: u64,
+    pub km1: i32,
 }
 
 impl candle_core::CustomOp1 for KqMulti<'_> {
@@ -864,8 +877,12 @@ impl candle_core::CustomOp1 for KqMulti<'_> {
         let views = sides.iter().map(|s| s.view::<u8>()).collect::<CResult<Vec<_>>>()?;
         let dev = p.device().clone();
         let sfx = suffix(self.dtype)?;
+        if self.cv.is_some() && !self.tc {
+            candle_core::bail!("kquant multi: the conv epilogue needs the tensor-core kernel");
+        }
         let f = if self.tc {
-            dev.get_or_load_custom_func(&format!("kq_gemm_tc_multi_{sfx}"), "carbon_kq_tc", kq_tc_ptx()?)?
+            let cv = if self.cv.is_some() { "cv_" } else { "" };
+            dev.get_or_load_custom_func(&format!("kq_gemm_tc_multi_{cv}{sfx}"), "carbon_kq_tc", kq_tc_ptx()?)?
         } else {
             kernel!(dev, format!("kq_gemv_i8_multi_{sfx}"))
         };
@@ -904,6 +921,14 @@ impl candle_core::CustomOp1 for KqMulti<'_> {
             if self.tc {
                 b.arg(&split);
             }
+            if let Some(cv) = &self.cv {
+                b.arg(&cv.pool);
+                b.arg(&cv.idx);
+                b.arg(&cv.fresh);
+                b.arg(&cv.taps);
+                b.arg(&cv.act);
+                b.arg(&cv.km1);
+            }
             unsafe { b.launch(cfg) }.w()?;
         });
         Ok((out, Shape::from(t * total)))
@@ -923,7 +948,7 @@ pub fn kquant_gemv_multi(prep: &Tensor, ws: &[&crate::gguf::KQuant], dtype: DTyp
     let t = prep.dim(0)?;
     // one kernel for the group whatever the number of rows (see `kquant_use_tc`)
     let tc = ws.iter().any(|q| kquant_use_tc(q.kind, q.rows, t)) && !ws.iter().any(|q| q.kind.is_iq());
-    let flat = prep.apply_op1_no_bwd(&KqMulti { weights: ws, dtype, tc })?;
+    let flat = prep.apply_op1_no_bwd(&KqMulti { weights: ws, dtype, tc, cv: None })?;
     let mut out = Vec::with_capacity(ws.len());
     let mut before = 0;
     for q in ws {
@@ -931,6 +956,25 @@ pub fn kquant_gemv_multi(prep: &Tensor, ws: &[&crate::gguf::KQuant], dtype: DTyp
         before += q.rows;
     }
     Ok(out)
+}
+
+/// [`kquant_gemv_multi`] on the tensor-core kernel with the GDN conv in the first weight's
+/// epilogue (`cv`): that weight's output is left unwritten, the conv's goes to `cv.act`. `None`
+/// when the group would not run on the tensor-core kernel.
+pub fn kquant_gemv_multi_cv(prep: &Tensor, ws: &[&crate::gguf::KQuant], dtype: DType, cv: KqCv) -> CResult<Option<Vec<Tensor>>> {
+    let t = prep.dim(0)?;
+    let tc = ws.iter().any(|q| kquant_use_tc(q.kind, q.rows, t)) && !ws.iter().any(|q| q.kind.is_iq());
+    if !tc || cv.km1 < 0 || cv.km1 > 4 {
+        return Ok(None);
+    }
+    let flat = prep.apply_op1_no_bwd(&KqMulti { weights: ws, dtype, tc, cv: Some(cv) })?;
+    let mut out = Vec::with_capacity(ws.len());
+    let mut before = 0;
+    for q in ws {
+        out.push(flat.narrow(0, t * before, t * q.rows)?.reshape((t, q.rows))?);
+        before += q.rows;
+    }
+    Ok(Some(out))
 }
 
 /// A packed K-quant weight times prepared activations ([`kquant_prep`]), on the kernel that
@@ -2819,6 +2863,9 @@ struct GdnDecode<'a> {
     /// f32 `[b, kq_prep_stride(hv * dv)]`, filled with the output's `kquant_prep` image by the
     /// column-split step (the caller registers it with `step::set_prepared`)
     prep: Option<&'a Tensor>,
+    /// The op's input is the conv's output (f32 `[b, conv_dim]`, from [`kquant_gemv_multi_cv`]):
+    /// only the step runs.
+    pre_act: bool,
 }
 
 /// A read guard plus contiguous element range of a tensor that is not one of the op's inputs.
@@ -2863,7 +2910,10 @@ impl candle_core::CustomOp1 for GdnDecode<'_> {
         if c != 2 * hk * dk + hv * dv || hk == 0 || hv % hk != 0 || !gdn_decode_supported(dk, dv) {
             candle_core::bail!("gdn decode: bad geometry");
         }
-        let dtype = qkv.dtype();
+        let dtype = if self.pre_act { self.z.dtype() } else { qkv.dtype() };
+        if self.pre_act && qkv.dtype() != DType::F32 {
+            candle_core::bail!("gdn decode: the conv output is not f32");
+        }
         let taps = Side::new(l.taps, "taps")?;
         let kernel = taps.len() / c;
         let km1 = kernel - 1;
@@ -2907,7 +2957,8 @@ impl candle_core::CustomOp1 for GdnDecode<'_> {
             Some(t) if cs && t.elem_count() == b * kq_prep_stride(hv * dv) && t.dtype() == DType::F32 => raw_ptr(t)?,
             _ => 0,
         };
-        let act = unsafe { dev.alloc::<f32>(b * c)? };
+        let act = unsafe { dev.alloc::<f32>(if self.pre_act { 1 } else { b * c })? };
+        let pre = if self.pre_act { Some(view::<f32>(qkv, ql)?) } else { None };
         let (idx, fresh) = (idx.view::<u32>()?, fresh.view::<u32>()?);
         let (dt_bias, a_neg) = (dt_bias.view::<f32>()?, a_neg.view::<f32>()?);
         let ssm = ssm_pool.view::<f32>()?;
@@ -2915,6 +2966,7 @@ impl candle_core::CustomOp1 for GdnDecode<'_> {
         let (hk32, hv32, dk32, dv32) = (hk as i32, hv as i32, dk as i32, dv as i32);
         macro_rules! go {
             ($ty:ty) => {{
+                if pre.is_none() {
                 let xv = view::<$ty>(qkv, ql)?;
                 let pool = conv_pool.view::<$ty>()?;
                 let tv = taps.view::<$ty>()?;
@@ -2932,6 +2984,7 @@ impl candle_core::CustomOp1 for GdnDecode<'_> {
                 // which 256-thread blocks packed onto a fifth of the GPU
                 let conv_cfg = LaunchConfig { grid_dim: ((b * c).div_ceil(64) as u32, 1, 1), block_dim: (64, 1, 1), shared_mem_bytes: 0 };
                 unsafe { bld.launch(conv_cfg) }.w()?;
+                }
 
                 let (zv, bv, av, nv) = (
                     z.view::<$ty>()?,
@@ -2941,7 +2994,10 @@ impl candle_core::CustomOp1 for GdnDecode<'_> {
                 );
                 let out = unsafe { dev.alloc::<$ty>(b * hv * dv)? };
                 let mut bld = f_step.builder();
-                bld.arg(&act);
+                match &pre {
+                    Some(p) => bld.arg(p),
+                    None => bld.arg(&act),
+                };
                 bld.arg(&zv);
                 bld.arg(&bv);
                 bld.arg(&av);
@@ -3247,6 +3303,32 @@ pub fn gdn_decode(
         idx: slots,
         fresh,
         prep,
+        pre_act: false,
+    })
+}
+
+/// [`gdn_decode`] after [`kquant_gemv_multi_cv`] ran the conv: `act` f32 `[b, conv_dim]`.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_decode_act(
+    layer: &GdnLayer<'_>,
+    act: &Tensor,
+    z: &Tensor,
+    braw: &Tensor,
+    araw: &Tensor,
+    slots: &Tensor,
+    fresh: &Tensor,
+    prep: Option<&Tensor>,
+) -> CResult<Tensor> {
+    let (z, braw, araw) = (z.contiguous()?, braw.contiguous()?, araw.contiguous()?);
+    act.apply_op1_no_bwd(&GdnDecode {
+        layer,
+        z: &z,
+        braw: &braw,
+        araw: &araw,
+        idx: slots,
+        fresh,
+        prep,
+        pre_act: true,
     })
 }
 
@@ -3813,6 +3895,31 @@ impl candle_core::CustomOp1 for LogitPick {
 /// 0.1 ms each over a 250k vocabulary).
 pub fn logit_pick_dev(logits: &Tensor) -> CResult<Tensor> {
     logits.to_dtype(DType::F32)?.contiguous()?.apply_op1_no_bwd(&LogitPick)
+}
+
+/// The token ids of [`logit_pick_dev`] rows on the device (u32 `[R]`), through `map` (u32, a
+/// draft vocabulary's token ids) when given.
+pub fn pick_ids_dev(picks: &Tensor, map: Option<&Tensor>) -> CResult<Tensor> {
+    let candle_core::Device::Cuda(dev) = picks.device() else {
+        candle_core::bail!("pick ids: not on CUDA")
+    };
+    let r = picks.dim(0)?;
+    let picks = picks.contiguous()?;
+    let out = Tensor::zeros(r, DType::U32, picks.device())?;
+    let f = kernel!(dev, "pick_ids".to_string());
+    let (pp, op) = (raw_ptr(&picks)?, raw_ptr(&out)?);
+    let mp = match map {
+        Some(m) => raw_ptr(m)?,
+        None => 0u64,
+    };
+    let r32 = r as i32;
+    let mut b = f.builder();
+    b.arg(&pp);
+    b.arg(&mp);
+    b.arg(&op);
+    b.arg(&r32);
+    unsafe { b.launch(LaunchConfig { grid_dim: (r.div_ceil(32) as u32, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+    Ok(out)
 }
 
 /// [`logit_pick_dev`] read back: (argmax, its probability) per row.
