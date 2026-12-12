@@ -395,7 +395,14 @@ impl<'a> MoeStep<'a> {
             // one launch: gate/up, down and the sum (moe_fused); same arithmetic as the three below
             let cnt = moe_fused_counters(dev)?;
             let part = empty((t * kk + t) * h, DType::F32, dev)?;
-            let blocks = (n / 32 + h / 64) * (t * kk + 1);
+            // blocks loop over the live tickets: about as many as the GPU holds at once (3 a multiprocessor)
+            let Device::Cuda(cd) = dev else { candle_core::bail!("moe_fused: cuda only") };
+            let sms = cd
+                .cuda_stream()
+                .context()
+                .attribute(candle_core::cuda_backend::cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+                .unwrap_or(64) as usize;
+            let blocks = ((n / 32 + h / 64) * (t * kk + 1)).min(3 * sms);
             let sh = |j: usize| A::I(self.shared.as_ref().map_or(0, |s| s.proj[j].kind as i32));
             launch_n(
                 dev,

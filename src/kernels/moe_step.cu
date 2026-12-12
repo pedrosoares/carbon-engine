@@ -722,11 +722,13 @@ DEFINE_MOE_STEP(bf16, BF16)
 DEFINE_MOE_STEP(f16, F16)
 
 // ---- The whole MoE step in one launch (T <= 8, T * K <= 32) ----
-// Blocks take tickets in the order they start: tickets [0, G * (P + 1)) are gate/up work (G = I / 32
-// blocks of 32 features for slot u = ticket / G: slot 0 the shared expert, whose Q8 rows take the
-// longest, slot u > 0 the (u-1)-th distinct expert), the rest down work (64 rows of slot u, same order). A down block waits for the G gate/up blocks of its slot
-// (which all started before it: no deadlock); the last down block of a 64-column range also sums
-// the range (moe_combine_kqg). The last block to finish clears the counters for the next launch.
+// Blocks loop taking tickets until there are none left (a grid of about what the GPU holds at once,
+// so no block is launched for a slot the step does not use): tickets [0, G * S) are gate/up work
+// (G = I / 32 blocks of 32 features for slot u = ticket / G; S slots: the shared expert first, whose
+// Q8 rows take the longest, then the distinct experts), the rest down work (64 rows of slot u). A
+// down ticket waits for the G gate/up tickets of its slot (all taken before it, by running blocks:
+// no deadlock); the last down ticket of a 64-column range also sums the range (moe_combine_kqg).
+// The last block to finish clears the counters for the next launch.
 // cnt: [0] ticket, [1] finished, [2, 2 + 33) gate/up blocks done per slot, [35, 35 + H / 64) down
 // blocks done per column range. 256 threads; shared T * KQ_PREP_STRIDE(H) words.
 __device__ __forceinline__ unsigned mf_load_acquire(const unsigned* p) {
@@ -749,18 +751,24 @@ __device__ void moe_fused(const u64* tab, const float* prep, const unsigned* ids
     __shared__ int s_U, s_ticket, src[8], dst[8], s_n, s_last;
     __shared__ float so[8 * 32];
     const int P = T * K, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int gub = I / 32, ngu = gub * (P + 1), nhb = H / 64;
-    if (tid == 0) s_ticket = (int)atomicAdd(&cnt[0], 1u);
+    const int gub = I / 32, nhb = H / 64;
     kug_unique(ids, P, s_e, s_m, &s_U);
     __syncthreads();
-    const int ticket = s_ticket, U = s_U;
+    const int U = s_U;
     const bool has_sh = shg != 0;
-    if (ticket < ngu) {
+    // tickets only for the step's live slots: S = the distinct experts (+ the shared one)
+    const int sh0 = has_sh ? 1 : 0, S = U + sh0, ngl = gub * S, ntot = ngl + nhb * S;
+    for (;;) {
+    if (tid == 0) s_ticket = (int)atomicAdd(&cnt[0], 1u);
+    __syncthreads();
+    const int ticket = s_ticket;
+    if (ticket >= ntot) break;
+    if (ticket < ngl) {
         // ---- gate/up: slot y, features bx * 32 .. + 32 ----
         // slot order: the shared expert first (its blocks read the most: Q8 rows), then the routed experts
         const int ys = ticket / gub, bx = ticket % gub;
-        const int y = ys == 0 ? P : ys - 1;
-        const bool live = y == P ? has_sh : y < U;
+        const int y = ys < sh0 ? P : ys - sh0;
+        const bool live = true;
         if (live) {
             if (tid == 0) kug_tokens(tab, 0, shg, s_e, s_m, U, y, T, K, KT, src, dst, &s_n);
             const u8* G = y == P ? shg : (const u8*)tab[(long)s_e[y] * 6];
@@ -789,9 +797,9 @@ __device__ void moe_fused(const u64* tab, const float* prep, const unsigned* ids
         }
     } else {
         // ---- down: slot y, rows hb * 64 .. + 64 ----
-        const int dt = ticket - ngu, ys = dt / nhb, hb = dt % nhb;
-        const int y = ys == 0 ? P : ys - 1;
-        const bool live = y == P ? has_sh : y < U;
+        const int dt = ticket - ngl, ys = dt / nhb, hb = dt % nhb;
+        const int y = ys < sh0 ? P : ys - sh0;
+        const bool live = true;
         if (live) {
             if (tid == 0) kug_tokens(tab, 4, shd, s_e, s_m, U, y, T, K, KT, src, dst, &s_n);
             const u8* W = y == P ? shd : (const u8*)tab[(long)s_e[y] * 6 + 4];
@@ -861,6 +869,9 @@ __device__ void moe_fused(const u64* tab, const float* prep, const unsigned* ids
                 }
             }
         }
+    }
+    // shared memory (s_ticket, the staged rows) is reused by the next ticket
+    __syncthreads();
     }
     // the last block out clears the counters (every other block is done with them)
     __syncthreads();
