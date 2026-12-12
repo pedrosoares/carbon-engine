@@ -878,8 +878,10 @@ impl candle_core::CustomOp1 for KqMulti<'_> {
         }
         let total: usize = ws.iter().map(|q| q.rows).sum();
         let warps: usize = if self.tc { ws.iter().map(|q| q.rows.div_ceil(16)).sum() } else { total };
+        // few tiles (one 4-warp block each would leave SMs idle): a block's warps split k instead
+        let split: i32 = if self.tc && k / 256 >= 4 && warps < tc_multi_split_below() { 4 } else { 1 };
         let cfg = LaunchConfig {
-            grid_dim: (warps.div_ceil(4) as u32, 1, 1),
+            grid_dim: (if split > 1 { warps } else { warps.div_ceil(4) } as u32, 1, 1),
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -899,10 +901,20 @@ impl candle_core::CustomOp1 for KqMulti<'_> {
             b.arg(&kinds);
             b.arg(&k32);
             b.arg(&t32);
+            if self.tc {
+                b.arg(&split);
+            }
             unsafe { b.launch(cfg) }.w()?;
         });
         Ok((out, Shape::from(t * total)))
     }
+}
+
+/// Tile counts below which the multi-weight tensor-core GEMM splits k over a block's warps
+/// (`CARBON_TC_MULTI_SPLIT`, 0 never).
+fn tc_multi_split_below() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("CARBON_TC_MULTI_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(2048))
 }
 
 /// Up to 4 packed K-quant weights times the same prepared activations, in one launch:
@@ -2599,21 +2611,19 @@ pub fn batch_unpack(stage: &Tensor, segs: &Tensor, nseg: usize, words: &[u32]) -
         candle_core::bail!("batch_unpack: {} words for a stage of {}", words.len(), stage.elem_count());
     }
     let stream = dev.cuda_stream();
-    let (mut st, mut sg, mut n) = (raw_ptr(stage)?, raw_ptr(segs)?, nseg as i32);
+    let (st, sg, n) = (raw_ptr(stage)?, raw_ptr(segs)?, nseg as i32);
     check(
         unsafe { sys::cuMemcpyHtoDAsync_v2(st, words.as_ptr() as *const std::ffi::c_void, words.len() * 4, stream.cu_stream()) },
         "uploading a packed batch",
     )?;
     let f = dev.get_or_load_custom_func("batch_unpack", "carbon_pack", pack_ptx()?)?;
-    let mut params: [*mut std::ffi::c_void; 3] = [
-        &mut st as *mut u64 as *mut _,
-        &mut sg as *mut u64 as *mut _,
-        &mut n as *mut i32 as *mut _,
-    ];
-    check(
-        unsafe { sys::cuLaunchKernel(f.cu_function(), 8, nseg as u32, 1, 256, 1, 1, 0, stream.cu_stream(), params.as_mut_ptr(), std::ptr::null_mut()) },
-        "launching batch_unpack",
-    )
+    let mut b = stream.launch_builder(&f);
+    b.arg(&st);
+    b.arg(&sg);
+    b.arg(&n);
+    let cfg = LaunchConfig { grid_dim: (8, nseg as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+    unsafe { b.launch(cfg) }.w()?;
+    Ok(())
 }
 
 /// Device address of a contiguous CUDA tensor (start of its view).

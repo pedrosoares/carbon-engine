@@ -273,13 +273,15 @@ __device__ void kq_gemm_tc(const u8* data, const float* prep, typename D::T* y, 
 }
 
 // Up to 4 weights that read the same activations in one launch (see kq_gemv_i8_multi); each
-// weight's rows are padded to whole 16-row tiles in the numbering. split = 1 only.
+// weight's rows are padded to whole 16-row tiles in the numbering. split > 1: a block's warps
+// share one tile, each over a slice of k (more blocks when there are few tiles).
 template <class D>
 __device__ void kq_gemm_tc_multi(const u8* d0, const u8* d1, const u8* d2, const u8* d3, const float* prep,
-                                 typename D::T* y, int n0, int n1, int n2, int n3, int kinds, int k, int t) {
+                                 typename D::T* y, int n0, int n1, int n2, int n3, int kinds, int k, int t,
+                                 int split) {
     __shared__ unsigned stage[KQ_TC_WARPS][16][KQ_STAGE_WORDS];
     __shared__ float red[KQ_TC_WARPS][32][4];
-    long tile = (long)blockIdx.x * KQ_TC_WARPS + threadIdx.x / 32;
+    long tile = split > 1 ? (long)blockIdx.x : (long)blockIdx.x * KQ_TC_WARPS + threadIdx.x / 32;
     const u8* data[4] = {d0, d1, d2, d3};
     const int n[4] = {n0, n1, n2, n3};
     long before = 0;
@@ -287,7 +289,7 @@ __device__ void kq_gemm_tc_multi(const u8* d0, const u8* d1, const u8* d2, const
     for (int s = 0; s < 4; ++s) {
         long tiles = (n[s] + 15) / 16;
         if (tile < tiles) {
-            kq_gemm_tc_tile<D>(data[s], prep, y + before * t, n[s], k, t, (kinds >> (4 * s)) & 15, 1, tile, stage, red);
+            kq_gemm_tc_tile<D>(data[s], prep, y + before * t, n[s], k, t, (kinds >> (4 * s)) & 15, split, tile, stage, red);
             return;
         }
         tile -= tiles;
@@ -298,8 +300,9 @@ __device__ void kq_gemm_tc_multi(const u8* d0, const u8* d1, const u8* d2, const
 #define DEFINE_KQ_TC_MULTI(SUFFIX, D)                                                                        \
     extern "C" __global__ void kq_gemm_tc_multi_##SUFFIX(const u8* d0, const u8* d1, const u8* d2,           \
                                                          const u8* d3, const float* p, D::T* y, int n0,      \
-                                                         int n1, int n2, int n3, int kinds, int k, int t) {  \
-        kq_gemm_tc_multi<D>(d0, d1, d2, d3, p, y, n0, n1, n2, n3, kinds, k, t);                               \
+                                                         int n1, int n2, int n3, int kinds, int k, int t,    \
+                                                         int split) {                                         \
+        kq_gemm_tc_multi<D>(d0, d1, d2, d3, p, y, n0, n1, n2, n3, kinds, k, t, split);                        \
     }
 
 DEFINE_KQ_TC_MULTI(f32, F32)
