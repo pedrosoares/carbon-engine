@@ -723,8 +723,8 @@ DEFINE_MOE_STEP(f16, F16)
 
 // ---- The whole MoE step in one launch (T <= 8, T * K <= 32) ----
 // Blocks take tickets in the order they start: tickets [0, G * (P + 1)) are gate/up work (G = I / 32
-// blocks of 32 features for slot u = ticket / G: the u-th distinct expert, or u == P the shared
-// expert), the rest down work (64 rows of slot u). A down block waits for the G gate/up blocks of its slot
+// blocks of 32 features for slot u = ticket / G: slot 0 the shared expert, whose Q8 rows take the
+// longest, slot u > 0 the (u-1)-th distinct expert), the rest down work (64 rows of slot u, same order). A down block waits for the G gate/up blocks of its slot
 // (which all started before it: no deadlock); the last down block of a 64-column range also sums
 // the range (moe_combine_kqg). The last block to finish clears the counters for the next launch.
 // cnt: [0] ticket, [1] finished, [2, 2 + 33) gate/up blocks done per slot, [35, 35 + H / 64) down
@@ -757,7 +757,9 @@ __device__ void moe_fused(const u64* tab, const float* prep, const unsigned* ids
     const bool has_sh = shg != 0;
     if (ticket < ngu) {
         // ---- gate/up: slot y, features bx * 32 .. + 32 ----
-        const int y = ticket / gub, bx = ticket % gub;
+        // slot order: the shared expert first (its blocks read the most: Q8 rows), then the routed experts
+        const int ys = ticket / gub, bx = ticket % gub;
+        const int y = ys == 0 ? P : ys - 1;
         const bool live = y == P ? has_sh : y < U;
         if (live) {
             if (tid == 0) kug_tokens(tab, 0, shg, s_e, s_m, U, y, T, K, KT, src, dst, &s_n);
@@ -787,7 +789,8 @@ __device__ void moe_fused(const u64* tab, const float* prep, const unsigned* ids
         }
     } else {
         // ---- down: slot y, rows hb * 64 .. + 64 ----
-        const int dt = ticket - ngu, y = dt / nhb, hb = dt % nhb;
+        const int dt = ticket - ngu, ys = dt / nhb, hb = dt % nhb;
+        const int y = ys == 0 ? P : ys - 1;
         const bool live = y == P ? has_sh : y < U;
         if (live) {
             if (tid == 0) kug_tokens(tab, 4, shd, s_e, s_m, U, y, T, K, KT, src, dst, &s_n);
