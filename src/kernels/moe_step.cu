@@ -491,6 +491,129 @@ __device__ void moe_router(const typename D::T* x, const typename D::T* gate, co
     }
 }
 
+// moe_router as tickets of moe_fused: row block bx of token t; the block that finishes token t
+// last picks its experts and counts it in `routed`. xs: H floats of shared memory.
+template <class D>
+__device__ void moe_router_t(const typename D::T* x, const typename D::T* gate, const typename D::T* shg, float* logits,
+                             int* count, unsigned* ids, float* wts, float* shw, int E, int K, int H, int norm, int bx,
+                             int t, int nbx, float* xs, unsigned* routed) {
+    __shared__ float lg[1025];
+    __shared__ int last;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, rows = E + 1;
+    const int r = bx * MR_WARPS + warp;
+    const bool on = r < E || (r == E && shg);
+    const typename D::T* w = r < E ? gate + (long)r * H : shg;
+    // the row's first 2048 weights go out before the activations are staged (they do not
+    // depend on them): the two loads overlap instead of following each other
+    MrLoad<D> v[8];
+    const int n0 = min(H, 2048) / 256;
+    if (on) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            if (j < n0) v[j].load(w + 256 * j + 8 * lane);
+    }
+    // (no wait: moe_fused orders the steps itself)
+    for (int c = tid; c < H; c += 32 * MR_WARPS) xs[c] = D::load(x, (long)t * H + c);
+    __syncthreads();
+    float* out = logits + (long)t * rows;
+    if (on) {
+        float a = 0.0f;
+        // 8 weights per lane and 8 such loads in flight: one block has to pull the whole gate
+        // through one compute unit, and waiting for each load would dominate
+        for (int c0 = 0; c0 < H; c0 += 2048) {
+            const int n = min(H - c0, 2048) / 256;
+            if (c0 > 0) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    if (j < n) v[j].load(w + c0 + 256 * j + 8 * lane);
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                if (j < n) a += v[j].dot(xs + c0 + 256 * j + 8 * lane);
+        }
+        for (int off = 16; off > 0; off >>= 1) a += __shfl_xor_sync(0xffffffff, a, off);
+        a = D::round(a);
+        if (lane == 0) {
+            if (r < E) out[r] = a;
+            else shw[t] = D::round(1.0f / (1.0f + expf(-a)));
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) last = atomicAdd(&count[t], 1) == nbx - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    if (tid == 0) count[t] = 0;
+    __shared__ float red[MR_WARPS], topv[16], cv[1024];
+    __shared__ int ci[1024], nc;
+    if (tid == 0) nc = 0;
+    for (int j = tid; j < E; j += 32 * MR_WARPS) lg[j] = *(volatile float*)(out + j);
+    __syncthreads();
+    // softmax, then the K best (larger first, ties to the lower index) as the warp-wide argmax
+    // rounds would pick them: only values at least the least of the 8 warps' maxima can be among
+    // the K <= 8 best, and those few are ranked against each other. The sums run in one warp's
+    // order (lane-strided, then the xor tree), so the results are the rounds' bit for bit.
+    float mx = -3.4e38f;
+    for (int j = tid; j < E; j += 32 * MR_WARPS) mx = fmaxf(mx, lg[j]);
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, off));
+    if (lane == 0) red[warp] = mx;
+    __syncthreads();
+    mx = red[0];
+    for (int w = 1; w < MR_WARPS; ++w) mx = fmaxf(mx, red[w]);
+    __syncthreads();
+    float em = -1.0f;
+    for (int j = tid; j < E; j += 32 * MR_WARPS) {
+        const float e = expf(lg[j] - mx);
+        lg[j] = e;
+        em = fmaxf(em, e);
+    }
+    for (int off = 16; off > 0; off >>= 1) em = fmaxf(em, __shfl_xor_sync(0xffffffff, em, off));
+    if (lane == 0) red[warp] = em;
+    __syncthreads();
+    float tau = red[0];
+    if (K <= MR_WARPS) {
+        for (int w = 1; w < MR_WARPS; ++w) tau = fminf(tau, red[w]);
+    } else {
+        tau = -1.0f;
+    }
+    for (int j = tid; j < E; j += 32 * MR_WARPS)
+        if (lg[j] >= tau) {
+            const int c = atomicAdd(&nc, 1);
+            cv[c] = lg[j];
+            ci[c] = j;
+        }
+    __syncthreads();
+    const int n = nc;
+    for (int c = tid; c < n; c += 32 * MR_WARPS) {
+        const float v = cv[c];
+        const int j = ci[c];
+        int rank = 0;
+        for (int d = 0; d < n; ++d) {
+            const float u = cv[d];
+            rank += (u > v) || (u == v && ci[d] < j);
+        }
+        if (rank < K) {
+            ids[(long)t * K + rank] = (unsigned)j;
+            topv[rank] = v;
+        }
+    }
+    __syncthreads();
+    if (warp != 0) return;
+    float sum = 0.0f;
+    for (int j = lane; j < E; j += 32) sum += lg[j];
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, off);
+    if (lane == 0) {
+        float topsum = 0.0f;
+        for (int r = 0; r < K; ++r) topsum += topv[r];
+        const float inv = 1.0f / (norm ? topsum : sum);
+        for (int r = 0; r < K; ++r) wts[(long)t * K + r] = topv[r] * inv;
+        // this token's ids, weights and shared gate are out
+        __threadfence();
+        atomicAdd(routed, 1u);
+    }
+}
+
 // ---- A multi-token step (MTP verify) grouped by expert, for GPUs with cheap launches (NVIDIA) ----
 //
 // Each block finds the step's distinct experts among the T * K routing ids itself (T * K <= 32: a
@@ -557,7 +680,7 @@ __device__ __forceinline__ void kug_unique64(const unsigned* ids, int P, unsigne
         if (threadIdx.x >= 32) return;
         const int lane = threadIdx.x;
         const bool on = lane < P;
-        const unsigned key = on ? ids[lane] : 0x80000000u | lane;
+        const unsigned key = on ? __ldcg(ids + lane) : 0x80000000u | lane;
         const unsigned m = __match_any_sync(0xffffffffu, key);
         const bool lead = on && (__ffs(m) - 1) == lane;
         const unsigned leads = __ballot_sync(0xffffffffu, lead);
@@ -573,10 +696,10 @@ __device__ __forceinline__ void kug_unique64(const unsigned* ids, int P, unsigne
     unsigned key = 0;
     bool lead = false;
     if (i < P) {
-        key = ids[i];
+        key = __ldcg(ids + i);
         lead = true;
         for (int j = 0; j < i; ++j)
-            if (ids[j] == key) { lead = false; break; }
+            if (__ldcg(ids + j) == key) { lead = false; break; }
         s_lead[i] = lead;
     }
     __syncthreads();
@@ -585,7 +708,7 @@ __device__ __forceinline__ void kug_unique64(const unsigned* ids, int P, unsigne
         for (int j = 0; j < i; ++j) u += s_lead[j];
         u64 m = 0;
         for (int j = i; j < P; ++j)
-            if (ids[j] == key) m |= 1ull << j;
+            if (__ldcg(ids + j) == key) m |= 1ull << j;
         s_e[u] = key;
         s_m[u] = m;
     }
@@ -803,7 +926,8 @@ DEFINE_MOE_STEP(f16, F16)
 // The last block to finish clears the counters for the next launch.
 // cnt: [0] ticket, [1] finished, [2, 2 + 65) gate/up blocks done per slot, [67, 67 + H / 64) down
 // blocks done per column range. 256 threads; shared T * KQ_PREP_STRIDE(H) words.
-#define MF_DOWN0 (2 + MF_MAXP + 1)
+#define MF_ROUTED (2 + MF_MAXP + 1)
+#define MF_DOWN0 (2 + MF_MAXP + 2)
 __device__ __forceinline__ unsigned mf_load_acquire(const unsigned* p) {
     unsigned v;
 #if defined(CARBON_HIP)
@@ -815,10 +939,19 @@ __device__ __forceinline__ unsigned mf_load_acquire(const unsigned* p) {
     return v;
 }
 
+struct MfRoute {  // moe_router's arguments, when moe_fused routes the step itself (x != 0)
+    const void* x;
+    const void* gate;
+    const void* shgate;
+    float* logits;
+    int* count;
+    int E, norm;
+};
 template <class D>
 __device__ void moe_fused(const u64* tab, const float* prep, const unsigned* ids, const u8* shg, const u8* shu,
                           const u8* shd, float* act, float* part, typename D::T* yout, unsigned* cnt, int T, int K,
-                          int KT, int I, int H, int kind, int kind_dn, int skind, int skind_dn) {
+                          int KT, int I, int H, int kind, int kind_dn, int skind, int skind_dn,
+                          const MfRoute& rt) {
     extern __shared__ uint4 mf_sp[];
     __shared__ unsigned grid[512], s_e[MF_MAXP];
     __shared__ u64 s_m[MF_MAXP];
@@ -827,18 +960,41 @@ __device__ void moe_fused(const u64* tab, const float* prep, const unsigned* ids
     __shared__ float so[8 * 32];
     const int P = T * K, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int gub = I / 32, nhb = H / 64;
-    kug_unique64(ids, P, s_e, s_m, &s_U, s_lead);
-    __syncthreads();
-    const int U = s_U;
     const bool has_sh = shg != 0;
+    // with rt.x: the router's row blocks are the first R tickets (moe_router_t), then the shared
+    // expert's gate/up (which needs no routing); a block's first later ticket waits until every
+    // token is routed (cnt[MF_ROUTED] == T: those tickets were all taken before, by running blocks)
+    const int nbx = rt.x ? (rt.E + 1 + MR_WARPS - 1) / MR_WARPS : 0, R = nbx * T;
     // tickets only for the step's live slots: S = the distinct experts (+ the shared one)
-    const int sh0 = has_sh ? 1 : 0, S = U + sh0, ngl = gub * S, ntot = ngl + nhb * S;
+    const int sh0 = has_sh ? 1 : 0;
+    int U = 0, S = 0, ngl = 0, ntot = 0x7fffffff;
+    bool routed = false;
     for (;;) {
     if (tid == 0) s_ticket = (int)atomicAdd(&cnt[0], 1u);
     __syncthreads();
-    const int ticket = s_ticket;
+    const int traw = s_ticket;
+    if (traw < R) {
+        moe_router_t<D>((const typename D::T*)rt.x, (const typename D::T*)rt.gate, (const typename D::T*)rt.shgate,
+                        rt.logits, rt.count, (unsigned*)ids, (float*)ids + P, (float*)ids + 2 * P, rt.E, K, H,
+                        rt.norm, traw % nbx, traw / nbx, nbx, (float*)mf_sp, &cnt[MF_ROUTED]);
+        __syncthreads();
+        continue;
+    }
+    const int ticket = traw - R;
+    if (!routed && ticket >= gub * sh0) {
+        if (rt.x && tid == 0)
+            while (mf_load_acquire(&cnt[MF_ROUTED]) < (unsigned)T) __nanosleep(64);
+        __syncthreads();
+        kug_unique64(ids, P, s_e, s_m, &s_U, s_lead);
+        __syncthreads();
+        U = s_U;
+        S = U + sh0;
+        ngl = gub * S;
+        ntot = ngl + nhb * S;
+        routed = true;
+    }
     if (ticket >= ntot) break;
-    if (ticket < ngl) {
+    if (!routed || ticket < ngl) {
         // ---- gate/up: slot y, features bx * 32 .. + 32 ----
         // slot order: the shared expert first (its blocks read the most: Q8 rows), then the routed experts
         const int ys = ticket / gub, bx = ticket % gub;
@@ -938,8 +1094,8 @@ __device__ void moe_fused(const u64* tab, const float* prep, const unsigned* ids
                 for (int i = tid; i < T * 64; i += 256) {
                     const int t = i / 64, h = hb * 64 + i % 64;
                     float v = 0.0f;
-                    for (int k = 0; k < K; ++k) v += wts[t * K + k] * __ldcg(part + (long)(t * K + k) * H + h);
-                    if (has_sh) v += shw[t] * __ldcg(part + (long)(P + t) * H + h);
+                    for (int k = 0; k < K; ++k) v += __ldcg(wts + t * K + k) * __ldcg(part + (long)(t * K + k) * H + h);
+                    if (has_sh) v += __ldcg(shw + t) * __ldcg(part + (long)(P + t) * H + h);
                     D::store(yout, (long)t * H + h, v);
                 }
             }
@@ -963,9 +1119,11 @@ __device__ void moe_fused(const u64* tab, const float* prep, const unsigned* ids
     extern "C" __global__ void __launch_bounds__(256) moe_fused_##SUFFIX(                                       \
         const u64* tab, const float* prep, const unsigned* ids, const u8* shg, const u8* shu, const u8* shd,     \
         float* act, float* part, D::T* y, unsigned* cnt, int T, int K, int KT, int I, int H, int kind,          \
-        int kind_dn, int skind, int skind_dn) {                                                                  \
+        int kind_dn, int skind, int skind_dn, const D::T* rx, const D::T* rgate, const D::T* rshg, float* rlg,   \
+        int* rcount, int rE, int rnorm) {                                                                        \
+        const MfRoute rt{rx, rgate, rshg, rlg, rcount, rE, rnorm};                                               \
         moe_fused<D>(tab, prep, ids, shg, shu, shd, act, part, y, cnt, T, K, KT, I, H, kind, kind_dn, skind,     \
-                     skind_dn);                                                                                  \
+                     skind_dn, rt);                                                                              \
     }
 DEFINE_MOE_FUSED(f32, F32)
 DEFINE_MOE_FUSED(bf16, BF16)

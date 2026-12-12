@@ -283,6 +283,29 @@ pub struct MoeStep<'a> {
     t: usize,
     top_k: usize,
     dtype: DType,
+    /// the router's arguments when moe_fused routes the step itself ([`Self::route_deferred`])
+    router: Option<RouterArgs>,
+}
+
+struct RouterArgs {
+    x: Tensor,
+    gate: u64,
+    shgate: u64,
+    logits: Tensor,
+    count: Tensor,
+    experts: usize,
+    norm: bool,
+}
+
+/// Whether [`MoeStep::compute`] takes the one-launch path (moe_fused).
+fn moe_fused_fits(t: usize, kk: usize, h: usize, n: usize) -> bool {
+    t >= 2 && t <= 8 && t * kk <= 64 && h % 64 == 0 && n % 32 == 0 && h / 64 <= MOE_FUSED_RANGES && moe_fused_enabled()
+}
+
+/// `CARBON_MOE_ROUTE_FUSED` (default on): moe_fused runs the router's blocks as its first tickets.
+fn moe_route_fused_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CARBON_MOE_ROUTE_FUSED").map_or(true, |v| v != "0"))
 }
 
 /// Whether [`MoeStep`] computes this block: K-quant experts whose sides are whole super-blocks.
@@ -331,8 +354,8 @@ fn moe_fused_counters(dev: &Device) -> Result<Tensor> {
     if let Some((_, t)) = v.iter().find(|(l, _)| *l == loc) {
         return Ok(t.clone());
     }
-    // moe_step.cu: MF_DOWN0 (67) counters before the column ranges
-    let t = Tensor::zeros(67 + MOE_FUSED_RANGES, DType::U32, dev)?;
+    // moe_step.cu: MF_DOWN0 (68) counters before the column ranges
+    let t = Tensor::zeros(68 + MOE_FUSED_RANGES, DType::U32, dev)?;
     v.push((loc, t.clone()));
     Ok(t)
 }
@@ -346,6 +369,20 @@ pub fn moe_step_enabled(dev: &Device) -> bool {
 impl<'a> MoeStep<'a> {
     /// Route `x [T, H]`: the caller then makes the routed experts resident and calls [`Self::compute`].
     pub fn route(table: &'a MoeTable, shared: Option<SharedExpert<'a>>, gate: &Tensor, x: &Tensor, top_k: usize, norm: bool) -> Result<Self> {
+        Self::route_deferred(table, shared, gate, x, top_k, norm, false)
+    }
+
+    /// [`Self::route`]; with `defer`, when [`Self::compute`] will be one launch, the routing runs in
+    /// that launch instead (so `route` is filled only after `compute`).
+    pub fn route_deferred(
+        table: &'a MoeTable,
+        shared: Option<SharedExpert<'a>>,
+        gate: &Tensor,
+        x: &Tensor,
+        top_k: usize,
+        norm: bool,
+        defer: bool,
+    ) -> Result<Self> {
         let (t, h) = x.dims2()?;
         let (dev, dtype, e) = (x.device(), x.dtype(), table.num_experts);
         let x = x.contiguous()?;
@@ -354,6 +391,18 @@ impl<'a> MoeStep<'a> {
         let logits = empty(t * (e + 1), DType::F32, dev)?;
         let count = table.route_counters(dev, t)?;
         let at = raw_ptr(&route)?;
+        if defer && moe_route_fused_enabled() && moe_fused_fits(t, top_k, h, table.inter) && h * 4 <= t * k::kq_prep_stride(h) * 4 {
+            let router = RouterArgs {
+                x,
+                gate: raw_ptr(gate)?,
+                shgate: shared.as_ref().map_or(Ok(0), |s| raw_ptr(s.gate))?,
+                logits,
+                count,
+                experts: e,
+                norm,
+            };
+            return Ok(Self { table, shared, prep, route, t, top_k, dtype, router: Some(router) });
+        }
         launch(
             dev,
             "carbon_moe_step",
@@ -376,11 +425,14 @@ impl<'a> MoeStep<'a> {
                 i(usize::from(norm)),
             ],
         )?;
-        Ok(Self { table, shared, prep, route, t, top_k, dtype })
+        Ok(Self { table, shared, prep, route, t, top_k, dtype, router: None })
     }
 
     /// The routed experts' weighted sum plus the gated shared expert, `[T, H]`.
     pub fn compute(&self) -> Result<Tensor> {
+        if self.router.is_some() && !moe_fused_fits(self.t, self.top_k, self.table.hidden, self.table.inter) {
+            candle_core::bail!("moe step: deferred routing without the fused launch");
+        }
         let (tb, t, kk) = (self.table, self.t, self.top_k);
         let (h, n) = (tb.hidden, tb.inter);
         let dev = self.route.device();
@@ -392,7 +444,7 @@ impl<'a> MoeStep<'a> {
         let act = empty(t * kt * stride, DType::F32, dev)?;
         let y = empty((t, h), self.dtype, dev)?;
         let ids = raw_ptr(&self.route)?;
-        if t >= 2 && t <= 8 && t * kk <= 64 && h % 64 == 0 && n % 32 == 0 && h / 64 <= MOE_FUSED_RANGES && moe_fused_enabled() {
+        if moe_fused_fits(t, kk, h, n) {
             // one launch: gate/up, down and the sum (moe_fused); same arithmetic as the three below
             let cnt = moe_fused_counters(dev)?;
             let part = empty((t * kk + t) * h, DType::F32, dev)?;
@@ -404,6 +456,8 @@ impl<'a> MoeStep<'a> {
                 .attribute(candle_core::cuda_backend::cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
                 .unwrap_or(64) as usize;
             let blocks = ((n / 32 + h / 64) * (t * kk + 1)).min(3 * sms);
+            let ra = self.router.as_ref();
+            let r = |f: &dyn Fn(&RouterArgs) -> Result<u64>| -> Result<A> { Ok(A::P(ra.map_or(Ok(0), f)?)) };
             let sh = |j: usize| A::I(self.shared.as_ref().map_or(0, |s| s.proj[j].kind as i32));
             launch_n(
                 dev,
@@ -434,6 +488,13 @@ impl<'a> MoeStep<'a> {
                     A::I(kind_dn),
                     sh(0),
                     sh(2),
+                    r(&|a| raw_ptr(&a.x))?,
+                    r(&|a| Ok(a.gate))?,
+                    r(&|a| Ok(a.shgate))?,
+                    r(&|a| raw_ptr(&a.logits))?,
+                    r(&|a| raw_ptr(&a.count))?,
+                    i(ra.map_or(0, |a| a.experts)),
+                    i(ra.map_or(0, |a| usize::from(a.norm))),
                 ],
             )?;
             return Ok(y);

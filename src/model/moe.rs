@@ -700,7 +700,7 @@ impl MoeBlock {
         if self.gate.bias().is_some() || !st::moe_step_supported(table, shared.as_ref(), self.gate.weight(), x.dtype(), self.top_k) {
             return Ok(None);
         }
-        let s = st::MoeStep::route(table, shared, self.gate.weight(), x, self.top_k, self.norm_topk)?;
+        let s = st::MoeStep::route_deferred(table, shared, self.gate.weight(), x, self.top_k, self.norm_topk, bank.is_none())?;
         if let Some((bank, row, table)) = bank {
             let pairs = x.dim(0)? * self.top_k;
             bank.ensure(row, table, &s.route.narrow(0, 0, 2 * pairs)?, pairs)?;

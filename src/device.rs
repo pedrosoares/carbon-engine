@@ -852,7 +852,7 @@ fn check_moe_kernels(d: &Device, dtype: DType, fmt: u8) -> candle_core::Result<(
             if !step::moe_step_supported(&table, Some(&s), &gw, dtype, k) {
                 candle_core::bail!("the MoE step kernels refuse this block");
             }
-            let st = step::MoeStep::route(&table, Some(s), &gw, x, k, true)?;
+            let st = step::MoeStep::route_deferred(&table, Some(s), &gw, x, k, true, true)?;
             Ok((st.compute()?.to_device(&cpu)?.to_dtype(DType::F32)?, st.route.to_vec1()?))
         };
         if !kc::kquant_exact() && step::moe_step_enabled(d) {
