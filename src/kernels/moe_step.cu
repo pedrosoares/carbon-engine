@@ -692,14 +692,18 @@ __device__ __forceinline__ void kug_unique64(const unsigned* ids, int P, unsigne
         if (lane == 0) *s_U = __popc(leads);
         return;
     }
+    // the ids once from L2 (other blocks of the launch may have written them), then shared memory
+    __shared__ unsigned s_ids[MF_MAXP];
     const int i = threadIdx.x;
+    if (i < P) s_ids[i] = __ldcg(ids + i);
+    __syncthreads();
     unsigned key = 0;
     bool lead = false;
     if (i < P) {
-        key = __ldcg(ids + i);
+        key = s_ids[i];
         lead = true;
         for (int j = 0; j < i; ++j)
-            if (__ldcg(ids + j) == key) { lead = false; break; }
+            if (s_ids[j] == key) { lead = false; break; }
         s_lead[i] = lead;
     }
     __syncthreads();
@@ -708,7 +712,7 @@ __device__ __forceinline__ void kug_unique64(const unsigned* ids, int P, unsigne
         for (int j = 0; j < i; ++j) u += s_lead[j];
         u64 m = 0;
         for (int j = i; j < P; ++j)
-            if (__ldcg(ids + j) == key) m |= 1ull << j;
+            if (s_ids[j] == key) m |= 1ull << j;
         s_e[u] = key;
         s_m[u] = m;
     }
