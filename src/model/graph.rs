@@ -195,6 +195,29 @@ mod imp {
                 })
         }
 
+        /// Replay this step's captured graph with `hb`'s tables ([`DeviceBatch::build_host`])
+        /// in one packed upload. `Ok(None)`: no graph ready to replay unchecked (the caller
+        /// takes [`Self::forward_graph`] with a device batch).
+        pub(in crate::model) fn forward_graph_packed(&self, meta: &BatchMeta, x: &Tensor, hb: &DeviceBatch) -> Result<Option<Tensor>> {
+            let bsz = meta.seqs.len();
+            if bsz == 0 || !meta.seqs.iter().all(|s| s.q_len == meta.seqs[0].q_len) || !meta.mrope_layout.is_empty() {
+                return Ok(None);
+            }
+            let s = self.graphs.0.lock();
+            if !s.requested || s.disabled {
+                return Ok(None);
+            }
+            let Some(e) = s.entries.get(&(bsz, meta.seqs[0].q_len)) else {
+                return Ok(None);
+            };
+            if e.validate > 0 || !e.batch.graph_fits(hb) || e.batch.upload_packed(hb).is_err() {
+                return Ok(None);
+            }
+            e.x_in.slice_set(&x.contiguous()?, 0, 0)?;
+            e.graph.launch()?;
+            Ok(Some(e.y_out.copy()?))
+        }
+
         /// Run this decode step through a CUDA graph. `Ok(None)`: not applicable, run eagerly.
         pub(in crate::model) fn forward_graph(
             &self,
@@ -242,10 +265,17 @@ mod imp {
                     None => None,
                 };
                 let run = || -> Result<Tensor> {
+                    let t0 = std::time::Instant::now();
                     e.x_in.slice_set(&x.contiguous()?, 0, 0)?;
                     e.batch.copy_from(b)?;
+                    crate::hostprof::add("v.copy_in", t0);
+                    let t0 = std::time::Instant::now();
                     e.graph.launch()?;
-                    Ok(e.y_out.copy()?)
+                    crate::hostprof::add("v.launch", t0);
+                    let t0 = std::time::Instant::now();
+                    let y = e.y_out.copy()?;
+                    crate::hostprof::add("v.y_out", t0);
+                    Ok(y)
                 };
                 let out = run().and_then(|y| match &reference {
                     Some(r) => {

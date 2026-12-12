@@ -638,12 +638,16 @@ impl Ple {
         if ids.len() != t * self.hasher.head_sizes.len() {
             bail!("PLE needs the batch's token ids");
         }
-        Ok(self
-            .table
-            .gather(&ids)?
-            .reshape((t, ()))?
-            .to_dtype(dtype)?
-            .to_device(device)?)
+        let t0 = std::time::Instant::now();
+        let g = self.table.gather(&ids)?;
+        crate::hostprof::add("ple.gather", t0);
+        let t0 = std::time::Instant::now();
+        let h = g.reshape((t, ()))?.to_dtype(dtype)?;
+        crate::hostprof::add("ple.cast", t0);
+        let t0 = std::time::Instant::now();
+        let r = h.to_device(device)?;
+        crate::hostprof::add("ple.upload", t0);
+        Ok(r)
     }
 
     /// `x [T, hc*hidden]` -> `x + ple(x)`, given this layer's embeddings from [`Self::embed`];

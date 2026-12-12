@@ -139,6 +139,28 @@ pub struct DeviceBatch {
     /// per token row, u32 `[T]`, the recurrent-state slot it leaves its state in, and its chain
     /// link (bit 0 fresh, bit 1 not the first row of its sequence, `>> 8` rows that follow).
     pub chain: Option<(Tensor, Tensor)>,
+    /// A static batch's packed-upload layout ([`Self::upload_packed`]), made on first use.
+    packer: std::sync::OnceLock<Packer>,
+}
+
+/// Where each table of a static batch comes from in one packed upload: a staging buffer of
+/// `[lens of the tables][each table's words at a fixed offset]` and the `batch_unpack` segment
+/// list that copies (or expands) them into the batch's tables.
+struct Packer {
+    stage: Tensor,
+    segs: Tensor,
+    /// Per table: offset in the stage (words) and capacity (source words).
+    offs: Vec<(usize, usize)>,
+}
+
+/// How `batch_unpack` fills a table: copy, repeat each word `w` times, or gather `w`-wide rows
+/// of a 2- or 4-byte table at the uploaded indices.
+#[derive(Clone, Copy)]
+enum Fill {
+    Copy,
+    Repeat(usize),
+    /// Row width, element bytes, and whether the rows come from the sin table (else cos).
+    Gather(usize, usize, bool),
 }
 
 impl DeviceBatch {
@@ -236,6 +258,7 @@ impl DeviceBatch {
                 Some((a, b)) => Some((a.copy()?, b.copy()?)),
                 None => None,
             },
+            packer: std::sync::OnceLock::new(),
         })
     }
 
@@ -248,6 +271,112 @@ impl DeviceBatch {
             }
             _ => false,
         }
+    }
+
+    /// The tables a packed upload fills, in order, and how (as a static batch fills them).
+    fn pack_tables(&self) -> Result<Vec<(&Tensor, Fill)>> {
+        let Some(pc) = &self.paged else {
+            bail!("batch has no fused decode tables");
+        };
+        let mut v = Vec::new();
+        if let Some(f) = &self.fresh {
+            v.push((f, Fill::Copy));
+        }
+        if let Some((steps, order)) = &self.substeps {
+            for s in steps {
+                v.push((&s.rows, Fill::Copy));
+                v.push((&s.state_idx, Fill::Copy));
+                v.push((&s.fresh, Fill::Copy));
+                if let Some(p) = &s.prev_idx {
+                    v.push((p, Fill::Copy));
+                }
+            }
+            v.push((order, Fill::Copy));
+        }
+        if let Some((a, b)) = &self.chain {
+            v.push((a, Fill::Copy));
+            v.push((b, Fill::Copy));
+        }
+        let (ct, st) = self.rotary.tables();
+        let w = self.cos.dims().last().copied().unwrap_or(1);
+        v.push((&self.cos, Fill::Gather(w, ct.dtype().size_in_bytes(), false)));
+        v.push((&self.sin, Fill::Gather(w, st.dtype().size_in_bytes(), true)));
+        v.push((&self.scatter_idx, Fill::Repeat(self.scatter_idx.dims().get(1).copied().unwrap_or(1))));
+        v.push((&self.state_idx, Fill::Copy));
+        v.push((&pc.starts, Fill::Copy));
+        v.push((&pc.slots, Fill::Copy));
+        Ok(v)
+    }
+
+    /// Overwrite this static batch's tables with `host`'s ([`Self::build_host`], same layout):
+    /// one upload and one kernel, where [`Self::copy_from`] makes some 20 copies.
+    #[cfg(feature = "cuda")]
+    pub fn upload_packed(&self, host: &DeviceBatch) -> Result<()> {
+        let mine = self.pack_tables()?;
+        let theirs = host.pack_tables()?;
+        let same = |a: Option<()>, b: Option<()>| a.is_some() == b.is_some();
+        if mine.len() != theirs.len()
+            || host.num_tokens != self.num_tokens
+            || !same(self.fresh.as_ref().map(|_| ()), host.fresh.as_ref().map(|_| ()))
+            || !same(self.chain.as_ref().map(|_| ()), host.chain.as_ref().map(|_| ()))
+            || self.ple_emb.len() != host.ple_emb.len()
+        {
+            bail!("batch does not fit the captured graph");
+        }
+        let pk = match self.packer.get() {
+            Some(p) => p,
+            None => {
+                let mut offs = Vec::with_capacity(mine.len());
+                let mut segs: Vec<u64> = Vec::with_capacity(4 * mine.len());
+                let mut off = mine.len();
+                let (ct, st) = self.rotary.tables();
+                for (t, fill) in &mine {
+                    let n = t.elem_count();
+                    let (kind, table, w, cap) = match *fill {
+                        Fill::Copy => (0u64, 0u64, 1usize, n),
+                        Fill::Repeat(w) => (1, 0, w, n / w.max(1)),
+                        Fill::Gather(w, es, sin) => {
+                            let tab = if sin { st } else { ct };
+                            (if es == 2 { 2 } else { 3 }, crate::kernels::cuda::device_address(tab)?, w, n / w.max(1))
+                        }
+                    };
+                    segs.extend_from_slice(&[crate::kernels::cuda::device_address(t)?, table, off as u64 | (kind << 32), w as u64]);
+                    offs.push((off, cap));
+                    off += cap;
+                }
+                let words: Vec<u32> = segs.iter().flat_map(|x| [*x as u32, (x >> 32) as u32]).collect();
+                let device = self.state_idx.device();
+                let p = Packer {
+                    stage: Tensor::zeros(off, DType::U32, device)?,
+                    segs: Tensor::from_vec(words, 8 * mine.len(), device)?,
+                    offs,
+                };
+                let _ = self.packer.set(p);
+                self.packer.get().expect("packer")
+            }
+        };
+        let mut buf = vec![0u32; pk.offs.last().map_or(0, |o| o.0)];
+        for (i, ((t, fill), &(off, cap))) in theirs.iter().zip(&pk.offs).enumerate() {
+            let words = t.flatten_all()?.to_vec1::<u32>()?;
+            let n = match fill {
+                // the host batch has the slots, not their broadcast
+                Fill::Repeat(w) if t.rank() == 2 => words.len() / w,
+                _ => words.len(),
+            };
+            if n > cap {
+                bail!("batch does not fit the captured graph");
+            }
+            buf[i] = n as u32;
+            if buf.len() < off + n {
+                buf.resize(off + n, 0);
+            }
+            buf[off..off + n].copy_from_slice(&words[..n]);
+        }
+        crate::kernels::cuda::batch_unpack(&pk.stage, &pk.segs, pk.offs.len(), &buf)?;
+        for (a, b) in self.ple_emb.iter().zip(&host.ple_emb) {
+            a.slice_set(b, 0, 0)?;
+        }
+        Ok(())
     }
 
     /// Overwrite this static batch's device tables in place with `o`'s (same batch size).
@@ -312,17 +441,42 @@ impl DeviceBatch {
         kv_width: usize,
         device: &Device,
     ) -> Result<Self> {
+        Self::build_in(meta, rotary, kv_width, device, false)
+    }
+
+    /// The tables [`Self::build`] makes for `device`, left on the host for
+    /// [`Self::upload_packed`] into a static batch: `cos` and `sin` hold the positions (u32
+    /// `[T]`) and `scatter_idx` the output slots (u32 `[T]`). No rope or images (mrope).
+    pub fn build_host(meta: &BatchMeta, rotary: &Rotary, kv_width: usize, device: &Device) -> Result<Self> {
+        if !meta.mrope.is_empty() {
+            bail!("packed batches have no multimodal rope");
+        }
+        Self::build_in(meta, rotary, kv_width, device, true)
+    }
+
+    fn build_in(meta: &BatchMeta, rotary: &Rotary, kv_width: usize, device: &Device, host: bool) -> Result<Self> {
         let t = meta.num_tokens();
-        let positions = Tensor::from_slice(&meta.positions, t, device)?;
+        // where the tables go (the layout still follows `device`)
+        let alloc = if host { &Device::Cpu } else { device };
         let max_pos = meta.positions.iter().copied().max().unwrap_or(0);
-        let (cos, sin) = if meta.mrope.is_empty() {
-            rotary.select(&positions, max_pos)?
+        let (cos, sin, scatter_idx) = if host {
+            if t > 0 && max_pos as usize >= rotary.max_positions() {
+                bail!("position {max_pos} exceeds the rope table ({}); raise --max-seq-len", rotary.max_positions());
+            }
+            let p = Tensor::from_slice(&meta.positions, t, alloc)?;
+            (p.clone(), p, Tensor::from_slice(&meta.out_loc, t, alloc)?)
         } else {
-            rotary.select_mrope(&meta.mrope, device)?
+            let positions = Tensor::from_slice(&meta.positions, t, device)?;
+            let (cos, sin) = if meta.mrope.is_empty() {
+                rotary.select(&positions, max_pos)?
+            } else {
+                rotary.select_mrope(&meta.mrope, device)?
+            };
+            let scatter_idx = Tensor::from_slice(&meta.out_loc, (t, 1), device)?
+                .broadcast_as((t, kv_width))?
+                .contiguous()?;
+            (cos, sin, scatter_idx)
         };
-        let scatter_idx = Tensor::from_slice(&meta.out_loc, (t, 1), device)?
-            .broadcast_as((t, kv_width))?
-            .contiguous()?;
 
         let b = meta.seqs.len();
         let lmax = meta.seqs.iter().map(|s| s.kv_len).max().unwrap_or(0);
@@ -359,8 +513,8 @@ impl DeviceBatch {
                 mask.extend(std::iter::repeat_n(MASK_VALUE, lmax - s.kv_len));
             }
             Some(DecodeCtx {
-                kv_idx: Tensor::from_vec(idx, b * lmax, device)?,
-                mask: Tensor::from_vec(mask, (b, 1, 1, lmax), device)?,
+                kv_idx: Tensor::from_vec(idx, b * lmax, alloc)?,
+                mask: Tensor::from_vec(mask, (b, 1, 1, lmax), alloc)?,
                 lmax,
             })
         } else {
@@ -402,8 +556,8 @@ impl DeviceBatch {
             }
             let n_starts = starts.len();
             Some(PagedCtx {
-                slots: Tensor::from_vec(slots.clone(), slots.len(), device)?,
-                starts: Tensor::from_vec(starts, n_starts, device)?,
+                slots: Tensor::from_vec(slots.clone(), slots.len(), alloc)?,
+                starts: Tensor::from_vec(starts, n_starts, alloc)?,
             })
         } else {
             None
@@ -433,14 +587,14 @@ impl DeviceBatch {
                 }
                 let n = rows.len();
                 steps.push(SubStep {
-                    rows: Tensor::from_vec(rows, n, device)?,
-                    state_idx: Tensor::from_vec(st, n, device)?,
-                    fresh: Tensor::from_vec(fr, n, device)?,
+                    rows: Tensor::from_vec(rows, n, alloc)?,
+                    state_idx: Tensor::from_vec(st, n, alloc)?,
+                    fresh: Tensor::from_vec(fr, n, alloc)?,
                     // always present for j > 0 (a captured graph needs the same shape every step)
-                    prev_idx: (j > 0).then(|| Tensor::from_vec(prev, n, device)).transpose()?,
+                    prev_idx: (j > 0).then(|| Tensor::from_vec(prev, n, alloc)).transpose()?,
                 });
             }
-            Some((steps, Tensor::from_vec(order, t, device)?))
+            Some((steps, Tensor::from_vec(order, t, alloc)?))
         } else {
             None
         };
@@ -456,7 +610,7 @@ impl DeviceBatch {
                     });
                 }
             }
-            Some((Tensor::from_vec(slots, t, device)?, Tensor::from_vec(links, t, device)?))
+            Some((Tensor::from_vec(slots, t, alloc)?, Tensor::from_vec(links, t, alloc)?))
         } else {
             None
         };
@@ -486,9 +640,9 @@ impl DeviceBatch {
             let n = slots.len();
             let nt = tiles.len();
             Some(PrefillCtx {
-                slots: Tensor::from_vec(slots, n, device)?,
-                seqinfo: Tensor::from_vec(seqinfo, b * 4, device)?,
-                tiles: Tensor::from_vec(tiles, nt, device)?,
+                slots: Tensor::from_vec(slots, n, alloc)?,
+                seqinfo: Tensor::from_vec(seqinfo, b * 4, alloc)?,
+                tiles: Tensor::from_vec(tiles, nt, alloc)?,
             })
         } else {
             None
@@ -500,7 +654,7 @@ impl DeviceBatch {
                 .iter()
                 .map(|s| u32::from(s.kv_len == s.q_len))
                 .collect();
-            Some(Tensor::from_vec(f, b, device)?)
+            Some(Tensor::from_vec(f, b, alloc)?)
         } else {
             None
         };
@@ -514,7 +668,7 @@ impl DeviceBatch {
             decode,
             paged,
             prefill,
-            state_idx: Tensor::from_vec(state_slots, b, device)?,
+            state_idx: Tensor::from_vec(state_slots, b, alloc)?,
             starts: meta.seqs.iter().map(|s| s.kv_len == s.q_len).collect(),
             fresh,
             tokens: meta.tokens.clone(),
@@ -524,6 +678,7 @@ impl DeviceBatch {
             ple_emb: vec![],
             substeps,
             chain,
+            packer: std::sync::OnceLock::new(),
         })
     }
 }

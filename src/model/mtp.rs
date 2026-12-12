@@ -242,22 +242,39 @@ impl FlashMtp {
         }
         let kvg = self.kv.read();
         let kv = kvg.as_ref().context("MTP KV pool not allocated")?;
-        let b = DeviceBatch::build(meta, &self.rotary, self.kv_width, &self.device)?;
         let key = (meta.seqs.len(), q, rows.len());
         let rows_t = Tensor::from_slice(rows, rows.len(), &self.device)?;
         let hidden = hidden.to_device(&self.device)?.to_dtype(self.dtype)?.contiguous()?;
         let emb = next_emb.to_device(&self.device)?.to_dtype(self.dtype)?.contiguous()?;
         if let Some(e) = g.entries.get(&key) {
-            if !e.batch.graph_fits(&b) {
-                return Ok(None);
+            // replay: the tables in one packed upload (the device batch only if that fails)
+            let t0 = std::time::Instant::now();
+            let packed = packed_batches()
+                && DeviceBatch::build_host(meta, &self.rotary, self.kv_width, &self.device)
+                    .and_then(|h| if e.batch.graph_fits(&h) { e.batch.upload_packed(&h).map(|_| true) } else { Ok(false) })
+                    .unwrap_or(false);
+            crate::hostprof::add("d.build", t0);
+            let t0 = std::time::Instant::now();
+            if !packed {
+                let b = DeviceBatch::build(meta, &self.rotary, self.kv_width, &self.device)?;
+                if !e.batch.graph_fits(&b) {
+                    return Ok(None);
+                }
+                e.batch.copy_from(&b)?;
             }
             e.h_in.slice_set(&hidden, 0, 0)?;
             e.e_in.slice_set(&emb, 0, 0)?;
             e.r_in.slice_set(&rows_t, 0, 0)?;
-            e.batch.copy_from(&b)?;
+            crate::hostprof::add("d.copy_in", t0);
+            let t0 = std::time::Instant::now();
             e.graph.launch()?;
-            return Ok(Some((e.picks.copy()?, e.multi.copy()?)));
+            crate::hostprof::add("d.launch", t0);
+            let t0 = std::time::Instant::now();
+            let r = (e.picks.copy()?, e.multi.copy()?);
+            crate::hostprof::add("d.out", t0);
+            return Ok(Some(r));
         }
+        let b = DeviceBatch::build(meta, &self.rotary, self.kv_width, &self.device)?;
         // as for the main graphs: candle's operand uploads come from a device cache while captured
         let _htod = dev.enable_cuda_graph_htod_cache();
         let seen = g.seen.entry(key).or_insert(0);
@@ -658,4 +675,11 @@ mod graphs {
 
     // CudaGraph holds raw driver handles; every use goes through the mutex.
     unsafe impl Send for MtpGraphs {}
+}
+
+/// Replayed steps upload their batch tables packed (`CARBON_PACKED_BATCH=0`: one copy each).
+#[cfg(feature = "cuda")]
+pub(crate) fn packed_batches() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CARBON_PACKED_BATCH").map_or(true, |v| v != "0"))
 }

@@ -741,10 +741,39 @@ impl LayerStack {
         {
             bail!("KV cache not allocated for layers {:?}", self.range);
         }
+        // a captured step: its tables in one packed upload
+        #[cfg(feature = "cuda")]
+        let mut ple_emb = vec![];
+        #[cfg(feature = "cuda")]
+        if p.device.is_cuda() && self.comm.world() == 1 && mtp::packed_batches() {
+            let t0 = std::time::Instant::now();
+            if let Ok(mut hb) = DeviceBatch::build_host(meta, &self.rotary, self.kv_width, &p.device) {
+                crate::hostprof::add("v.build", t0);
+                let t0 = std::time::Instant::now();
+                for l in &self.layers {
+                    if let Residual::Hyper { ple: Some(pi), .. } = &l.residual {
+                        hb.ple_emb.push(pi.0.embed(&hb, &p.device, p.dtype)?);
+                    }
+                }
+                crate::hostprof::add("v.ple", t0);
+                if let Some(y) = self.forward_graph_packed(meta, &x, &hb)? {
+                    return Ok(y);
+                }
+                ple_emb = std::mem::take(&mut hb.ple_emb);
+            }
+        }
+        let t0 = std::time::Instant::now();
         let mut b = DeviceBatch::build(meta, &self.rotary, self.kv_width, &p.device)?;
-        for l in &self.layers {
-            if let Residual::Hyper { ple: Some(pi), .. } = &l.residual {
-                b.ple_emb.push(pi.0.embed(&b, &p.device, p.dtype)?);
+        crate::hostprof::add("v.build", t0);
+        #[cfg(feature = "cuda")]
+        {
+            b.ple_emb = ple_emb;
+        }
+        if b.ple_emb.is_empty() {
+            for l in &self.layers {
+                if let Residual::Hyper { ple: Some(pi), .. } = &l.residual {
+                    b.ple_emb.push(pi.0.embed(&b, &p.device, p.dtype)?);
+                }
             }
         }
         #[cfg(feature = "cuda")]

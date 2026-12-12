@@ -418,6 +418,8 @@ pub struct Scheduler {
     decode_rate: RateWindow,
     /// When the last step's tokens were sampled (for `host_gap_us`).
     last_step_end: Option<Instant>,
+    prof_mark: Option<Instant>,
+    prof_meta_start: Option<Instant>,
     prefill_rate: RateWindow,
     last_was_prefill: bool,
     pending_rebuild: Option<(RebuildRequest, oneshot::Sender<Result<(), String>>)>,
@@ -473,6 +475,8 @@ pub fn spawn(engine: Engine, mut cfg: SchedulerConfig) -> Result<EngineHandle> {
         stats: SchedulerStats::default(),
         decode_rate: RateWindow::default(),
         last_step_end: None,
+        prof_mark: None,
+        prof_meta_start: None,
         prefill_rate: RateWindow::default(),
         last_was_prefill: false,
         pending_rebuild: None,
@@ -949,6 +953,7 @@ impl Scheduler {
     /// With `--ngram-spec` the drafts come from the request's own tokens (`ngram::draft`) just
     /// before the step, and nothing is drafted after it.
     fn spec_decode_step(&mut self) -> bool {
+        self.prof_meta_start = Some(Instant::now());
         let ngram = self.engine.ngram_spec();
         if !(self.engine.mtp_speculates() || ngram.is_some()) || self.cfg.anchor_token.is_some() {
             return false;
@@ -1055,10 +1060,26 @@ impl Scheduler {
         let samplers: Vec<usize> = idxs.iter().flat_map(|&i| std::iter::repeat_n(i, k)).collect();
         let t0 = Instant::now();
         self.stats.steps += 1;
+        if crate::hostprof::on() {
+            if let Some(prev) = self.prof_mark.take() {
+                crate::hostprof::add("s.between", prev);
+            }
+            crate::hostprof::add("s.build_meta", self.prof_meta_start.unwrap_or(t0));
+            if self.stats.steps % 100 == 0 {
+                tracing::info!("hostprof per step: {}", crate::hostprof::dump(100));
+            }
+        }
         let result = self
             .engine
             .forward_hidden(meta.clone(), &tokens, &rows)
-            .and_then(|(logits, hidden)| Ok((self.sample_rows(&logits, &samplers)?, hidden)));
+            .and_then(|(logits, hidden)| {
+                let ts = Instant::now();
+                let r = self.sample_rows(&logits, &samplers)?;
+                crate::hostprof::add("v.sample", ts);
+                Ok((r, hidden))
+            });
+        crate::hostprof::add("s.verify_total", t0);
+        let tpost = Instant::now();
         let (toks, hidden) = match result {
             Ok(x) => x,
             Err(e) => {
@@ -1191,9 +1212,14 @@ impl Scheduler {
             return true;
         }
         // the head over every row (its KV for the kept positions), drafting from the last kept one
+        crate::hostprof::add("s.accept", tpost);
         let td = Instant::now();
         let drafted = self.mtp_redraft(&meta, &hidden, &toks, &draft_rows, &idxs);
+        crate::hostprof::add("s.redraft_total", td);
         let ms = td.elapsed().as_secs_f64() * 1e3;
+        if crate::hostprof::on() {
+            self.prof_mark = Some(Instant::now());
+        }
         if let Err(e) = drafted {
             tracing::warn!("mtp draft failed: {e:#}");
             for &i in &idxs {

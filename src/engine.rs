@@ -579,15 +579,22 @@ impl Engine {
         inject: &[(usize, Tensor)],
     ) -> Result<(Tensor, Tensor)> {
         debug_assert!(meta.validate().is_ok());
+        let t0 = std::time::Instant::now();
         let mut hidden = self.head.embed_with(tokens, inject)?;
+        crate::hostprof::add("v.embed", t0);
+        let t0 = std::time::Instant::now();
         for s in &self.stages {
             hidden = s.forward(&meta, hidden)?;
         }
+        crate::hostprof::add("v.stages", t0);
         if sample_rows.is_empty() {
             let z = Tensor::zeros((0, self.cfg.vocab_size), DType::F32, &self.head.device)?;
             return Ok((z, hidden));
         }
-        Ok((self.head.logits(&hidden, sample_rows)?, hidden))
+        let t0 = std::time::Instant::now();
+        let l = self.head.logits(&hidden, sample_rows)?;
+        crate::hostprof::add("v.logits", t0);
+        Ok((l, hidden))
     }
 
     /// Run the vision tower on one image: its language-model tokens `[n, hidden]` on the head
@@ -681,17 +688,24 @@ impl Engine {
         scored: bool,
     ) -> Result<(Vec<u32>, Vec<f32>, Tensor)> {
         let m = self.mtp.as_ref().context("no MTP head")?;
+        let t0 = std::time::Instant::now();
         let emb = self.head.embed_single(next)?;
+        crate::hostprof::add("d.embed", t0);
         #[cfg(feature = "cuda")]
         if let (true, Some(f)) = (self.cuda_graphs, m.flash()) {
             let post = |mixed: &Tensor| -> Result<Tensor> {
                 let (logits, _) = self.head.project_draft(mixed)?;
                 Ok(crate::kernels::cuda::logit_pick_dev(&logits)?)
             };
-            if let Some((picks, multi)) = f.draft_graphed(meta, hidden, &emb, rows, &post)? {
+            let t0 = std::time::Instant::now();
+            let dg = f.draft_graphed(meta, hidden, &emb, rows, &post)?;
+            crate::hostprof::add("d.graphed", t0);
+            if let Some((picks, multi)) = dg {
                 let vocab = self.head.draft_ids();
-                let (ids, probs) = picks
-                    .to_vec2::<f32>()?
+                let t0 = std::time::Instant::now();
+                let pv = picks.to_vec2::<f32>()?;
+                crate::hostprof::add("d.readback", t0);
+                let (ids, probs) = pv
                     .into_iter()
                     .map(|r| (vocab.map_or(r[0].to_bits(), |v| v[r[0].to_bits() as usize]), r[1]))
                     .unzip();

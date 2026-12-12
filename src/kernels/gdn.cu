@@ -37,6 +37,7 @@ __device__ float gdn_block_sum(float v, float* red) {
 // idx[b + j] (rejected drafts roll back by dropping slots), and the state stays in registers
 // between the tokens.
 #define GDN_MAX_KM1 8
+#define GDN_MAXB 8  // most rows of one multi-token chain
 
 // qkv [B, C]; conv pool [slots, KM1 * C]; taps [KM1 + 1, C]; act [B, C] f32.
 template <class D>
@@ -49,16 +50,24 @@ __device__ void gdn_conv(const typename D::T* qkv, typename D::T* pool, const un
         if (link & 2u) continue;
         int len = 1 + (int)(link >> 8);
         bool zero = (link & 1u) != 0;
-        float p[GDN_MAX_KM1];
+        float p[GDN_MAX_KM1], tp[GDN_MAX_KM1 + 1], xs[GDN_MAXB];
         const typename D::T* src = pool + (long)idx[b] * KM1 * C;
+        // every load before the first store (the chain's rows write the state slots in turn):
+        // a verify step's 4 tokens then wait for memory once
 #pragma unroll
         for (int j = 0; j < GDN_MAX_KM1; ++j) p[j] = (j < KM1 && !zero) ? D::load(src, (long)j * C + c) : 0.0f;
-        for (int tk = 0; tk < len; ++tk) {
-            float x = D::load(qkv, i + (long)tk * C);
-            float acc = D::load(taps, (long)KM1 * C + c) * x;
+#pragma unroll
+        for (int j = 0; j <= GDN_MAX_KM1; ++j) tp[j] = j <= KM1 ? D::load(taps, (long)j * C + c) : 0.0f;
+#pragma unroll
+        for (int tk = 0; tk < GDN_MAXB; ++tk) xs[tk] = tk < len ? D::load(qkv, i + (long)tk * C) : 0.0f;
+#pragma unroll
+        for (int tk = 0; tk < GDN_MAXB; ++tk) {
+            if (tk >= len) break;
+            float x = xs[tk];
+            float acc = tp[KM1] * x;
 #pragma unroll
             for (int j = 0; j < GDN_MAX_KM1; ++j)
-                if (j < KM1) acc += D::load(taps, (long)j * C + c) * p[j];
+                if (j < KM1) acc += tp[j] * p[j];
             // shift: state rows become [prev[1..], x]
 #pragma unroll
             for (int j = 0; j + 1 < GDN_MAX_KM1; ++j)
@@ -217,7 +226,6 @@ __device__ void gdn_step(const float* act, const typename D::T* z, const typenam
 // once; the recurrence then needs one barrier per token (its partial sums double-buffered) and
 // the outputs are summed after it: a 4-token step took 1.8x as long with ~7 barriers per token.
 #define GDN_CS 4
-#define GDN_MAXB 8
 template <class D>
 __device__ void gdn_step_cs(const float* act, const typename D::T* z, const typename D::T* braw,
                              const typename D::T* araw, float* ssm, const unsigned* idx, const unsigned* fresh,

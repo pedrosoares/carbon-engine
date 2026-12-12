@@ -293,6 +293,11 @@ impl Rotary {
         Ok((cos.unwrap(), sin.unwrap()))
     }
 
+    /// Positions the tables cover.
+    pub fn max_positions(&self) -> usize {
+        self.max_pos
+    }
+
     /// The whole `[max_pos, rotary_dim/2]` cos and sin tables.
     /// Interleaved mRoPE: the `[h, w]` sections (frequency f < 3 * s reads that axis).
     pub fn mrope_hw(&self) -> Option<[usize; 2]> {

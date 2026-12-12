@@ -2573,6 +2573,49 @@ pub fn moe_grouped(
     Ok(())
 }
 
+fn pack_ptx() -> CResult<&'static str> {
+    static PTX: OnceLock<Result<String, String>> = OnceLock::new();
+    PTX.get_or_init(|| {
+        let opts = CompileOptions {
+            arch: Some(super::pdl::arch(70)),
+            ..Default::default()
+        };
+        compile_ptx_with_opts(include_str!("pack.cu"), opts)
+            .map(|p| p.to_src())
+            .map_err(|e| format!("{e:?}"))
+    })
+    .as_ref()
+    .map(|s| s.as_str())
+    .map_err(|e| candle_core::Error::Msg(format!("NVRTC failed to compile carbon pack: {e}")))
+}
+
+/// Upload `words` to the start of `stage` (u32) and expand them into a static batch's tables
+/// per `segs` (`nseg` segments, see pack.cu).
+pub fn batch_unpack(stage: &Tensor, segs: &Tensor, nseg: usize, words: &[u32]) -> CResult<()> {
+    let candle_core::Device::Cuda(dev) = stage.device() else {
+        candle_core::bail!("batch_unpack: not a CUDA tensor")
+    };
+    if words.len() > stage.elem_count() || stage.dtype() != DType::U32 {
+        candle_core::bail!("batch_unpack: {} words for a stage of {}", words.len(), stage.elem_count());
+    }
+    let stream = dev.cuda_stream();
+    let (mut st, mut sg, mut n) = (raw_ptr(stage)?, raw_ptr(segs)?, nseg as i32);
+    check(
+        unsafe { sys::cuMemcpyHtoDAsync_v2(st, words.as_ptr() as *const std::ffi::c_void, words.len() * 4, stream.cu_stream()) },
+        "uploading a packed batch",
+    )?;
+    let f = dev.get_or_load_custom_func("batch_unpack", "carbon_pack", pack_ptx()?)?;
+    let mut params: [*mut std::ffi::c_void; 3] = [
+        &mut st as *mut u64 as *mut _,
+        &mut sg as *mut u64 as *mut _,
+        &mut n as *mut i32 as *mut _,
+    ];
+    check(
+        unsafe { sys::cuLaunchKernel(f.cu_function(), 8, nseg as u32, 1, 256, 1, 1, 0, stream.cu_stream(), params.as_mut_ptr(), std::ptr::null_mut()) },
+        "launching batch_unpack",
+    )
+}
+
 /// Device address of a contiguous CUDA tensor (start of its view).
 pub fn device_address(t: &Tensor) -> CResult<u64> {
     raw_ptr(t)
@@ -2736,7 +2779,10 @@ impl candle_core::CustomOp1 for GdnDecode<'_> {
                 bld.arg(&b32);
                 bld.arg(&c32);
                 bld.arg(&km1_32);
-                unsafe { bld.launch(grid_stride(b * c)) }.w()?;
+                // 64-thread blocks: a multi-token step's work is in its chains' first rows,
+                // which 256-thread blocks packed onto a fifth of the GPU
+                let conv_cfg = LaunchConfig { grid_dim: ((b * c).div_ceil(64) as u32, 1, 1), block_dim: (64, 1, 1), shared_mem_bytes: 0 };
+                unsafe { bld.launch(conv_cfg) }.w()?;
 
                 let (zv, bv, av, nv) = (
                     z.view::<$ty>()?,
