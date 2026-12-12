@@ -323,7 +323,16 @@ struct RouterArgs {
 
 /// Whether [`MoeStep::compute`] takes the one-launch path (moe_fused).
 fn moe_fused_fits(t: usize, kk: usize, h: usize, n: usize) -> bool {
-    t >= 2 && t <= 8 && t * kk <= 64 && h % 64 == 0 && n % 32 == 0 && h / 64 <= MOE_FUSED_RANGES && moe_fused_enabled()
+    // more than 8 rows: two token groups of at most 8 (moe_step.cu), each with at most 64 pairs
+    let group = if t > 8 { t.div_ceil(2) } else { t };
+    t >= 2 && t <= 16 && group * kk <= 64 && h % 64 == 0 && n % 32 == 0 && h / 64 <= MOE_FUSED_RANGES && moe_fused_enabled()
+}
+
+/// Whether [`MoeStep`] takes `t` rows with `top_k` experts in one fused launch (wider steps run
+/// in pieces).
+pub fn moe_fused_rows(t: usize, top_k: usize) -> bool {
+    let group = if t > 8 { t.div_ceil(2) } else { t };
+    t <= 16 && group * top_k <= 64 && moe_fused_enabled()
 }
 
 /// `CARBON_MOE_ROUTE_FUSED` (default on): moe_fused runs the router's blocks as its first tickets.
@@ -378,8 +387,8 @@ fn moe_fused_counters(dev: &Device) -> Result<Tensor> {
     if let Some((_, t)) = v.iter().find(|(l, _)| *l == loc) {
         return Ok(t.clone());
     }
-    // moe_step.cu: MF_DOWN0 (68) counters before the column ranges
-    let t = Tensor::zeros(68 + MOE_FUSED_RANGES, DType::U32, dev)?;
+    // moe_step.cu: MF_DOWN0 (2 + 2 * 65 + 1) counters before the column ranges
+    let t = Tensor::zeros(133 + MOE_FUSED_RANGES, DType::U32, dev)?;
     v.push((loc, t.clone()));
     Ok(t)
 }
@@ -415,7 +424,7 @@ impl<'a> MoeStep<'a> {
         let logits = empty(t * (e + 1), DType::F32, dev)?;
         let count = table.route_counters(dev, t)?;
         let at = raw_ptr(&route)?;
-        if defer && moe_route_fused_enabled() && moe_fused_fits(t, top_k, h, table.inter) && h * 4 <= t * k::kq_prep_stride(h) * 4 {
+        if defer && moe_route_fused_enabled() && moe_fused_fits(t, top_k, h, table.inter) && h * 4 <= t.min(8) * k::kq_prep_stride(h) * 4 {
             let router = RouterArgs {
                 x,
                 gate: raw_ptr(gate)?,
@@ -487,11 +496,11 @@ impl<'a> MoeStep<'a> {
                 dev,
                 "carbon_moe_step",
                 moe_step_ptx()?,
-                &format!("moe_fused_{}", k::suffix(self.dtype)?),
+                &format!("moe_fused{}_{}", if t > 8 { "2" } else { "" }, k::suffix(self.dtype)?),
                 (blocks, 1),
                 256,
                 // gate/up stages the tokens' inputs, down their activations
-                t * k::kq_prep_stride(h).max(stride) * 4,
+                t.min(8) * k::kq_prep_stride(h).max(stride) * 4,
                 &[
                     p(&tb.tab)?,
                     p(&self.prep)?,

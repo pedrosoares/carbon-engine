@@ -918,6 +918,18 @@ fn check_moe_kernels(d: &Device, dtype: DType, fmt: u8) -> candle_core::Result<(
                     candle_core::bail!("moe step: a token alone differs from the same token in a longer step");
                 }
             }
+            // 9 to 16 rows (two token groups in one launch) against two launches of the halves
+            for tw in [10usize, 13] {
+                let xw = (Tensor::randn(0f32, 1.0, (tw, h), &cpu)?.to_dtype(dtype)?.to_device(d)? * 0.3)?;
+                let (yw, _) = run(&xw)?;
+                let n = tw.div_ceil(2);
+                let (ya, _) = run(&xw.narrow(0, 0, n)?.copy()?)?;
+                let (yb, _) = run(&xw.narrow(0, n, tw - n)?.copy()?)?;
+                let halves = Tensor::cat(&[ya, yb], 0)?;
+                if (yw - halves)?.abs()?.max_all()?.to_scalar::<f32>()? != 0.0 {
+                    candle_core::bail!("moe step: {tw} rows in one launch differ from its halves");
+                }
+            }
         }
     }
     let x = x.to_dtype(DType::F32)?;

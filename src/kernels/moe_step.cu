@@ -930,8 +930,10 @@ DEFINE_MOE_STEP(f16, F16)
 // The last block to finish clears the counters for the next launch.
 // cnt: [0] ticket, [1] finished, [2, 2 + 65) gate/up blocks done per slot, [67, 67 + H / 64) down
 // blocks done per column range. 256 threads; shared T * KQ_PREP_STRIDE(H) words.
-#define MF_ROUTED (2 + MF_MAXP + 1)
-#define MF_DOWN0 (2 + MF_MAXP + 2)
+// slot counters: up to 2 token groups of (shared expert + MF_MAXP routed experts)
+#define MF_NSLOT (2 * (MF_MAXP + 1))
+#define MF_ROUTED (2 + MF_NSLOT)
+#define MF_DOWN0 (2 + MF_NSLOT + 1)
 __device__ __forceinline__ unsigned mf_load_acquire(const unsigned* p) {
     unsigned v;
 #if defined(CARBON_HIP)
@@ -951,28 +953,56 @@ struct MfRoute {  // moe_router's arguments, when moe_fused routes the step itse
     int* count;
     int E, norm;
 };
-template <class D>
+template <class D, int NGM = 1>
 __device__ void moe_fused(const u64* tab, const float* prep, const unsigned* ids, const u8* shg, const u8* shu,
                           const u8* shd, float* act, float* part, typename D::T* yout, unsigned* cnt, int T, int K,
                           int KT, int I, int H, int kind, int kind_dn, int skind, int skind_dn,
                           const MfRoute& rt) {
     extern __shared__ uint4 mf_sp[];
-    __shared__ unsigned grid[512], s_e[MF_MAXP];
-    __shared__ u64 s_m[MF_MAXP];
+    __shared__ unsigned grid[512], s_e[NGM][MF_MAXP];
+    __shared__ u64 s_m[NGM][MF_MAXP];
     __shared__ int s_lead[MF_MAXP];
-    __shared__ int s_U, s_ticket, src[8], dst[8], s_n, s_last;
+    __shared__ int s_U[NGM], s_ticket, src[8], dst[8], s_n, s_last;
     __shared__ float so[8 * 32];
     const int P = T * K, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int gub = I / 32, nhb = H / 64;
     const bool has_sh = shg != 0;
+    // more than 8 tokens: two groups (tokens [0, T0) and [T0, T)), each with its own slots, as two
+    // launches of at most 8 tokens would run them; slots: the groups' shared experts, then group
+    // 0's routed experts, then group 1's
+    // (NGM = 1: one group, the kernel the steps of at most 8 tokens run)
+    const int NG = (NGM == 2 && T > 8) ? 2 : 1, T0 = NGM == 1 ? T : (T + NG - 1) / NG;
     // with rt.x: the router's row blocks are the first R tickets (moe_router_t), then the shared
     // expert's gate/up (which needs no routing); a block's first later ticket waits until every
     // token is routed (cnt[MF_ROUTED] == T: those tickets were all taken before, by running blocks)
     const int nbx = rt.x ? (rt.E + 1 + MR_WARPS - 1) / MR_WARPS : 0, R = nbx * T;
     // tickets only for the step's live slots: S = the distinct experts (+ the shared one)
-    const int sh0 = has_sh ? 1 : 0;
-    int U = 0, S = 0, ngl = 0, ntot = 0x7fffffff;
+    const int sh0 = has_sh ? 1 : 0, NSH = NG * sh0;
+    int U0 = 0, U1 = 0, S = 0, ngl = 0, ntot = 0x7fffffff;
     bool routed = false;
+    // slot ys -> group g, the group's slot y (its P for the shared expert), and the group's tokens
+    auto slot = [&](int ys, int& g, int& y, int& tok0, int& Tg) {
+        if (ys < NSH) {
+            g = ys;
+        } else {
+            const int e = ys - NSH;
+            g = (NGM == 2 && NG == 2 && e >= U0) ? 1 : 0;
+        }
+        if (NGM == 1) g = 0;
+        tok0 = g * T0;
+        Tg = g == 0 ? T0 : T - T0;
+        y = ys < NSH ? Tg * K : ys - NSH - (g ? U0 : 0);
+    };
+    // the slot's tokens (kug_tokens64 on the group), as rows of the whole step
+    auto tokens = [&](int g, int y, int tok0, int Tg) {
+        const int Pg = Tg * K;
+        kug_tokens64(s_e[g], s_m[g], g ? U1 : U0, y, Tg, K, KT, src, dst, &s_n);
+        if (NGM == 1) return;
+        for (int q = 0; q < s_n; ++q) {
+            src[q] += tok0 * KT;
+            dst[q] = y == Pg ? P + tok0 + (dst[q] - Pg) : dst[q] + tok0 * K;
+        }
+    };
     for (;;) {
     if (tid == 0) s_ticket = (int)atomicAdd(&cnt[0], 1u);
     __syncthreads();
@@ -985,14 +1015,17 @@ __device__ void moe_fused(const u64* tab, const float* prep, const unsigned* ids
         continue;
     }
     const int ticket = traw - R;
-    if (!routed && ticket >= gub * sh0) {
+    if (!routed && ticket >= gub * NSH) {
         if (rt.x && tid == 0)
             while (mf_load_acquire(&cnt[MF_ROUTED]) < (unsigned)T) __nanosleep(64);
         __syncthreads();
-        kug_unique64(ids, P, s_e, s_m, &s_U, s_lead);
-        __syncthreads();
-        U = s_U;
-        S = U + sh0;
+        for (int g = 0; g < (NGM == 1 ? 1 : NG); ++g) {
+            kug_unique64(ids + g * T0 * K, (g == 0 ? T0 : T - T0) * K, s_e[g], s_m[g], &s_U[g], s_lead);
+            __syncthreads();
+        }
+        U0 = s_U[0];
+        U1 = (NGM == 2 && NG == 2) ? s_U[NGM - 1] : 0;
+        S = NSH + U0 + U1;
         ngl = gub * S;
         ntot = ngl + nhb * S;
         routed = true;
@@ -1002,13 +1035,15 @@ __device__ void moe_fused(const u64* tab, const float* prep, const unsigned* ids
         // ---- gate/up: slot y, features bx * 32 .. + 32 ----
         // slot order: the shared expert first (its blocks read the most: Q8 rows), then the routed experts
         const int ys = ticket / gub, bx = ticket % gub;
-        const int y = ys < sh0 ? P : ys - sh0;
+        int g, y, tok0, Tg;
+        slot(ys, g, y, tok0, Tg);
+        const bool sh = ys < NSH;
         const bool live = true;
         if (live) {
-            if (tid == 0) kug_tokens64(s_e, s_m, U, y, T, K, KT, src, dst, &s_n);
-            const u8* G = y == P ? shg : (const u8*)tab[(long)s_e[y] * 6];
-            const u8* Uw = y == P ? shu : (const u8*)tab[(long)s_e[y] * 6 + 2];
-            const int kd = y == P ? skind : kind, stride4 = KQ_PREP_STRIDE(H) / 4;
+            if (tid == 0) tokens(g, y, tok0, Tg);
+            const u8* G = sh ? shg : (const u8*)tab[(long)s_e[g][y] * 6];
+            const u8* Uw = sh ? shu : (const u8*)tab[(long)s_e[g][y] * 6 + 2];
+            const int kd = sh ? skind : kind, stride4 = KQ_PREP_STRIDE(H) / 4;
             __syncthreads();
             const int n = s_n;
             for (int q = 0; q < n; ++q) {
@@ -1027,20 +1062,22 @@ __device__ void moe_fused(const u64* tab, const float* prep, const unsigned* ids
             __syncthreads();
             if (tid == 0) {
                 __threadfence();
-                atomicAdd(&cnt[2 + y], 1u);
+                atomicAdd(&cnt[2 + ys], 1u);
             }
         }
     } else {
         // ---- down: slot y, rows hb * 64 .. + 64 ----
         const int dt = ticket - ngl, ys = dt / nhb, hb = dt % nhb;
-        const int y = ys < sh0 ? P : ys - sh0;
+        int g, y, tok0, Tg;
+        slot(ys, g, y, tok0, Tg);
+        const bool sh = ys < NSH;
         const bool live = true;
         if (live) {
-            if (tid == 0) kug_tokens64(s_e, s_m, U, y, T, K, KT, src, dst, &s_n);
-            const u8* W = y == P ? shd : (const u8*)tab[(long)s_e[y] * 6 + 4];
-            const int kd = y == P ? skind_dn : kind_dn, stride4 = KQ_PREP_STRIDE(I) / 4;
+            if (tid == 0) tokens(g, y, tok0, Tg);
+            const u8* W = sh ? shd : (const u8*)tab[(long)s_e[g][y] * 6 + 4];
+            const int kd = sh ? skind_dn : kind_dn, stride4 = KQ_PREP_STRIDE(I) / 4;
             if (tid == 0)
-                while (mf_load_acquire(&cnt[2 + y]) < (unsigned)gub) {
+                while (mf_load_acquire(&cnt[2 + ys]) < (unsigned)gub) {
 #if !defined(CARBON_HIP)
                     __nanosleep(64);
 #endif
@@ -1086,7 +1123,7 @@ __device__ void moe_fused(const u64* tab, const float* prep, const unsigned* ids
             __syncthreads();
             if (tid == 0) {
                 __threadfence();
-                const unsigned want = (unsigned)(U + (has_sh ? 1 : 0));
+                const unsigned want = (unsigned)S;
                 s_last = atomicAdd(&cnt[MF_DOWN0 + hb], 1u) + 1u == want;
             }
             __syncthreads();
@@ -1128,6 +1165,15 @@ __device__ void moe_fused(const u64* tab, const float* prep, const unsigned* ids
         const MfRoute rt{rx, rgate, rshg, rlg, rcount, rE, rnorm};                                               \
         moe_fused<D>(tab, prep, ids, shg, shu, shd, act, part, y, cnt, T, K, KT, I, H, kind, kind_dn, skind,     \
                      skind_dn, rt);                                                                              \
+    }                                                                                                            \
+    extern "C" __global__ void __launch_bounds__(256) moe_fused2_##SUFFIX(                                      \
+        const u64* tab, const float* prep, const unsigned* ids, const u8* shg, const u8* shu, const u8* shd,     \
+        float* act, float* part, D::T* y, unsigned* cnt, int T, int K, int KT, int I, int H, int kind,          \
+        int kind_dn, int skind, int skind_dn, const D::T* rx, const D::T* rgate, const D::T* rshg, float* rlg,   \
+        int* rcount, int rE, int rnorm) {                                                                        \
+        const MfRoute rt{rx, rgate, rshg, rlg, rcount, rE, rnorm};                                               \
+        moe_fused<D, 2>(tab, prep, ids, shg, shu, shd, act, part, y, cnt, T, K, KT, I, H, kind, kind_dn, skind,  \
+                        skind_dn, rt);                                                                           \
     }
 DEFINE_MOE_FUSED(f32, F32)
 DEFINE_MOE_FUSED(bf16, BF16)

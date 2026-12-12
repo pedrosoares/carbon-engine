@@ -686,7 +686,7 @@ impl MoeBlock {
     fn step(&self, x: &Tensor) -> Result<Option<Tensor>> {
         use crate::kernels::step as st;
         let t = x.dim(0)?;
-        if t > crate::kernels::cuda::MAX_GEMV_ROWS && t <= crate::kernels::cuda::MAX_DECODE_ROWS {
+        if t > crate::kernels::cuda::MAX_GEMV_ROWS && t <= crate::kernels::cuda::MAX_DECODE_ROWS && !st::moe_fused_rows(t, self.top_k) {
             // the step kernels take 8 rows: two balanced halves (a row's output is its own; the
             // halves share few experts, so the weights are read about once either way)
             let n = t.div_ceil(2);
