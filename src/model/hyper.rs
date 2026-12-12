@@ -474,11 +474,6 @@ impl PleTable {
     /// in parallel: a cold row is a random read from disk.
     pub fn gather(&self, ids: &[u64]) -> Result<Tensor> {
         use rayon::prelude::*;
-        // all reads requested up front: the disk serves them at queue depth (~5x faster on NVMe
-        // than one fault per worker thread at a time)
-        if ids.len() > 1 {
-            self.request(ids);
-        }
         let mut out = vec![0f32; ids.len() * self.cols];
         let row = |id: u64, dst: &mut [f32]| -> Result<()> {
             let (p, r) = ((id / self.rows_per_part) as usize, (id % self.rows_per_part) as usize);
@@ -490,18 +485,40 @@ impl PleTable {
                 }
             }
         };
+        // a decode step's few rows are usually in memory: read them in order on this thread
+        // (the requests and the thread pool below cost ~60 us for 64 rows); the first slow row
+        // (from disk) sends the rest down the parallel path
+        let mut done = 0;
+        if ids.len() <= 256 && !self.slow_disk.load(Ordering::Relaxed) {
+            let t0 = std::time::Instant::now();
+            for (&id, dst) in ids.iter().zip(out.chunks_mut(self.cols)) {
+                row(id, dst)?;
+                done += 1;
+                if t0.elapsed().as_micros() > 200 {
+                    break;
+                }
+            }
+        }
+        let ids = &ids[done..];
+        let rest = &mut out[done * self.cols..];
+        // all reads requested up front: the disk serves them at queue depth (~5x faster on NVMe
+        // than one fault per worker thread at a time)
+        if ids.len() > 1 {
+            self.request(ids);
+        }
         // a cold row is a page fault on a random disk block: issue them all at once so the
         // reads overlap (a decode step needs one row per n-gram head, all independent)
         if ids.len() > 1 {
             ids.par_iter()
-                .zip(out.par_chunks_mut(self.cols))
+                .zip(rest.par_chunks_mut(self.cols))
                 .try_for_each(|(&id, dst)| row(id, dst))?;
         } else {
-            for (&id, dst) in ids.iter().zip(out.chunks_mut(self.cols)) {
+            for (&id, dst) in ids.iter().zip(rest.chunks_mut(self.cols)) {
                 row(id, dst)?;
             }
         }
-        let t = Tensor::from_vec(out, (ids.len(), self.cols), &Device::Cpu)?;
+        let n = out.len() / self.cols;
+        let t = Tensor::from_vec(out, (n, self.cols), &Device::Cpu)?;
         Ok(if self.scale != 1.0 {
             (t * self.scale as f64)?
         } else {
