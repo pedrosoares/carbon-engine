@@ -1178,25 +1178,33 @@ __device__ void kv_tq4_write(const u16* x, unsigned char* pool, const unsigned* 
 }
 
 // The attention block's per-vector work between the QKV projections and the paged decode, in one
-// launch, for TurboQuant pools. Block (t, j): j < H query head j, then KVH key heads, then KVH value
-// heads; D threads (D a multiple of 64, at most PD_MAXD). Queries and keys: RMSNorm (candle's
-// rms_norm: one warp's sums in its order, the weight in f32, rounded), NeoX rotary over the first
-// 2 * half dims (candle's rope_thd: each product rounded, then the difference); queries go out as
-// qo [T, H, D] and, through the pool rotation rot [D, D], qr [T, H, D]; keys and values through the
-// rotation into the pools at slot idx[t * W], as kv_tq4_write packs them.
+// launch, for TurboQuant pools. Block (t, j, c): j < H query head j, then KVH key heads, then KVH
+// value heads; c the 64 rotated coordinates [64 c, 64 c + 64) it produces. D threads (D a multiple
+// of 64, at most PD_MAXD). Queries and keys: RMSNorm (candle's rms_norm: one warp's sums in its
+// order, the weight in f32, rounded), NeoX rotary over the first 2 * half dims (candle's rope_thd:
+// each product rounded, then the difference); queries go out as qo [T, H, D] (by the c = 0 blocks)
+// and, through the pool rotation rot [D, D], as qr [T, H, D]; keys and values through the rotation
+// into the pools at slot idx[t * W], packed as kv_tq4_write does, the scale from the vector's norm
+// before the rotation (which keeps it).
 template <class A>
 __device__ void attn_prep_tq4(const u16* q, int qrow, int qhead, const u16* k, const u16* v, const u16* qn,
                               const u16* kn, float eps, const u16* cos, const u16* sin, int half, const u16* rot,
                               u16* qo, u16* qr, unsigned char* kpool, unsigned char* vpool, const unsigned* idx,
                               int W, int H, int KVH, int D) {
     __shared__ float xs[PD_MAXD];
-    __shared__ float red[8];
+    __shared__ float red[8], part[PD_MAXD / 64][64];
     __shared__ float s_scale;
-    __shared__ unsigned char codes[PD_MAXD];
-    const int nv = H + 2 * KVH, t = blockIdx.x / nv, j = blockIdx.x % nv, d = threadIdx.x;
+    __shared__ unsigned char codes[64];
+    const int NC = D / 64, nv = H + 2 * KVH;
+    const int c = blockIdx.x % NC, j = (blockIdx.x / NC) % nv, t = blockIdx.x / NC / nv, d = threadIdx.x;
     const int kind = j < H ? 0 : j < H + KVH ? 1 : 2;
     const int kh = kind == 1 ? j - H : j - H - KVH;
     const u16* src = kind == 0 ? q + (long)t * qrow + (long)j * qhead : (kind == 1 ? k : v) + ((long)t * KVH + kh) * D;
+    // this thread's share of the rotation: column 64 c + (d & 63), rows [64 g, 64 g + 64)
+    const int col = 64 * c + (d & 63), g = d >> 6;
+    float w[64];
+#pragma unroll
+    for (int u = 0; u < 64; ++u) w[u] = A::load(rot, (long)(64 * g + u) * D + col);
     float x = A::load(src, d);
     u16 r16;
     if (kind < 2) {
@@ -1206,7 +1214,7 @@ __device__ void attn_prep_tq4(const u16* q, int qrow, int qhead, const u16* k, c
             __syncthreads();
             if (d < 32) {
                 float tmp = 0.0f;
-                for (int c = d; c < D; c += 32) tmp += xs[c] * xs[c];
+                for (int cc = d; cc < D; cc += 32) tmp += xs[cc] * xs[cc];
                 for (int m = 16; m > 0; m >>= 1) tmp += __shfl_xor_sync(0xffffffffu, tmp, m, 32);
                 if (d == 0) s_scale = rsqrtf(tmp / (float)D + eps);
             }
@@ -1220,47 +1228,56 @@ __device__ void attn_prep_tq4(const u16* q, int qrow, int qhead, const u16* k, c
             __syncthreads();
             if (d < 2 * half) {
                 const int i = d < half ? d : d - half;
-                const float c = A::load(cos, (long)t * half + i), sn = A::load(sin, (long)t * half + i);
+                const float cs = A::load(cos, (long)t * half + i), sn = A::load(sin, (long)t * half + i);
                 u16 p1, p2;
                 if (d < half) {
-                    A::store(&p1, 0, xs[d] * c);
+                    A::store(&p1, 0, xs[d] * cs);
                     A::store(&p2, 0, xs[d + half] * sn);
                     A::store(&r16, 0, A::load(&p1, 0) - A::load(&p2, 0));
                 } else {
                     A::store(&p1, 0, xs[d - half] * sn);
-                    A::store(&p2, 0, xs[d] * c);
+                    A::store(&p2, 0, xs[d] * cs);
                     A::store(&r16, 0, A::load(&p1, 0) + A::load(&p2, 0));
                 }
                 x = A::load(&r16, 0);
             }
             __syncthreads();
         }
-        if (kind == 0) A::store(qo, ((long)t * H + j) * D + d, x);
+        if (kind == 0 && c == 0) A::store(qo, ((long)t * H + j) * D + d, x);
     }
     xs[d] = x;
     __syncthreads();
     float y = 0.0f;
-    for (int i = 0; i < D; ++i) y += xs[i] * A::load(rot, (long)i * D + d);
-    A::store(&r16, 0, y);
+#pragma unroll
+    for (int u = 0; u < 64; ++u) y += xs[64 * g + u] * w[u];
+    part[g][d & 63] = y;
+    __syncthreads();
+    if (d < 64) {
+        float yy = 0.0f;
+        for (int gg = 0; gg < NC; ++gg) yy += part[gg][d];
+        A::store(&r16, 0, yy);
+    }
     if (kind == 0) {
-        qr[((long)t * H + j) * D + d] = r16;
+        if (d < 64) qr[((long)t * H + j) * D + col] = r16;
         return;
     }
-    // kv_tq4_write on the rotated vector
-    const float vv = A::load(&r16, 0);
-    float ss = vv * vv;
+    // kv_tq4_write's scale: the coordinates' standard deviation, |x| / sqrt(D)
+    float ss = x * x;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffff, ss, off);
     if (d % 32 == 0) red[d / 32] = ss;
     __syncthreads();
     float tot = 0.0f;
-    for (int w = 0; w < (int)(blockDim.x / 32); ++w) tot += red[w];
+    for (int ww = 0; ww < (int)(blockDim.x / 32); ++ww) tot += red[ww];
     const float scale = sqrtf(tot / (float)D);
-    codes[d] = (unsigned char)tq4_code(scale > 0.0f ? vv / scale : 0.0f);
+    if (d < 64) {
+        const float vv = A::load(&r16, 0);
+        codes[d] = (unsigned char)tq4_code(scale > 0.0f ? vv / scale : 0.0f);
+    }
     __syncthreads();
     unsigned char* row = (kind == 1 ? kpool : vpool) + ((long)idx[(long)t * W] * KVH + kh) * (D / 2 + TQ_PAD);
-    if (d < D / 2) row[d] = (unsigned char)(codes[2 * d] | (codes[2 * d + 1] << 4));
-    if (d == 0) *(float*)(row + D / 2) = scale * TQ4_UNBIAS;
+    if (d < 32) row[32 * c + d] = (unsigned char)(codes[2 * d] | (codes[2 * d + 1] << 4));
+    if (d == 0 && c == 0) *(float*)(row + D / 2) = scale * TQ4_UNBIAS;
 }
 
 // The QSA indexer's work after its projection, in one launch: qk [T, row] holds NH query heads of

@@ -1275,7 +1275,9 @@ fn check_attn_prep(d: &Device, dtype: DType) -> candle_core::Result<()> {
     let (qn, kn) = ((r(&[hd], 0.2)? + 1.0)?, (r(&[hd], 0.2)? + 1.0)?);
     let ang = Tensor::rand(0f32, 6.0, (t, half), d)?;
     let (cos, sin) = (ang.cos()?.to_dtype(dtype)?, ang.sin()?.to_dtype(dtype)?);
-    let rot = r(&[hd, hd], 1.0 / (hd as f64).sqrt())?;
+    // an orthogonal matrix, as the pools' rotations are (the packed scale relies on it)
+    let m: Vec<f32> = crate::kvcache::random_rotation(hd, 3).into_iter().map(|x| x as f32).collect();
+    let rot = Tensor::from_vec(m, (hd, hd), d)?.to_dtype(dtype)?;
     let row = kvh * (hd / 2 + 4);
     let pools = || -> candle_core::Result<(Tensor, Tensor)> { Ok((Tensor::zeros((slots, row), DType::U8, d)?, Tensor::zeros((slots, row), DType::U8, d)?)) };
     let slot_of = [5u32, 1, 6];

@@ -1110,6 +1110,7 @@ impl Attention {
         let (Some((rot, _)), Some(_)) = (&kv.rot, &b.paged) else { return Ok(None) };
         if kv.fmt != crate::kvcache::KvFormat::Turbo4 || kv.simulated() || !attn_prep_enabled() || !fused_decode_enabled()
             || !crate::kernels::cuda::paged_decode_supported(h, kvh, d) || qp.dtype() != kv.dtype
+            || !matches!(qp.dtype(), candle_core::DType::BF16 | candle_core::DType::F16)
         {
             return Ok(None);
         }

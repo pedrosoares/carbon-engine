@@ -1614,7 +1614,7 @@ pub fn attn_prep_tq4(
     b.arg(&h32);
     b.arg(&kvh32);
     b.arg(&d32);
-    let cfg = LaunchConfig { grid_dim: ((t * (h + 2 * kvh)) as u32, 1, 1), block_dim: (d as u32, 1, 1), shared_mem_bytes: 0 };
+    let cfg = LaunchConfig { grid_dim: ((t * (h + 2 * kvh) * (d / 64)) as u32, 1, 1), block_dim: (d as u32, 1, 1), shared_mem_bytes: 0 };
     unsafe { b.launch(cfg) }.w()?;
     Ok((qo, qr))
 }
