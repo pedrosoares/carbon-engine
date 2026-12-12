@@ -99,6 +99,11 @@ pub fn clear_prepared() {
     PREPARED.with(|c| c.borrow_mut().take());
 }
 
+/// Register `p` as `x`'s prepared activations (`kquant_prep`), replacing the previous ones.
+pub fn set_prepared(x: &Tensor, p: Tensor) {
+    PREPARED.with(|m| *m.borrow_mut() = Some((x.clone(), p)));
+}
+
 /// `x`'s prepared activations (`kquant_prep`) if [`hc_read`] already made them.
 pub fn prepared(x: &Tensor) -> Option<Tensor> {
     PREPARED.with(|c| c.borrow().as_ref().filter(|(t, _)| t.id() == x.id()).map(|(_, p)| p.clone()))

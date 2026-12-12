@@ -230,7 +230,7 @@ template <class D>
 __device__ void gdn_step_cs(const float* act, const typename D::T* z, const typename D::T* braw,
                              const typename D::T* araw, float* ssm, const unsigned* idx, const unsigned* fresh,
                              const float* dt_bias, const float* a_neg, const typename D::T* norm_w, typename D::T* y,
-                             int HK, int HV, int DK, int DV, float eps, int flags, float* scr) {
+                             int HK, int HV, int DK, int DV, float eps, int flags, float* scr, float* prep) {
     const int gate_sigmoid = flags & 1;
     __shared__ float sq[GDN_MAXB][GDN_MAX_DK], sk[GDN_MAXB][GDN_MAX_DK];
     __shared__ float sm[2][8][32];
@@ -347,6 +347,12 @@ __device__ void gdn_step_cs(const float* act, const typename D::T* z, const type
             float zg = D::load(z, base + j);
             D::store(y, base + j, D::load(&r, 0) * (gate_sigmoid ? gdn_sigmoid(zg) : zg * gdn_sigmoid(zg)));
         }
+        // the output projection's activations (kquant_prep of y), warps 0 .. DV / 32 - 1 a 32-column group each
+        if (prep && threadIdx.x < DV) {
+            __syncwarp();
+            kq_prep_warp(D::load(y, base + threadIdx.x), prep + (long)b * KQ_PREP_STRIDE(HV * DV), HV * DV,
+                         (h * DV + (threadIdx.x & ~31)) / 32);
+        }
     }
 }
 
@@ -368,10 +374,10 @@ __device__ void gdn_step_cs(const float* act, const typename D::T* z, const type
     extern "C" __global__ void __launch_bounds__(256) gdn_step_cs_##SUFFIX(                                      \
         const float* act, const D::T* z, const D::T* braw, const D::T* araw, float* ssm, const unsigned* idx,    \
         const unsigned* fresh, const float* dt_bias, const float* a_neg, const D::T* norm_w, D::T* y, int HK,    \
-        int HV, int DK, int DV, float eps, int gate_sigmoid, float* scr) {                                       \
+        int HV, int DK, int DV, float eps, int gate_sigmoid, float* scr, float* prep) {                          \
         PDL_ENTRY();                                                                                              \
         gdn_step_cs<D>(act, z, braw, araw, ssm, idx, fresh, dt_bias, a_neg, norm_w, y, HK, HV, DK, DV, eps,      \
-                       gate_sigmoid, scr);                                                                        \
+                       gate_sigmoid, scr, prep);                                                                  \
     }
 
 DEFINE_GDN(f32, F32)

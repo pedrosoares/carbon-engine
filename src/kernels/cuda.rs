@@ -2816,6 +2816,9 @@ struct GdnDecode<'a> {
     araw: &'a Tensor,
     idx: &'a Tensor,
     fresh: &'a Tensor,
+    /// f32 `[b, kq_prep_stride(hv * dv)]`, filled with the output's `kquant_prep` image by the
+    /// column-split step (the caller registers it with `step::set_prepared`)
+    prep: Option<&'a Tensor>,
 }
 
 /// A read guard plus contiguous element range of a tensor that is not one of the op's inputs.
@@ -2898,6 +2901,10 @@ impl candle_core::CustomOp1 for GdnDecode<'_> {
         let scr_t = if cs { Some(gdn_scratch(&candle_core::Device::Cuda(dev.clone()), 8 * hv * (dv + 4 + 1))?) } else { None };
         let scr_side = scr_t.as_ref().map(|t| Side::new(t, "gdn scratch")).transpose()?;
         let scr = scr_side.as_ref().map(|s| s.view::<f32>()).transpose()?;
+        let prep_ptr: u64 = match self.prep {
+            Some(t) if cs && t.elem_count() == b * kq_prep_stride(hv * dv) && t.dtype() == DType::F32 => raw_ptr(t)?,
+            _ => 0,
+        };
         let act = unsafe { dev.alloc::<f32>(b * c)? };
         let (idx, fresh) = (idx.view::<u32>()?, fresh.view::<u32>()?);
         let (dt_bias, a_neg) = (dt_bias.view::<f32>()?, a_neg.view::<f32>()?);
@@ -2952,6 +2959,7 @@ impl candle_core::CustomOp1 for GdnDecode<'_> {
                 bld.arg(&gs);
                 if let Some(scr) = &scr {
                     bld.arg(scr);
+                    bld.arg(&prep_ptr);
                     let cfg = LaunchConfig { grid_dim: ((b * hv) as u32, 4, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
                     unsafe { bld.launch(cfg) }.w()?;
                     return Ok((CudaStorage::wrap_cuda_slice(out, dev.clone()), Shape::from((b, hv * dv))));
@@ -3219,6 +3227,7 @@ pub fn gdn_decode(
     araw: &Tensor,
     slots: &Tensor,
     fresh: &Tensor,
+    prep: Option<&Tensor>,
 ) -> CResult<Tensor> {
     let (z, braw, araw) = (z.contiguous()?, braw.contiguous()?, araw.contiguous()?);
     qkv.contiguous()?.apply_op1_no_bwd(&GdnDecode {
@@ -3228,7 +3237,13 @@ pub fn gdn_decode(
         araw: &araw,
         idx: slots,
         fresh,
+        prep,
     })
+}
+
+/// Whether [`gdn_decode`] fills a `prep` buffer for `b` rows of this geometry (the column-split step).
+pub fn gdn_decode_preps(b: usize, dk: usize, dv: usize) -> bool {
+    dv == 128 && dk % 8 == 0 && dk / 8 <= 32 && b <= 8 && gdn_cs_enabled()
 }
 
 // ---- prefill attention (attention.cu) ----

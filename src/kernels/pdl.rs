@@ -13,8 +13,9 @@
 //! It launches the kernels on [`ALLOWED`] with the attribute (`cuLaunchKernelEx`) and passes
 //! every other launch on unchanged. Captured CUDA graphs keep the programmatic edges.
 //!
-//! Off unless `CARBON_PDL=1` (and every CUDA device has compute capability 9.0+): on an RTX 5090
-//! the kernels that start early save about as much as the ones they share the GPU with lose.
+//! On when every CUDA device has compute capability 9.0+ (`CARBON_PDL=0` turns it off). The L2
+//! prefetch of a kernel's weights before its wait (`pdl_prefetch`) is off unless
+//! `CARBON_PDL_PREFETCH=1`: on an RTX 5090 it cost more than the early start saved.
 
 use candle_core::cuda_backend::cudarc::driver::sys;
 use std::cell::RefCell;
@@ -39,12 +40,13 @@ const ALLOWED: &[&str] = &[
     "gdn_step_cs",
 ];
 
-/// Whether PDL is used: `CARBON_PDL=1` and every device is sm_90+.
+/// Whether PDL is used: every device is sm_90+ and `CARBON_PDL` is not 0.
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        // measured neutral on an RTX 5090 (Qwen4 MTP decode): opt in with CARBON_PDL=1
-        if !std::env::var("CARBON_PDL").is_ok_and(|v| v != "0") {
+        // on by default (CARBON_PDL=0 turns it off): RTX 5090, Qwen4 MTP decode +1.4% once the
+        // L2 prefetch is off (CARBON_PDL_PREFETCH)
+        if std::env::var("CARBON_PDL").is_ok_and(|v| v == "0") {
             return false;
         }
         // the ROCm shim (rocm/shim) has neither
@@ -83,7 +85,10 @@ pub fn arch(min: u32) -> &'static str {
 /// `src` with PDL compiled in when it is on.
 pub fn source(src: &str) -> String {
     if enabled() {
-        format!("#define CARBON_PDL 1\n{src}")
+        // CARBON_PDL_PREFETCH=1: the kernels also start their weights into L2 before the wait
+        // (pdl_prefetch); off by default: on an RTX 5090 that cost 2.5% of decode speed
+        let pf = if std::env::var("CARBON_PDL_PREFETCH").is_ok_and(|v| v == "1") { "" } else { "#define CARBON_PDL_NOPF 1\n" };
+        format!("#define CARBON_PDL 1\n{pf}{src}")
     } else {
         src.to_string()
     }
@@ -112,8 +117,16 @@ type LaunchExFn = unsafe extern "C" fn(
     *mut *mut std::ffi::c_void,
 ) -> sys::CUresult;
 
+/// `CARBON_PDL_ONLY=a,b,...`: only these of [`ALLOWED`] get the attribute (for measurements).
+fn only() -> &'static Option<Vec<String>> {
+    static ONLY: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    ONLY.get_or_init(|| {
+        std::env::var("CARBON_PDL_ONLY").ok().map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+    })
+}
+
 fn allowed(name: &str) -> bool {
-    ALLOWED.iter().any(|base| {
+    ALLOWED.iter().filter(|b| only().as_ref().is_none_or(|o| o.iter().any(|x| x == *b))).any(|base| {
         name.strip_prefix(base)
             .is_some_and(|rest| rest.is_empty() || matches!(rest, "_f32" | "_bf16" | "_f16"))
     })

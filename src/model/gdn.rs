@@ -437,8 +437,21 @@ impl GatedDeltaNet {
             return None;
         }
         let layer = self.cuda_layer(st);
-        match cuda::gdn_decode(&layer, qkv, z, braw, araw, state_idx, fresh) {
-            Ok(y) => Some(y),
+        let b = qkv.dim(0).ok()?;
+        // the output projection's activations, made by the step (one launch fewer)
+        let prep = if cuda::gdn_decode_preps(b, self.dk, self.dv) {
+            // SAFETY: the step's epilogue writes every element
+            unsafe { Tensor::empty((b, cuda::kq_prep_stride(self.hv * self.dv)), candle_core::DType::F32, qkv.device()) }.ok()
+        } else {
+            None
+        };
+        match cuda::gdn_decode(&layer, qkv, z, braw, araw, state_idx, fresh, prep.as_ref()) {
+            Ok(y) => {
+                if let Some(p) = prep {
+                    crate::kernels::step::set_prepared(&y, p);
+                }
+                Some(y)
+            }
             Err(e) => {
                 if FUSED_GDN.swap(false, std::sync::atomic::Ordering::Relaxed) {
                     tracing::warn!("fused gdn decode disabled, using the generic path: {e:#}");

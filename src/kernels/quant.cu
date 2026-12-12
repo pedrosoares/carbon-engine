@@ -36,7 +36,7 @@ typedef unsigned char u8;
 
 // One thread: start reading bytes [p, p + n) into L2 (the whole 16-byte units inside it).
 __device__ __forceinline__ void pdl_prefetch(const void* p, long n) {
-#ifdef PDL_ON
+#if defined(PDL_ON) && !defined(CARBON_PDL_NOPF)
     unsigned long long a = ((unsigned long long)p + 15) & ~15ull, e = ((unsigned long long)p + n) & ~15ull;
     for (; a < e; a += 65536) {
         const unsigned sz = (unsigned)(e - a < 65536 ? e - a : 65536);
