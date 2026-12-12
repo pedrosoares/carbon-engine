@@ -391,7 +391,7 @@ impl QLinear {
         if x.device().is_cuda() {
             use crate::kernels::cuda as k;
             if let Some(y) = cuda_quant(x, "kquant", || {
-                if x.dim(0)? <= k::MAX_GEMV_ROWS {
+                if x.dim(0)? <= k::MAX_DECODE_ROWS {
                     k::kquant_gemv(x, q)
                 } else {
                     Linear::new(k::kquant_dequant(q, x.dtype())?, None).forward(x)
@@ -414,7 +414,7 @@ impl QLinear {
         #[cfg(feature = "cuda")]
         if x.device().is_cuda()
             && x.rank() == 2
-            && x.dim(0)? <= crate::kernels::cuda::MAX_GEMV_ROWS
+            && x.dim(0)? <= crate::kernels::cuda::MAX_DECODE_ROWS
             && !crate::kernels::cuda::kquant_exact()
             && qs.iter().filter(|q| matches!(q, Self::KQuant(_))).count() > 1
         {
@@ -644,7 +644,7 @@ impl Mlp {
             u.device().is_cuda()
                 && crate::kernels::cuda::kquant_step_fusion()
                 && !crate::kernels::cuda::kquant_exact()
-                && u.dims2().is_ok_and(|(t, k)| t <= crate::kernels::cuda::MAX_GEMV_ROWS && k % 256 == 0),
+                && u.dims2().is_ok_and(|(t, k)| t <= crate::kernels::cuda::MAX_DECODE_ROWS && k % 256 == 0),
         ) {
             // SiLU, the product and the down projection's activation prep in one launch
             use crate::kernels::cuda as k;

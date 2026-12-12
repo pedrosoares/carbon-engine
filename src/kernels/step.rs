@@ -142,13 +142,37 @@ const HC_PART: usize = 264;
 
 /// [`hc_read`] takes a step of this shape.
 pub fn hc_read_supported(t: usize, channels: usize, hc: usize, rank: usize) -> bool {
-    (1..=k::MAX_GEMV_ROWS).contains(&t) && hc == HC && rank == HC_RANK && channels % (HC * 256) == 0
+    (1..=k::MAX_DECODE_ROWS).contains(&t) && hc == HC && rank == HC_RANK && channels % (HC * 256) == 0
 }
 
 /// A decode step's hyper-connection read in two launches: the streams `x [T <= 8, hc * H]`, with
 /// `prev = (y [T, H], inj [T, hc])` (the previous block's output) injected first when given.
 pub fn hc_read(x: &Tensor, prev: Option<(&Tensor, &Tensor)>, w: &HcWeights) -> Result<HcOut> {
     let (t, c) = x.dims2()?;
+    if t > k::MAX_GEMV_ROWS {
+        // the kernels take 8 rows: pieces of rows, stacked (a row's read is its own)
+        let (mut xs, mut ms, mut is, mut ps) = (vec![], vec![], vec![], vec![]);
+        for r in (0..t).step_by(k::MAX_GEMV_ROWS) {
+            let n = k::MAX_GEMV_ROWS.min(t - r);
+            let pv = match prev {
+                Some((y, inj)) => Some((y.narrow(0, r, n)?, inj.narrow(0, r, n)?)),
+                None => None,
+            };
+            let o = hc_read(&x.narrow(0, r, n)?, pv.as_ref().map(|(y, i)| (y, i)), w)?;
+            let (_, prep) = PREPARED.with(|m| m.borrow_mut().take()).expect("hc_read leaves its prep");
+            xs.push(o.x);
+            ms.push(o.mixed);
+            if let Some(i) = o.inject {
+                is.push(i);
+            }
+            ps.push(prep);
+        }
+        let mixed = Tensor::cat(&ms, 0)?;
+        let prep = Tensor::cat(&ps, 0)?;
+        PREPARED.with(|m| *m.borrow_mut() = Some((mixed.clone(), prep)));
+        let inject = if is.is_empty() { None } else { Some(Tensor::cat(&is, 0)?) };
+        return Ok(HcOut { x: Tensor::cat(&xs, 0)?, mixed, inject });
+    }
     let h = c / HC;
     let (dev, dtype) = (x.device(), x.dtype());
     let esz = dtype.size_in_bytes();

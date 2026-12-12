@@ -1903,9 +1903,9 @@ fn mtp_prepare_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("CARBON_MTP_PREPARE").map_or(true, |v| v != "0"))
 }
 
-/// `CARBON_DECODE_CHUNK` (default 8, 0 = off): the most rows of one decode forward; a larger
+/// `CARBON_DECODE_CHUNK` (default 16, 0 = off): the most rows of one decode forward; a larger
 /// decode batch runs as balanced chunks.
 fn decode_chunk_rows() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("CARBON_DECODE_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(8))
+    *N.get_or_init(|| std::env::var("CARBON_DECODE_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(crate::kernels::MAX_DECODE_CHUNK))
 }

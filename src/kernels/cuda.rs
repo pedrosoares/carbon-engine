@@ -398,8 +398,30 @@ impl CustomOp3 for Fp8Gemv {
     }
 }
 
-/// Largest batch the GPU GEMV kernels take; bigger batches dequantize and use cuBLAS.
+/// Largest batch the GPU GEMV kernels take in one launch.
 pub const MAX_GEMV_ROWS: usize = 8;
+
+/// Largest decode batch the K-quant projections take without dequantizing (the tensor-core
+/// GEMM in one launch, the per-row kernels in launches of [`MAX_GEMV_ROWS`]); bigger batches
+/// dequantize and use cuBLAS.
+pub const MAX_DECODE_ROWS: usize = 16;
+
+/// `f` over `prep`'s rows in pieces of at most [`MAX_GEMV_ROWS`], the outputs stacked: the same
+/// values as one launch (a row's result never depends on the others).
+fn by_gemv_rows(prep: &Tensor, f: impl Fn(&Tensor) -> CResult<Tensor>) -> CResult<Tensor> {
+    let t = prep.dim(0)?;
+    if t <= MAX_GEMV_ROWS {
+        return f(prep);
+    }
+    let mut outs = Vec::with_capacity(t.div_ceil(MAX_GEMV_ROWS));
+    let mut r = 0;
+    while r < t {
+        let n = MAX_GEMV_ROWS.min(t - r);
+        outs.push(f(&prep.narrow(0, r, n)?)?);
+        r += n;
+    }
+    Tensor::cat(&outs, 0)
+}
 
 pub fn nvfp4_dequant(
     packed: &Tensor,
@@ -528,7 +550,8 @@ pub fn kquant_dequant(q: &crate::gguf::KQuant, dtype: DType) -> CResult<Tensor> 
 /// `x [T <= 8, cols]` times a packed K-quant weight -> `[T, rows]`, in float arithmetic on the
 /// activations as they are (the reference for [`kquant_gemv`]).
 pub fn kquant_gemv_exact(x: &Tensor, q: &crate::gguf::KQuant) -> CResult<Tensor> {
-    q.data.contiguous()?.apply_op2_no_bwd(&x.contiguous()?, &KqGemv { kind: q.kind, cols: q.cols })
+    let w = q.data.contiguous()?;
+    by_gemv_rows(&x.contiguous()?, |xx| w.apply_op2_no_bwd(xx, &KqGemv { kind: q.kind, cols: q.cols }))
 }
 
 struct KqPrep;
@@ -673,12 +696,12 @@ impl CustomOp2 for KqGemmTc {
         let (n, row_bytes) = wl.shape().dims2()?;
         let (t, stride) = pl.shape().dims2()?;
         let k = self.cols;
-        if stride != kq_prep_stride(k) || t > MAX_GEMV_ROWS || row_bytes != k / 256 * self.kind.block_bytes() {
+        if stride != kq_prep_stride(k) || t > MAX_DECODE_ROWS || row_bytes != k / 256 * self.kind.block_bytes() {
             candle_core::bail!("kquant gemm: bad shapes {:?} x {:?}", wl.shape(), pl.shape());
         }
         let dev = w.device().clone();
         let f = dev.get_or_load_custom_func(
-            &format!("kq_gemm_tc_{}", suffix(self.dtype)?),
+            &format!("kq_gemm_tc{}_{}", if t > 8 { "16" } else { "" }, suffix(self.dtype)?),
             "carbon_kq_tc",
             kq_tc_ptx()?,
         )?;
@@ -823,7 +846,8 @@ pub fn kquant_silu_mul_prep(g: &Tensor, u: &Tensor) -> CResult<Tensor> {
 
 /// A packed K-quant weight times prepared activations -> `[T, rows]` of `dtype`.
 pub fn kquant_gemv_prepared(prep: &Tensor, q: &crate::gguf::KQuant, dtype: DType) -> CResult<Tensor> {
-    q.data.contiguous()?.apply_op2_no_bwd(prep, &KqGemvI8 { kind: q.kind, cols: q.cols, dtype })
+    let w = q.data.contiguous()?;
+    by_gemv_rows(prep, |p| w.apply_op2_no_bwd(p, &KqGemvI8 { kind: q.kind, cols: q.cols, dtype }))
 }
 
 /// `CARBON_KQ_EXACT=1`: K-quant GEMVs in float arithmetic on unquantized activations.
@@ -861,7 +885,8 @@ impl candle_core::CustomOp1 for KqMulti<'_> {
     fn cuda_fwd(&self, p: &CudaStorage, pl: &Layout) -> CResult<(CudaStorage, Shape)> {
         let (t, stride) = pl.shape().dims2()?;
         let ws = self.weights;
-        if ws.is_empty() || ws.len() > 4 || t > MAX_GEMV_ROWS {
+        let cap = if self.tc && self.cv.is_none() { MAX_DECODE_ROWS } else { MAX_GEMV_ROWS };
+        if ws.is_empty() || ws.len() > 4 || t > cap {
             candle_core::bail!("kquant multi: {} weights, {t} rows", ws.len());
         }
         let k = ws[0].cols;
@@ -882,7 +907,8 @@ impl candle_core::CustomOp1 for KqMulti<'_> {
         }
         let f = if self.tc {
             let cv = if self.cv.is_some() { "cv_" } else { "" };
-            dev.get_or_load_custom_func(&format!("kq_gemm_tc_multi_{cv}{sfx}"), "carbon_kq_tc", kq_tc_ptx()?)?
+            let wide = if t > 8 { "16" } else { "" };
+            dev.get_or_load_custom_func(&format!("kq_gemm_tc_multi{wide}_{cv}{sfx}"), "carbon_kq_tc", kq_tc_ptx()?)?
         } else {
             kernel!(dev, format!("kq_gemv_i8_multi_{sfx}"))
         };
@@ -948,6 +974,14 @@ pub fn kquant_gemv_multi(prep: &Tensor, ws: &[&crate::gguf::KQuant], dtype: DTyp
     let t = prep.dim(0)?;
     // one kernel for the group whatever the number of rows (see `kquant_use_tc`)
     let tc = ws.iter().any(|q| kquant_use_tc(q.kind, q.rows, t)) && !ws.iter().any(|q| q.kind.is_iq());
+    if !tc && t > MAX_GEMV_ROWS {
+        // the per-row kernel: pieces of rows, each weight's outputs stacked
+        let parts = (0..t)
+            .step_by(MAX_GEMV_ROWS)
+            .map(|r| kquant_gemv_multi(&prep.narrow(0, r, MAX_GEMV_ROWS.min(t - r))?, ws, dtype))
+            .collect::<CResult<Vec<_>>>()?;
+        return (0..ws.len()).map(|i| Tensor::cat(&parts.iter().map(|p| &p[i]).collect::<Vec<_>>(), 0)).collect();
+    }
     let flat = prep.apply_op1_no_bwd(&KqMulti { weights: ws, dtype, tc, cv: None })?;
     let mut out = Vec::with_capacity(ws.len());
     let mut before = 0;
@@ -964,7 +998,7 @@ pub fn kquant_gemv_multi(prep: &Tensor, ws: &[&crate::gguf::KQuant], dtype: DTyp
 pub fn kquant_gemv_multi_cv(prep: &Tensor, ws: &[&crate::gguf::KQuant], dtype: DType, cv: KqCv) -> CResult<Option<Vec<Tensor>>> {
     let t = prep.dim(0)?;
     let tc = ws.iter().any(|q| kquant_use_tc(q.kind, q.rows, t)) && !ws.iter().any(|q| q.kind.is_iq());
-    if !tc || cv.km1 < 0 || cv.km1 > 4 {
+    if !tc || cv.km1 < 0 || cv.km1 > 4 || t > MAX_GEMV_ROWS {
         return Ok(None);
     }
     let flat = prep.apply_op1_no_bwd(&KqMulti { weights: ws, dtype, tc, cv: Some(cv) })?;

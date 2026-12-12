@@ -33,6 +33,8 @@ const ALLOWED: &[&str] = &[
     "kq_gemm_tc_multi",
     "kq_gemm_tc_multi_cv",
     "kq_gemm_tc",
+    "kq_gemm_tc16",
+    "kq_gemm_tc_multi16",
     "kq_gemv_i8",
     "kq_gemv_i8_multi",
     "kq_gemv_i8_q8s",

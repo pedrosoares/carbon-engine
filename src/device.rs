@@ -682,6 +682,33 @@ fn check_kquant_kernels(d: &Device, dtype: DType, kind: crate::gguf::KKind) -> c
             }
         }
     }
+    // 9 to 16 rows (decode batches past 8): one launch of the wide tensor-core GEMM and the
+    // per-row kernels in pieces must give each row exactly what 8-row launches give it
+    for t in [12usize, 16] {
+        let x = Tensor::rand(-1f32, 1.0, (t, kk), &cpu)?.to_dtype(dtype)?.to_device(d)?;
+        let prep = k::kquant_prep(&x)?;
+        let bits = |a: &Tensor| -> candle_core::Result<Vec<u32>> {
+            Ok(a.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?.into_iter().map(f32::to_bits).collect())
+        };
+        let halves = |f: &dyn Fn(&Tensor) -> candle_core::Result<Tensor>| -> candle_core::Result<Tensor> {
+            Tensor::cat(&[f(&prep.narrow(0, 0, 8)?)?, f(&prep.narrow(0, 8, t - 8)?)?], 0)
+        };
+        let gv = |p: &Tensor| k::kquant_gemv_prepared(p, &q, dtype);
+        if bits(&gv(&prep)?)? != bits(&halves(&gv)?)? {
+            candle_core::bail!("dp4a gemv ({t} rows) differs from 8-row launches");
+        }
+        if k::kquant_tc_enabled() && !kind.is_iq() {
+            let tc = |p: &Tensor| k::kquant_gemm_tc(p, &q, dtype);
+            if bits(&tc(&prep)?)? != bits(&halves(&tc)?)? {
+                candle_core::bail!("tensor-core gemm ({t} rows) differs from 8-row launches");
+            }
+            let ws = [&q, &q];
+            let mt = |p: &Tensor| -> candle_core::Result<Tensor> { Tensor::cat(&k::kquant_gemv_multi(p, &ws, dtype)?, 1) };
+            if bits(&mt(&prep)?)? != bits(&halves(&mt)?)? {
+                candle_core::bail!("multi-weight gemm ({t} rows) differs from 8-row launches");
+            }
+        }
+    }
     Ok(())
 }
 
