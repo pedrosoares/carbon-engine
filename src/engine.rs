@@ -138,10 +138,17 @@ impl Default for NgramSpec {
 /// Tests only: a draft from the request's tokens so far (see `Engine::mtp_oracle`).
 pub type MtpOracle = std::sync::Arc<dyn Fn(&[u32]) -> u32 + Send + Sync>;
 
-/// Most decoding sequences a speculative (MTP verify) step takes; larger batches decode one
-/// token per step. Measured on Qwen3.8-Flash-Next with offloaded experts (RTX 5090): +37% at one
+/// Most rows a speculative (MTP verify) step takes: the decode kernels' widest step.
+pub const MTP_MAX_ROWS: usize = 16;
+
+/// Most decoding sequences a speculative (MTP verify) step takes with resident experts (two rows
+/// each at most); larger batches decode one token per step. Qwen4-35B-A3B UD-Q4_K_XL on an RTX
+/// 5090, per request: 3 requests 182 -> 260 tok/s, 4: 167 -> 216, 6: 134 -> 181 (from a cap of 2).
+pub const MTP_MAX_BATCH: usize = MTP_MAX_ROWS / 2;
+
+/// The same with offloaded experts. Measured on Qwen3.8-Flash-Next (RTX 5090): +37% at one
 /// sequence, +13% at two, -21% at four (each verified token adds its own expert copies).
-pub const MTP_MAX_BATCH: usize = 2;
+pub const MTP_MAX_BATCH_OFFLOAD: usize = 2;
 
 pub struct Engine {
     pub cfg: Arc<ModelConfig>,
@@ -170,6 +177,8 @@ pub struct Engine {
     cuda_graphs: bool,
     rollback_in_place: bool,
     pub spare_states: usize,
+    /// Most sequences a verify step takes (`MTP_MAX_BATCH`, or `MTP_MAX_BATCH_OFFLOAD`).
+    spec_max_batch: usize,
     /// Tests only: replaces the MTP head's draft with `oracle(request tokens so far)`, so the
     /// accept path of speculative decoding can be exercised with a random head.
     #[doc(hidden)]
@@ -302,8 +311,15 @@ impl Engine {
         };
         let speculating = (ec.mtp_speculate || ngram.is_some()) && speculation_supported;
         // verify steps put each draft's recurrent state in a spare slot
+        // (sized before the stages decide where experts live: wide batches unless offloading
+        // was asked for; an `auto` that ends up offloading keeps the narrow cap below)
+        let wide = {
+            use crate::model::moe::MoeStrategy as S;
+            !matches!(ec.moe.strategy, S::Offload | S::Cpu | S::Hybrid)
+        };
+        let max_batch = if wide { MTP_MAX_BATCH } else { MTP_MAX_BATCH_OFFLOAD };
         let spare_states = if speculating && cfg.is_hybrid() && !rollback_in_place {
-            MTP_MAX_BATCH * spec_drafts
+            (1..=max_batch).map(|c| c * spec_drafts.min((MTP_MAX_ROWS / c).saturating_sub(1))).max().unwrap_or(0)
         } else {
             0
         };
@@ -476,6 +492,7 @@ impl Engine {
         // pinned memory, while every token needs rows from random places of the PLE table: fill
         // the memory left with the table (CARBON_PLE_PRELOAD=0: only cache rows as they are used)
         let offloads = stages.iter().any(|s| s.expert_bank().is_some());
+        let spec_max_batch = if offloads { MTP_MAX_BATCH_OFFLOAD } else { max_batch };
         // Without offloaded experts too: a step's rows are then mapped pages rather than page
         // faults (~250 -> ~50 us of host time before each 10-request decode step)
         if !prefetchers.is_empty() && !std::env::var("CARBON_PLE_PRELOAD").is_ok_and(|v| v == "0") {
@@ -544,6 +561,7 @@ impl Engine {
             cuda_graphs: ec.cuda_graphs,
             mtp,
             spare_states,
+            spec_max_batch,
             mtp_oracle: None,
             vision,
             image_processor,
@@ -644,6 +662,11 @@ impl Engine {
 
     pub fn has_mtp(&self) -> bool {
         self.mtp.is_some()
+    }
+
+    /// Most decoding sequences a speculative step takes.
+    pub fn spec_max_batch(&self) -> usize {
+        self.spec_max_batch
     }
 
     /// Decode with the MTP head's drafts (verify steps) rather than only scoring them.

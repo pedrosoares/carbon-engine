@@ -967,7 +967,7 @@ impl Scheduler {
             .filter(|&i| !self.running[i].in_prefill())
             .collect();
         let cnt = idxs.len();
-        if cnt == 0 || cnt > crate::engine::MTP_MAX_BATCH {
+        if cnt == 0 || cnt > self.engine.spec_max_batch() {
             return false;
         }
         if let Some(ng) = ngram {
@@ -997,8 +997,8 @@ impl Scheduler {
             .min()
             .unwrap()
             .min(max_drafts)
-            // the decode kernels take 8 rows per step
-            .min((8 / cnt).saturating_sub(1));
+            // the decode kernels' widest step
+            .min((crate::engine::MTP_MAX_ROWS / cnt).saturating_sub(1));
         let n = if ngram.is_some() { self.ngram_drafts(&idxs, n) } else { n };
         let k = n + 1;
         if n == 0
@@ -1253,7 +1253,7 @@ impl Scheduler {
         let max = self.engine.mtp_drafts();
         let chain = max > 2 || mtp_chain2();
         let p_min = self.engine.mtp_min_prob();
-        let max_steps = self.engine.mtp_drafts().min((8 / idxs.len().max(1)).saturating_sub(1));
+        let max_steps = self.engine.mtp_drafts().min((crate::engine::MTP_MAX_ROWS / idxs.len().max(1)).saturating_sub(1));
         // the next step's batch, built (and its tables uploaded) while this one runs
         let mut ahead: Option<(BatchMeta, Vec<Vec<u32>>, Vec<u32>)> = if chain
             && max_steps >= 2
@@ -1278,8 +1278,8 @@ impl Scheduler {
         if max < 2 || !self.engine.mtp_speculates() || idxs.is_empty() {
             return Ok(());
         }
-        // a verify step takes 8 rows
-        let max = max.min((8 / idxs.len()).saturating_sub(1));
+        // a verify step's rows
+        let max = max.min((crate::engine::MTP_MAX_ROWS / idxs.len()).saturating_sub(1));
         let mut temp: Vec<Vec<u32>> = vec![vec![]; idxs.len()];
         let mut result = Ok(());
         // each sequence's drafts' probabilities, for the cut below
@@ -1550,7 +1550,7 @@ impl Scheduler {
         // more running requests than a verify step takes: nothing will be speculated next, so
         // only the head's KV is kept current (drafting would cost a full head pass, its experts'
         // copies included, every step)
-        if self.engine.mtp_speculates() && self.running.len() > crate::engine::MTP_MAX_BATCH {
+        if self.engine.mtp_speculates() && self.running.len() > self.engine.spec_max_batch() {
             for &i in samplers {
                 self.running[i].mtp_drafts.clear();
             }
