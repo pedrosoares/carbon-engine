@@ -42,6 +42,52 @@ pub(crate) fn fused_decode_enabled() -> bool {
 }
 
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+/// Each query row of `s` under selection `x`: its visible slots appended to `slots`, the end
+/// offset to `starts` (the paged decode kernel's per-row tables).
+fn push_row_slots(s: &SeqCtx, x: &Selection, slots: &mut Vec<u32>, starts: &mut Vec<u32>) -> Result<()> {
+    let first = s.kv_len - s.q_len;
+    let words: Option<(Vec<u32>, usize)> = match x {
+        Selection::Blocks(QsaRows { bits: Some(bits), .. }) => Some((bits.flatten_all()?.to_vec1()?, bits.dim(1)?)),
+        _ => None,
+    };
+    for i in 0..s.q_len {
+        let end = first + i + 1;
+        match x {
+            Selection::Slots(v) => slots.extend_from_slice(v),
+            Selection::All => slots.extend_from_slice(&s.slots[..end]),
+            Selection::Blocks(rows) => {
+                let r = rows.ratio;
+                let visible = end / r;
+                let mut take = |k: usize| slots.extend_from_slice(&s.slots[k * r..(k + 1) * r]);
+                match (&words, rows.blocks.get(i)) {
+                    (Some((w, n)), _) => {
+                        let row = &w[i * n..(i + 1) * n];
+                        (0..visible).filter(|&k| row[k / 32] >> (k % 32) & 1 == 1).for_each(&mut take);
+                    }
+                    (None, Some(Some(list))) => list.iter().for_each(|&k| take(k as usize)),
+                    (None, _) => (0..visible).for_each(&mut take),
+                }
+                slots.extend_from_slice(&s.slots[visible * r..end]);
+            }
+        }
+        starts.push(slots.len() as u32);
+    }
+    Ok(())
+}
+
+/// The tiled prefill kernel's tables for one sequence alone.
+#[cfg(feature = "cuda")]
+fn single_prefill_ctx(s: &SeqCtx, device: &Device) -> Result<PrefillCtx> {
+    const TILE: usize = 64; // kernels::cuda::PREFILL_TILE
+    let tiles: Vec<u32> = (0..s.q_len).step_by(TILE).flat_map(|q0| [0u32, q0 as u32]).collect();
+    let nt = tiles.len();
+    Ok(PrefillCtx {
+        slots: Tensor::from_vec(s.slots[..s.kv_len].to_vec(), s.kv_len, device)?,
+        seqinfo: Tensor::from_vec(vec![0u32, s.q_len as u32, 0, s.kv_len as u32], 4, device)?,
+        tiles: Tensor::from_vec(tiles, nt, device)?,
+    })
+}
+
 fn disable_fused_decode(e: &anyhow::Error) {
     if FUSED_DECODE.swap(false, std::sync::atomic::Ordering::Relaxed) {
         tracing::warn!("fused attention kernels disabled, using the generic path: {e:#}");
@@ -1223,33 +1269,7 @@ impl Attention {
             let mut slots = Vec::new();
             let mut starts = vec![0u32];
             for (s, x) in b.seqs.iter().zip(sel) {
-                let first = s.kv_len - s.q_len;
-                let words: Option<(Vec<u32>, usize)> = match x {
-                    Selection::Blocks(QsaRows { bits: Some(bits), .. }) => Some((bits.flatten_all()?.to_vec1()?, bits.dim(1)?)),
-                    _ => None,
-                };
-                for i in 0..s.q_len {
-                    let end = first + i + 1;
-                    match x {
-                        Selection::Slots(v) => slots.extend_from_slice(v),
-                        Selection::All => slots.extend_from_slice(&s.slots[..end]),
-                        Selection::Blocks(rows) => {
-                            let r = rows.ratio;
-                            let visible = end / r;
-                            let mut take = |k: usize| slots.extend_from_slice(&s.slots[k * r..(k + 1) * r]);
-                            match (&words, rows.blocks.get(i)) {
-                                (Some((w, n)), _) => {
-                                    let row = &w[i * n..(i + 1) * n];
-                                    (0..visible).filter(|&k| row[k / 32] >> (k % 32) & 1 == 1).for_each(&mut take);
-                                }
-                                (None, Some(Some(list))) => list.iter().for_each(|&k| take(k as usize)),
-                                (None, _) => (0..visible).for_each(&mut take),
-                            }
-                            slots.extend_from_slice(&s.slots[visible * r..end]);
-                        }
-                    }
-                    starts.push(slots.len() as u32);
-                }
+                push_row_slots(s, x, &mut slots, &mut starts)?;
             }
             let (n, rows) = (slots.len(), starts.len());
             let pc = PagedCtx {
@@ -1268,6 +1288,31 @@ impl Attention {
                     return Ok(o);
                 }
             }
+        }
+        // packed (TurboQuant) pools are only read by the fused kernels: a batch of several
+        // sequences (concurrent prompts, or a prefill chunk next to decode rows) runs them one
+        // sequence at a time
+        #[cfg(feature = "cuda")]
+        if kv.packed() {
+            let mut outs = Vec::with_capacity(b.seqs.len());
+            for (s, x) in b.seqs.iter().zip(sel) {
+                let qs = q.narrow(0, s.q_start, s.q_len)?;
+                let o = match x {
+                    Selection::All => self.prefill_fused(&qs, &single_prefill_ctx(s, device)?, kv),
+                    Selection::Blocks(QsaRows { bits: Some(bits), ratio, .. }) => {
+                        self.prefill_fused_qsa(&qs, &single_prefill_ctx(s, device)?, kv, bits, *ratio)
+                    }
+                    _ => {
+                        let (mut slots, mut starts) = (Vec::new(), vec![0u32]);
+                        push_row_slots(s, x, &mut slots, &mut starts)?;
+                        let (n, rows) = (slots.len(), starts.len());
+                        let pc = PagedCtx { slots: Tensor::from_vec(slots, n, device)?, starts: Tensor::from_vec(starts, rows, device)? };
+                        self.decode_fused(&qs, None, &pc, kv, None)
+                    }
+                };
+                outs.push(anyhow::Context::context(o, "packed KV pools are only read by the fused CUDA attention kernels (unavailable)")?);
+            }
+            return Ok(if outs.len() == 1 { outs.pop().unwrap() } else { Tensor::cat(&outs, 0)? });
         }
         let mut outs = Vec::with_capacity(b.seqs.len());
         for (s, x) in b.seqs.iter().zip(sel) {
