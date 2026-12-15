@@ -34,6 +34,13 @@ fn attn_prep_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("CARBON_ATTN_PREP").map_or(true, |v| v != "0"))
 }
 
+/// The one-launch prep kernels (`attn_prep_tq4`, `qsa_prep`) live in the tensor-core attention
+/// module: only GPUs that build it (not the ROCm builds) run them.
+#[cfg(feature = "cuda")]
+fn attn_prep_on(dev: &Device) -> bool {
+    attn_prep_enabled() && matches!(dev, Device::Cuda(d) if crate::kernels::cuda::has_tensor_cores(d))
+}
+
 pub(crate) fn fused_decode_enabled() -> bool {
     use std::sync::atomic::Ordering;
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -840,7 +847,7 @@ impl Indexer {
         let (nh, d) = (self.heads, self.dim);
         let qk = self.qk.forward(x)?;
         #[cfg(feature = "cuda")]
-        if attn_prep_enabled() && qk.device().is_cuda() && qk.dims() == [t, (nh + 1) * d] && qk.is_contiguous() {
+        if attn_prep_on(qk.device()) && qk.dims() == [t, (nh + 1) * d] && qk.is_contiguous() {
             let (qn, eps) = self.q_norm.parts();
             if let Ok(q) = crate::kernels::cuda::qsa_prep(&qk, nh, d, qn, eps, &b.cos, &b.sin, pool, &b.scatter_idx) {
                 return Ok(q);
@@ -1154,7 +1161,7 @@ impl Attention {
     fn forward_prep_fused(&self, x: &Tensor, qp: &Tensor, k: &Tensor, v: &Tensor, b: &DeviceBatch, kv: &LayerKv) -> Result<Option<Tensor>> {
         let (h, kvh, d) = (self.heads, self.kv_heads, self.head_dim);
         let (Some((rot, _)), Some(_)) = (&kv.rot, &b.paged) else { return Ok(None) };
-        if kv.fmt != crate::kvcache::KvFormat::Turbo4 || kv.simulated() || !attn_prep_enabled() || !fused_decode_enabled()
+        if kv.fmt != crate::kvcache::KvFormat::Turbo4 || kv.simulated() || !attn_prep_on(qp.device()) || !fused_decode_enabled()
             || !crate::kernels::cuda::paged_decode_supported(h, kvh, d) || qp.dtype() != kv.dtype
             || !matches!(qp.dtype(), candle_core::DType::BF16 | candle_core::DType::F16)
         {

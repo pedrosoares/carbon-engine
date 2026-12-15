@@ -57,12 +57,25 @@ __device__ __forceinline__ unsigned carbon_xor_lanes(unsigned v, int off) {
     return __shfl_xor(v, off);
 }
 template <class T> __device__ __forceinline__ T carbon_shfl_xor(T v, int off) {
-    static_assert(sizeof(T) % 4 == 0, "whole words");
-    unsigned w[sizeof(T) / 4];
-    __builtin_memcpy(w, &v, sizeof(T));
-    for (unsigned i = 0; i < sizeof(T) / 4; ++i) w[i] = carbon_xor_lanes(w[i], off);
-    __builtin_memcpy(&v, w, sizeof(T));
-    return v;
+    if constexpr (sizeof(T) == 2) {
+        // half / bf16 (candle's reductions): the 16 bits in one word
+        unsigned short h;
+        __builtin_memcpy(&h, &v, 2);
+        h = (unsigned short)carbon_xor_lanes((unsigned)h, off);
+        __builtin_memcpy(&v, &h, 2);
+        return v;
+    } else {
+        static_assert(sizeof(T) % 4 == 0, "whole words");
+        unsigned w[sizeof(T) / 4];
+        __builtin_memcpy(w, &v, sizeof(T));
+        for (unsigned i = 0; i < sizeof(T) / 4; ++i) w[i] = carbon_xor_lanes(w[i], off);
+        __builtin_memcpy(&v, w, sizeof(T));
+        return v;
+    }
+}
+// with a segment width (candle passes 32): an xor offset below the width stays in its segment
+template <class T> __device__ __forceinline__ T carbon_shfl_xor(T v, int off, int /*width*/) {
+    return carbon_shfl_xor(v, off);
 }
 
 // Every warp operation in these kernels covers the whole 32-lane warp, so the masks CUDA wants
@@ -75,6 +88,21 @@ template <class T> __device__ __forceinline__ T carbon_shfl_xor(T v, int off) {
 #define __match_any_sync(mask, v) ((unsigned)__match_any(v))
 #define __any_sync(mask, p) __any(p)
 #define __all_sync(mask, p) __all(p)
+
+// CUDA's L2-only load, which the decode kernels use to read what other blocks of the same launch
+// wrote (HIP has it only for half types): device-coherent loads word by word, skipping the
+// non-coherent per-CU cache. The non-template half overloads still win for half types.
+template <class T> __device__ __forceinline__ T __ldcg(const T* p) {
+    static_assert(sizeof(T) % 4 == 0, "whole words");
+    unsigned w[sizeof(T) / 4];
+    const unsigned* s = (const unsigned*)p;
+    for (unsigned i = 0; i < sizeof(T) / 4; ++i) w[i] = __hip_atomic_load(s + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    T v;
+    __builtin_memcpy(&v, w, sizeof(T));
+    return v;
+}
+// a short pause in a spin wait
+__device__ __forceinline__ void __nanosleep(unsigned) { __builtin_amdgcn_s_sleep(1); }
 
 // 4 x 8-bit dot products: RDNA2 has signed x signed in hardware; mixed signs go through an
 // offset (w_u8 = (w ^ 0x80)_s8 + 128)
