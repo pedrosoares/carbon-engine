@@ -429,6 +429,12 @@ pub fn kernel_selftest(device: &Device, dtype: DType) -> Vec<(&'static str, Resu
                 "carbon paged decode attention (vs cpu)",
                 Box::new(move || check_paged_decode(d, dtype)),
             ));
+            if dtype != DType::F32 {
+                ops.push((
+                    "carbon attention prep, turbo4 pools (vs tensor ops)",
+                    Box::new(move || check_attn_prep(d, dtype)),
+                ));
+            }
         }
         ops
     };
@@ -603,6 +609,48 @@ fn check_hc_kernels(d: &Device, dtype: DType) -> candle_core::Result<()> {
             }
         }
     }
+    // the coalesced Q8 kernels (channels a multiple of 4096) on 12 tokens in one launch (two
+    // groups of the blocks' 8) against two reads of 6, bit for bit
+    {
+        let (g, h, r, t) = (4usize, 1024usize, 256usize, 12usize);
+        let c = g * h;
+        let kind = crate::gguf::KKind::Q8;
+        let weight = |rows: usize, cols: usize| -> candle_core::Result<Tensor> {
+            let mut b = Tensor::rand(0f32, 255.99, rows * cols / 256 * kind.block_bytes(), &cpu)?.to_dtype(DType::U8)?.to_vec1::<u8>()?;
+            for (i, blk) in b.chunks_exact_mut(kind.block_bytes()).enumerate() {
+                for j in 0..8 {
+                    blk[2 * j..2 * j + 2].copy_from_slice(&half::f16::from_f32(0.0002 + 0.00005 * ((i + j) % 7) as f32).to_le_bytes());
+                }
+            }
+            let n = b.len() / rows;
+            on(&Tensor::from_vec(b, (rows, n), &cpu)?)
+        };
+        let (down, up, ij) = (weight(r, c)?, weight(c, r)?, weight(g, c)?);
+        let nwd = on(&Tensor::rand(0.5f32, 1.5, c, &cpu)?)?;
+        let w = st::HcWeights { norm: &nwd, down: &down, up: &up, inject: Some(&ij), q8: true, eps: 1e-6 };
+        let x = on(&Tensor::randn(0f32, 1.0, (t, c), &cpu)?.to_dtype(dtype)?)?;
+        let py = on(&Tensor::randn(0f32, 1.0, (t, h), &cpu)?.to_dtype(dtype)?)?;
+        let pi = on(&Tensor::rand(0f32, 2.0, (t, g), &cpu)?.to_dtype(dtype)?)?;
+        let bits = |p: &Tensor| -> candle_core::Result<Vec<u32>> {
+            Ok(p.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?.iter().map(|v| v.to_bits()).collect())
+        };
+        let all = st::hc_read(&x, Some((&py, &pi)), &w)?;
+        let prep_all = bits(&st::prepared(&all.mixed).expect("just read"))?;
+        let mut parts = vec![];
+        for r0 in [0usize, 6] {
+            let o = st::hc_read(&x.narrow(0, r0, 6)?, Some((&py.narrow(0, r0, 6)?, &pi.narrow(0, r0, 6)?)), &w)?;
+            let p = bits(&st::prepared(&o.mixed).expect("just read"))?;
+            parts.push((o, p));
+        }
+        let cat = |f: &dyn Fn(&st::HcOut) -> Tensor| Tensor::cat(&[f(&parts[0].0), f(&parts[1].0)], 0);
+        if bits(&all.x)? != bits(&cat(&|o| o.x.clone())?)?
+            || bits(&all.mixed)? != bits(&cat(&|o| o.mixed.clone())?)?
+            || bits(all.inject.as_ref().unwrap())? != bits(&cat(&|o| o.inject.clone().unwrap())?)?
+            || prep_all != [parts[0].1.clone(), parts[1].1.clone()].concat()
+        {
+            candle_core::bail!("q8 read of 12 tokens differs from two reads of 6");
+        }
+    }
     Ok(())
 }
 
@@ -673,6 +721,33 @@ fn check_kquant_kernels(d: &Device, dtype: DType, kind: crate::gguf::KKind) -> c
             let et = rel(&k::kquant_gemm_tc(&prep, &q, DType::F32)?, &a)?;
             if et > 1e-4 {
                 candle_core::bail!("tensor-core gemm ({t} rows) differs from the dp4a kernel: rel err {et:.2e}");
+            }
+        }
+    }
+    // 9 to 16 rows (decode batches past 8): one launch of the wide tensor-core GEMM and the
+    // per-row kernels in pieces must give each row exactly what 8-row launches give it
+    for t in [12usize, 16] {
+        let x = Tensor::rand(-1f32, 1.0, (t, kk), &cpu)?.to_dtype(dtype)?.to_device(d)?;
+        let prep = k::kquant_prep(&x)?;
+        let bits = |a: &Tensor| -> candle_core::Result<Vec<u32>> {
+            Ok(a.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?.into_iter().map(f32::to_bits).collect())
+        };
+        let halves = |f: &dyn Fn(&Tensor) -> candle_core::Result<Tensor>| -> candle_core::Result<Tensor> {
+            Tensor::cat(&[f(&prep.narrow(0, 0, 8)?)?, f(&prep.narrow(0, 8, t - 8)?)?], 0)
+        };
+        let gv = |p: &Tensor| k::kquant_gemv_prepared(p, &q, dtype);
+        if bits(&gv(&prep)?)? != bits(&halves(&gv)?)? {
+            candle_core::bail!("dp4a gemv ({t} rows) differs from 8-row launches");
+        }
+        if k::kquant_tc_enabled() && !kind.is_iq() {
+            let tc = |p: &Tensor| k::kquant_gemm_tc(p, &q, dtype);
+            if bits(&tc(&prep)?)? != bits(&halves(&tc)?)? {
+                candle_core::bail!("tensor-core gemm ({t} rows) differs from 8-row launches");
+            }
+            let ws = [&q, &q];
+            let mt = |p: &Tensor| -> candle_core::Result<Tensor> { Tensor::cat(&k::kquant_gemv_multi(p, &ws, dtype)?, 1) };
+            if bits(&mt(&prep)?)? != bits(&halves(&mt)?)? {
+                candle_core::bail!("multi-weight gemm ({t} rows) differs from 8-row launches");
             }
         }
     }
@@ -846,7 +921,7 @@ fn check_moe_kernels(d: &Device, dtype: DType, fmt: u8) -> candle_core::Result<(
             if !step::moe_step_supported(&table, Some(&s), &gw, dtype, k) {
                 candle_core::bail!("the MoE step kernels refuse this block");
             }
-            let st = step::MoeStep::route(&table, Some(s), &gw, x, k, true)?;
+            let st = step::MoeStep::route_deferred(&table, Some(s), &gw, x, k, true, true)?;
             Ok((st.compute()?.to_device(&cpu)?.to_dtype(DType::F32)?, st.route.to_vec1()?))
         };
         if !kc::kquant_exact() && step::moe_step_enabled(d) {
@@ -883,6 +958,18 @@ fn check_moe_kernels(d: &Device, dtype: DType, fmt: u8) -> candle_core::Result<(
                 let (one, _) = run(&xd.narrow(0, ti, 1)?.copy()?)?;
                 if (one.get(0)? - y.get(ti)?)?.abs()?.max_all()?.to_scalar::<f32>()? != 0.0 {
                     candle_core::bail!("moe step: a token alone differs from the same token in a longer step");
+                }
+            }
+            // 9 to 16 rows (two token groups in one launch) against two launches of the halves
+            for tw in [10usize, 13] {
+                let xw = (Tensor::randn(0f32, 1.0, (tw, h), &cpu)?.to_dtype(dtype)?.to_device(d)? * 0.3)?;
+                let (yw, _) = run(&xw)?;
+                let n = tw.div_ceil(2);
+                let (ya, _) = run(&xw.narrow(0, 0, n)?.copy()?)?;
+                let (yb, _) = run(&xw.narrow(0, n, tw - n)?.copy()?)?;
+                let halves = Tensor::cat(&[ya, yb], 0)?;
+                if (yw - halves)?.abs()?.max_all()?.to_scalar::<f32>()? != 0.0 {
+                    candle_core::bail!("moe step: {tw} rows in one launch differ from its halves");
                 }
             }
         }
@@ -1256,6 +1343,102 @@ fn check_gdn_sequence(d: &Device) -> candle_core::Result<()> {
 }
 
 /// Compare carbon's fused paged decode attention with a CPU softmax reference (GQA, ragged).
+/// attn_prep_tq4 against the tensor ops it replaces: RMSNorm, partial rotary, the pool rotation
+/// and kv_packed_write.
+#[cfg(feature = "cuda")]
+fn check_attn_prep(d: &Device, dtype: DType) -> candle_core::Result<()> {
+    use crate::kernels::cuda as kc;
+    use crate::kvcache::KvFormat;
+    let (t, h, kvh, hd, half, slots) = (3usize, 4usize, 2usize, 256usize, 32usize, 8usize);
+    let r = |shape: &[usize], s: f64| -> candle_core::Result<Tensor> { (Tensor::randn(0f32, 1.0, shape, d)? * s)?.to_dtype(dtype) };
+    let qp = r(&[t, h * 2 * hd], 1.0)?;
+    let (k, v) = (r(&[t, kvh * hd], 1.0)?, r(&[t, kvh * hd], 1.0)?);
+    let (qn, kn) = ((r(&[hd], 0.2)? + 1.0)?, (r(&[hd], 0.2)? + 1.0)?);
+    let ang = Tensor::rand(0f32, 6.0, (t, half), d)?;
+    let (cos, sin) = (ang.cos()?.to_dtype(dtype)?, ang.sin()?.to_dtype(dtype)?);
+    // an orthogonal matrix, as the pools' rotations are (the packed scale relies on it)
+    let m: Vec<f32> = crate::kvcache::random_rotation(hd, 3).into_iter().map(|x| x as f32).collect();
+    let rot = Tensor::from_vec(m, (hd, hd), d)?.to_dtype(dtype)?;
+    let row = kvh * (hd / 2 + 4);
+    let pools = || -> candle_core::Result<(Tensor, Tensor)> { Ok((Tensor::zeros((slots, row), DType::U8, d)?, Tensor::zeros((slots, row), DType::U8, d)?)) };
+    let slot_of = [5u32, 1, 6];
+    let idx: Vec<u32> = slot_of.iter().flat_map(|&s| std::iter::repeat_n(s, kvh * hd)).collect();
+    let idx = Tensor::from_vec(idx, (t, kvh * hd), d)?;
+    let eps = 1e-6f32;
+    // the tensor ops
+    let q = qp.reshape((t, h, 2 * hd))?.narrow(2, 0, hd)?;
+    let q = candle_nn::ops::rms_norm(&q.contiguous()?, &qn, eps)?;
+    let kk = candle_nn::ops::rms_norm(&k.reshape((t, kvh, hd))?.contiguous()?, &kn, eps)?;
+    let q = crate::model::layers::Rotary::apply(&q, &cos, &sin).map_err(|e| candle_core::Error::Msg(format!("{e:#}")))?;
+    let kk = crate::model::layers::Rotary::apply(&kk, &cos, &sin).map_err(|e| candle_core::Error::Msg(format!("{e:#}")))?;
+    let qr = q.reshape((t * h, hd))?.matmul(&rot)?.reshape((t, h, hd))?;
+    let (kp, vp) = pools()?;
+    let kr = kk.reshape((t * kvh, hd))?.matmul(&rot)?.reshape((t, kvh * hd))?;
+    let vr = v.reshape((t * kvh, hd))?.matmul(&rot)?.reshape((t, kvh * hd))?;
+    kc::kv_packed_write(&kr, &kp, &idx, kvh, KvFormat::Turbo4)?;
+    kc::kv_packed_write(&vr, &vp, &idx, kvh, KvFormat::Turbo4)?;
+    // the fused launch
+    let (kp2, vp2) = pools()?;
+    let (q2, qr2) = kc::attn_prep_tq4(&qp, 2 * hd, &k, &v, Some((&qn, &kn, eps)), &cos, &sin, &rot, &kp2, &vp2, &idx, h, kvh, hd)?;
+    let f = |x: &Tensor| x.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>();
+    let rel = |a: &Tensor, b: &Tensor| -> candle_core::Result<f32> {
+        let (a, b) = (f(a)?, f(b)?);
+        let top = b.iter().fold(0f32, |m, x| m.max(x.abs())) + 1e-6;
+        Ok(a.iter().zip(&b).fold(0f32, |m, (x, y)| m.max((x - y).abs())) / top)
+    };
+    let eq = rel(&q2, &q)?;
+    if eq > 1e-2 {
+        candle_core::bail!("queries: rel err {eq:.2e}");
+    }
+    let er = rel(&qr2, &qr)?;
+    if er > 2e-2 {
+        candle_core::bail!("rotated queries: rel err {er:.2e}");
+    }
+    // packed vectors: nibble codes may differ where a rounding lands on a boundary; scales close
+    for (a, b, what) in [(&kp2, &kp, "keys"), (&vp2, &vp, "values")] {
+        let (a, b) = (a.to_vec2::<u8>()?, b.to_vec2::<u8>()?);
+        let (mut diff, mut n) = (0usize, 0usize);
+        for &sl in &slot_of {
+            let (ra, rb) = (&a[sl as usize], &b[sl as usize]);
+            for g in 0..kvh {
+                let o = g * (hd / 2 + 4);
+                for i in 0..hd / 2 {
+                    diff += usize::from(ra[o + i] & 15 != rb[o + i] & 15) + usize::from(ra[o + i] >> 4 != rb[o + i] >> 4);
+                    n += 2;
+                }
+                let sc = |r: &[u8]| f32::from_le_bytes([r[o + hd / 2], r[o + hd / 2 + 1], r[o + hd / 2 + 2], r[o + hd / 2 + 3]]);
+                let (x, y) = (sc(ra), sc(rb));
+                if !((x - y).abs() <= 1e-2 * y.abs() && y > 0.0) {
+                    candle_core::bail!("{what}: scale {x} vs {y}");
+                }
+            }
+        }
+        if diff * 50 > n {
+            candle_core::bail!("{what}: {diff} of {n} codes differ");
+        }
+    }
+    // the QSA indexer's prep: queries normed and roped, raw keys into the pool
+    let (nh, id) = (4usize, 128usize);
+    let qk = r(&[t, (nh + 1) * id], 1.0)?;
+    let iqn = (r(&[id], 0.2)? + 1.0)?;
+    let iq = candle_nn::ops::rms_norm(&qk.narrow(1, 0, nh * id)?.reshape((t, nh, id))?.contiguous()?, &iqn, eps)?;
+    let iq = crate::model::layers::Rotary::apply(&iq, &cos, &sin).map_err(|e| candle_core::Error::Msg(format!("{e:#}")))?;
+    let pool = Tensor::zeros((slots, id), dtype, d)?;
+    let iq2 = kc::qsa_prep(&qk, nh, id, &iqn, eps, &cos, &sin, &pool, &idx)?;
+    let ei = rel(&iq2, &iq)?;
+    if ei > 1e-2 {
+        candle_core::bail!("indexer queries: rel err {ei:.2e}");
+    }
+    let keys = pool.to_dtype(DType::F32)?.to_vec2::<f32>()?;
+    let want = qk.narrow(1, nh * id, id)?.to_dtype(DType::F32)?.to_vec2::<f32>()?;
+    for (ti, &sl) in slot_of.iter().enumerate() {
+        if keys[sl as usize] != want[ti] {
+            candle_core::bail!("indexer keys: token {ti} not stored at slot {sl}");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 fn check_paged_decode(d: &Device, dtype: DType) -> candle_core::Result<()> {
     // short ragged rows; then several chunks of the chunked kernel at Qwen3.5's head geometry

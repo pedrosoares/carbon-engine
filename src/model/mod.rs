@@ -741,10 +741,39 @@ impl LayerStack {
         {
             bail!("KV cache not allocated for layers {:?}", self.range);
         }
+        // a captured step: its tables in one packed upload
+        #[cfg(feature = "cuda")]
+        let mut ple_emb = vec![];
+        #[cfg(feature = "cuda")]
+        if p.device.is_cuda() && self.comm.world() == 1 && mtp::packed_batches() {
+            let t0 = std::time::Instant::now();
+            if let Ok(mut hb) = DeviceBatch::build_host(meta, &self.rotary, self.kv_width, &p.device) {
+                crate::hostprof::add("v.build", t0);
+                let t0 = std::time::Instant::now();
+                for l in &self.layers {
+                    if let Residual::Hyper { ple: Some(pi), .. } = &l.residual {
+                        hb.ple_emb.push(pi.0.embed(&hb, &p.device, p.dtype)?);
+                    }
+                }
+                crate::hostprof::add("v.ple", t0);
+                if let Some(y) = self.forward_graph_packed(meta, &x, &hb)? {
+                    return Ok(y);
+                }
+                ple_emb = std::mem::take(&mut hb.ple_emb);
+            }
+        }
+        let t0 = std::time::Instant::now();
         let mut b = DeviceBatch::build(meta, &self.rotary, self.kv_width, &p.device)?;
-        for l in &self.layers {
-            if let Residual::Hyper { ple: Some(pi), .. } = &l.residual {
-                b.ple_emb.push(pi.0.embed(&b, &p.device, p.dtype)?);
+        crate::hostprof::add("v.build", t0);
+        #[cfg(feature = "cuda")]
+        {
+            b.ple_emb = ple_emb;
+        }
+        if b.ple_emb.is_empty() {
+            for l in &self.layers {
+                if let Residual::Hyper { ple: Some(pi), .. } = &l.residual {
+                    b.ple_emb.push(pi.0.embed(&b, &p.device, p.dtype)?);
+                }
             }
         }
         #[cfg(feature = "cuda")]
@@ -846,6 +875,9 @@ impl LayerStack {
         if let (Some((y, inj)), Some(Residual::Hyper { mlp, .. })) = (pending, self.layers.last().map(|l| &l.residual)) {
             x = mlp.combine(&x, &y, &inj)?;
         }
+        // a captured step must not free the previous step's buffers (hc_read keeps its last output)
+        #[cfg(feature = "cuda")]
+        crate::kernels::step::clear_prepared();
         Ok(x)
     }
 
@@ -904,8 +936,51 @@ pub struct ModelHead {
     /// Qwen3.8: the embedding is copied into this many residual streams.
     streams: usize,
     lm_head: layers::QLinear,
+    /// MTP drafts score only these tokens: the LM head's rows for them, and their ids
+    /// (`--mtp-draft-vocab` / `CARBON_MTP_DRAFT_VOCAB`: a file of little-endian 32-bit token ids).
+    draft: Option<(layers::QLinear, Vec<u32>)>,
+    /// The draft vocabulary's embedding rows on the head device (for [`ModelHead::embed_picks`]).
+    draft_map_dev: std::sync::OnceLock<Tensor>,
     pub device: Device,
     pub dtype: DType,
+}
+
+/// The LM head's rows for the draft vocabulary in `path` (K-quant heads only).
+fn draft_head(lm_head: &layers::QLinear, path: &str) -> Result<Option<(layers::QLinear, Vec<u32>)>> {
+    let layers::QLinear::KQuant(q) = lm_head else {
+        tracing::warn!("--mtp-draft-vocab: only for a K-quant LM head; drafts score every token");
+        return Ok(None);
+    };
+    let raw = anyhow::Context::with_context(std::fs::read(path), || format!("reading the draft vocabulary {path}"))?;
+    let mut ids: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).filter(|&i| (i as usize) < q.rows).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        bail!("the draft vocabulary {path} has no token of this model");
+    }
+    let idx = Tensor::from_slice(&ids, ids.len(), q.data.device())?;
+    let mut data = q.data.index_select(&idx, 0)?;
+    let mut kind = q.kind;
+    // the drafts only propose tokens (the verify pass scores them with the full head): their
+    // head in 4 bits reads less per draft step (Qwen4's Q6_K head: 178 -> 122 MB for 106k rows)
+    let requant = std::env::var("CARBON_MTP_DRAFT_Q4K").map_or(true, |v| v != "0");
+    if requant && q.kind != crate::gguf::KKind::Q4K && !q.kind.is_iq() && q.cols % crate::gguf::QK_K == 0 {
+        use rayon::prelude::*;
+        let rb = q.cols / crate::gguf::QK_K * q.kind.block_bytes();
+        let host: Vec<u8> = data.flatten_all()?.to_vec1()?;
+        let packed: Vec<u8> = host
+            .par_chunks(rb * 1024)
+            .flat_map_iter(|rows| {
+                let n = rows.len() / rb;
+                crate::gguf::quantize_q4k(&crate::gguf::dequant_kquant(q.kind, rows, n, q.cols))
+            })
+            .collect();
+        let qrb = q.cols / crate::gguf::QK_K * crate::gguf::KKind::Q4K.block_bytes();
+        data = Tensor::from_vec(packed, (ids.len(), qrb), q.data.device())?;
+        kind = crate::gguf::KKind::Q4K;
+    }
+    tracing::info!("MTP drafts score {} of {} tokens ({path}){}", ids.len(), q.rows, if kind != q.kind { ", their head in Q4_K" } else { "" });
+    Ok(Some((layers::QLinear::KQuant(crate::gguf::KQuant { kind, data, rows: ids.len(), cols: q.cols }), ids)))
 }
 
 impl ModelHead {
@@ -917,6 +992,8 @@ impl ModelHead {
             return Ok(Self {
                 inkling: Some(inkling::Head::load(src, cfg, &p.device)?),
                 lm_head: layers::QLinear::Dense(Linear::new(Tensor::zeros((1, 1), p.dtype, &p.device)?, None)),
+                draft: None,
+                draft_map_dev: Default::default(),
                 norm: FinalNorm::Rms(RmsNorm::load(src, "output_norm.weight", cfg.rms_norm_eps, p)?),
                 embed,
                 streams: 1,
@@ -958,6 +1035,10 @@ impl ModelHead {
                 1,
             ),
         };
+        let draft = match std::env::var("CARBON_MTP_DRAFT_VOCAB") {
+            Ok(path) if !path.is_empty() => draft_head(&lm_head, &path)?,
+            _ => None,
+        };
         Ok(Self {
             #[cfg(feature = "cuda")]
             inkling: None,
@@ -965,6 +1046,8 @@ impl ModelHead {
             norm,
             streams,
             lm_head,
+            draft,
+            draft_map_dev: Default::default(),
             device: p.device.clone(),
             dtype: p.dtype,
         })
@@ -999,10 +1082,48 @@ impl ModelHead {
         Ok(e)
     }
 
+    /// The embeddings of the tokens picked by `logit_pick_dev` rows (`picks` [R, 2] f32, of the
+    /// draft vocabulary when there is one), without reading them back.
+    /// Only with a draft vocabulary: its embedding rows are copied to the head device once.
+    #[cfg(feature = "cuda")]
+    pub fn embed_picks(&self, picks: &Tensor) -> Result<Tensor> {
+        let Some((_, ids)) = &self.draft else {
+            bail!("embed_picks: no draft vocabulary");
+        };
+        if self.inkling.is_some() || !self.device.is_cuda() {
+            bail!("embed_picks: not on a CUDA head");
+        }
+        if self.draft_map_dev.get().is_none() {
+            let idx = Tensor::from_slice(ids, ids.len(), self.embed.device())?;
+            let rows = self.embed.index_select(&idx, 0)?.to_device(&self.device)?;
+            let _ = self.draft_map_dev.set(rows);
+        }
+        let table = self.draft_map_dev.get().expect("draft embeddings");
+        let at = crate::kernels::cuda::pick_ids_dev(&picks.to_device(&self.device)?, None)?;
+        Ok(table.index_select(&at, 0)?)
+    }
+
     /// Logits in f32 for already mixed states `[R, H]` (the MTP head's output).
     pub fn project(&self, mixed: &Tensor) -> Result<Tensor> {
         let h = mixed.to_device(&self.device)?.to_dtype(self.dtype)?;
         Ok(self.lm_head.forward(&h)?.to_dtype(DType::F32)?)
+    }
+
+    /// [`ModelHead::project`] for MTP drafts: the logits of the draft vocabulary, and its token ids
+    /// (`None`: every token, the logits' own column).
+    pub fn project_draft(&self, mixed: &Tensor) -> Result<(Tensor, Option<&[u32]>)> {
+        match &self.draft {
+            Some((head, ids)) => {
+                let h = mixed.to_device(&self.device)?.to_dtype(self.dtype)?;
+                Ok((head.forward(&h)?.to_dtype(DType::F32)?, Some(ids)))
+            }
+            None => Ok((self.project(mixed)?, None)),
+        }
+    }
+
+    /// The draft vocabulary's token ids, if drafts score a subset.
+    pub fn draft_ids(&self) -> Option<&[u32]> {
+        self.draft.as_ref().map(|(_, ids)| ids.as_slice())
     }
 
     /// Logits in f32 for the selected rows of `hidden`.

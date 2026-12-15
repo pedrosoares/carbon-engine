@@ -685,6 +685,19 @@ impl MoeBlock {
     #[cfg(feature = "cuda")]
     fn step(&self, x: &Tensor) -> Result<Option<Tensor>> {
         use crate::kernels::step as st;
+        let t = x.dim(0)?;
+        if t > crate::kernels::cuda::MAX_GEMV_ROWS && t <= crate::kernels::cuda::MAX_DECODE_ROWS && !st::moe_fused_rows(t, self.top_k) {
+            // the step kernels take 8 rows: two balanced halves (a row's output is its own; the
+            // halves share few experts, so the weights are read about once either way)
+            let n = t.div_ceil(2);
+            let Some(a) = self.step(&x.narrow(0, 0, n)?)? else {
+                return Ok(None);
+            };
+            let Some(b) = self.step(&x.narrow(0, n, t - n)?)? else {
+                anyhow::bail!("moe step: the second half of a step fell back");
+            };
+            return Ok(Some(Tensor::cat(&[a, b], 0)?));
+        }
         let (table, bank) = match (&self.experts, &self.kernel_table) {
             (Experts::Banked { bank, row, table }, _) => (table, Some((bank, *row, table))),
             (_, Some(table)) => (table, None),
@@ -700,7 +713,7 @@ impl MoeBlock {
         if self.gate.bias().is_some() || !st::moe_step_supported(table, shared.as_ref(), self.gate.weight(), x.dtype(), self.top_k) {
             return Ok(None);
         }
-        let s = st::MoeStep::route(table, shared, self.gate.weight(), x, self.top_k, self.norm_topk)?;
+        let s = st::MoeStep::route_deferred(table, shared, self.gate.weight(), x, self.top_k, self.norm_topk, bank.is_none())?;
         if let Some((bank, row, table)) = bank {
             let pairs = x.dim(0)? * self.top_k;
             bank.ensure(row, table, &s.route.narrow(0, 0, 2 * pairs)?, pairs)?;

@@ -19,9 +19,15 @@ pub mod cuda;
 #[cfg(feature = "cuda")]
 pub mod inkling;
 #[cfg(feature = "cuda")]
+pub mod pdl;
+#[cfg(feature = "cuda")]
 pub mod step;
 
 /// Largest batch the fused kernels handle; bigger batches dequantize once and use the GEMM.
+/// Rows a decode step runs in one pass (`CARBON_DECODE_CHUNK` overrides): the K-quant projections
+/// take up to 16 on the GPU.
+pub const MAX_DECODE_CHUNK: usize = 16;
+
 pub const MAX_FUSED_ROWS: usize = 16;
 
 fn e4m3_lut() -> &'static [f32; 256] {

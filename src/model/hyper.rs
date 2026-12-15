@@ -116,6 +116,36 @@ impl GatedResidual {
         })
     }
 
+    /// Dense weights re-quantized to Q8 for the fused kernels (the MTP head, whose GGUF weights
+    /// are other K-quants: its drafts only need to be good guesses, the main model checks them).
+    pub fn requant_q8(&mut self, p: &Placement) -> Result<()> {
+        if !Self::keeps_q8(p) {
+            return Ok(());
+        }
+        let all = [&self.down, &self.up].into_iter().chain(self.inject.as_ref());
+        let ok = all.into_iter().all(|q| match q {
+            QLinear::Dense(l) => l.bias().is_none() && l.weight().dim(1).is_ok_and(|c| c % 256 == 0),
+            _ => false,
+        });
+        if !ok {
+            return Ok(());
+        }
+        let conv = |q: &QLinear| -> Result<QLinear> {
+            let QLinear::Dense(l) = q else { unreachable!() };
+            let (rows, cols) = l.weight().dims2()?;
+            let v = l.weight().to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let bytes = crate::gguf::quantize_q8_repacked(&v, rows, cols);
+            let data = Tensor::from_vec(bytes, (rows, cols / 256 * crate::gguf::KKind::Q8.block_bytes()), &p.device)?;
+            Ok(QLinear::KQuant(crate::gguf::KQuant { kind: crate::gguf::KKind::Q8, data, rows, cols }))
+        };
+        self.down = conv(&self.down)?;
+        self.up = conv(&self.up)?;
+        if let Some(i) = &self.inject {
+            self.inject = Some(conv(i)?);
+        }
+        Ok(())
+    }
+
     /// The fused kernels that read packed weights will run (one GPU, not switched off).
     fn keeps_q8(p: &Placement) -> bool {
         #[cfg(feature = "cuda")]
@@ -444,11 +474,6 @@ impl PleTable {
     /// in parallel: a cold row is a random read from disk.
     pub fn gather(&self, ids: &[u64]) -> Result<Tensor> {
         use rayon::prelude::*;
-        // all reads requested up front: the disk serves them at queue depth (~5x faster on NVMe
-        // than one fault per worker thread at a time)
-        if ids.len() > 1 {
-            self.request(ids);
-        }
         let mut out = vec![0f32; ids.len() * self.cols];
         let row = |id: u64, dst: &mut [f32]| -> Result<()> {
             let (p, r) = ((id / self.rows_per_part) as usize, (id % self.rows_per_part) as usize);
@@ -460,18 +485,40 @@ impl PleTable {
                 }
             }
         };
+        // a decode step's few rows are usually in memory: read them in order on this thread
+        // (the requests and the thread pool below cost ~60 us for 64 rows); the first slow row
+        // (from disk) sends the rest down the parallel path
+        let mut done = 0;
+        if ids.len() <= 256 && !self.slow_disk.load(Ordering::Relaxed) {
+            let t0 = std::time::Instant::now();
+            for (&id, dst) in ids.iter().zip(out.chunks_mut(self.cols)) {
+                row(id, dst)?;
+                done += 1;
+                if t0.elapsed().as_micros() > 200 {
+                    break;
+                }
+            }
+        }
+        let ids = &ids[done..];
+        let rest = &mut out[done * self.cols..];
+        // all reads requested up front: the disk serves them at queue depth (~5x faster on NVMe
+        // than one fault per worker thread at a time)
+        if ids.len() > 1 {
+            self.request(ids);
+        }
         // a cold row is a page fault on a random disk block: issue them all at once so the
         // reads overlap (a decode step needs one row per n-gram head, all independent)
         if ids.len() > 1 {
             ids.par_iter()
-                .zip(out.par_chunks_mut(self.cols))
+                .zip(rest.par_chunks_mut(self.cols))
                 .try_for_each(|(&id, dst)| row(id, dst))?;
         } else {
-            for (&id, dst) in ids.iter().zip(out.chunks_mut(self.cols)) {
+            for (&id, dst) in ids.iter().zip(rest.chunks_mut(self.cols)) {
                 row(id, dst)?;
             }
         }
-        let t = Tensor::from_vec(out, (ids.len(), self.cols), &Device::Cpu)?;
+        let n = out.len() / self.cols;
+        let t = Tensor::from_vec(out, (n, self.cols), &Device::Cpu)?;
         Ok(if self.scale != 1.0 {
             (t * self.scale as f64)?
         } else {
@@ -591,12 +638,16 @@ impl Ple {
         if ids.len() != t * self.hasher.head_sizes.len() {
             bail!("PLE needs the batch's token ids");
         }
-        Ok(self
-            .table
-            .gather(&ids)?
-            .reshape((t, ()))?
-            .to_dtype(dtype)?
-            .to_device(device)?)
+        let t0 = std::time::Instant::now();
+        let g = self.table.gather(&ids)?;
+        crate::hostprof::add("ple.gather", t0);
+        let t0 = std::time::Instant::now();
+        let h = g.reshape((t, ()))?.to_dtype(dtype)?;
+        crate::hostprof::add("ple.cast", t0);
+        let t0 = std::time::Instant::now();
+        let r = h.to_device(device)?;
+        crate::hostprof::add("ple.upload", t0);
+        Ok(r)
     }
 
     /// `x [T, hc*hidden]` -> `x + ple(x)`, given this layer's embeddings from [`Self::embed`];
@@ -615,6 +666,12 @@ impl Ple {
             .broadcast_mul(&value.unsqueeze(1)?)?
             .reshape((t, c))?;
         let normed = self.norm_conv.forward(&gated)?;
+        #[cfg(feature = "cuda")]
+        if let Some((slots, links)) = &b.chain {
+            if let Some(conv) = crate::kernels::step::ple_conv_chain(&normed, slots, links, &self.conv, state, self.dilation)? {
+                return Ok((x + (gated + candle_nn::ops::silu(&conv)?)?)?);
+            }
+        }
         let multi = b.per_substep(&[&normed], |r, sub| {
             let read = sub.prev_idx.as_ref().unwrap_or(&sub.state_idx);
             Ok(Some(self.conv_decode(&r[0], read, &sub.state_idx, &sub.fresh, state)?))

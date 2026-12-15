@@ -319,6 +319,11 @@ impl LayerKv {
         Self { k, v, dtype, fmt, rot: None, sim: None, idx: None }
     }
 
+    /// Whether keys or values go through the TurboQuant simulation (`CARBON_KV_TQ_SIM`).
+    pub fn simulated(&self) -> bool {
+        self.sim.is_some()
+    }
+
     /// Whether the pools hold packed vectors (not readable as activations).
     pub fn packed(&self) -> bool {
         self.fmt != KvFormat::Model

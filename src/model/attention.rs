@@ -26,6 +26,14 @@ static FUSED_DECODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 
 /// carbon's CUDA attention kernels (decode and prefill) are on unless `CARBON_FUSED_ATTN=0`
 /// or one failed once.
+/// `CARBON_ATTN_PREP` (default on): a decode step's norms, rotary, pool rotation and KV write in
+/// one launch (`attn_prep_tq4`, TurboQuant pools).
+#[cfg(feature = "cuda")]
+fn attn_prep_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CARBON_ATTN_PREP").map_or(true, |v| v != "0"))
+}
+
 pub(crate) fn fused_decode_enabled() -> bool {
     use std::sync::atomic::Ordering;
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -34,6 +42,52 @@ pub(crate) fn fused_decode_enabled() -> bool {
 }
 
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+/// Each query row of `s` under selection `x`: its visible slots appended to `slots`, the end
+/// offset to `starts` (the paged decode kernel's per-row tables).
+fn push_row_slots(s: &SeqCtx, x: &Selection, slots: &mut Vec<u32>, starts: &mut Vec<u32>) -> Result<()> {
+    let first = s.kv_len - s.q_len;
+    let words: Option<(Vec<u32>, usize)> = match x {
+        Selection::Blocks(QsaRows { bits: Some(bits), .. }) => Some((bits.flatten_all()?.to_vec1()?, bits.dim(1)?)),
+        _ => None,
+    };
+    for i in 0..s.q_len {
+        let end = first + i + 1;
+        match x {
+            Selection::Slots(v) => slots.extend_from_slice(v),
+            Selection::All => slots.extend_from_slice(&s.slots[..end]),
+            Selection::Blocks(rows) => {
+                let r = rows.ratio;
+                let visible = end / r;
+                let mut take = |k: usize| slots.extend_from_slice(&s.slots[k * r..(k + 1) * r]);
+                match (&words, rows.blocks.get(i)) {
+                    (Some((w, n)), _) => {
+                        let row = &w[i * n..(i + 1) * n];
+                        (0..visible).filter(|&k| row[k / 32] >> (k % 32) & 1 == 1).for_each(&mut take);
+                    }
+                    (None, Some(Some(list))) => list.iter().for_each(|&k| take(k as usize)),
+                    (None, _) => (0..visible).for_each(&mut take),
+                }
+                slots.extend_from_slice(&s.slots[visible * r..end]);
+            }
+        }
+        starts.push(slots.len() as u32);
+    }
+    Ok(())
+}
+
+/// The tiled prefill kernel's tables for one sequence alone.
+#[cfg(feature = "cuda")]
+fn single_prefill_ctx(s: &SeqCtx, device: &Device) -> Result<PrefillCtx> {
+    const TILE: usize = 64; // kernels::cuda::PREFILL_TILE
+    let tiles: Vec<u32> = (0..s.q_len).step_by(TILE).flat_map(|q0| [0u32, q0 as u32]).collect();
+    let nt = tiles.len();
+    Ok(PrefillCtx {
+        slots: Tensor::from_vec(s.slots[..s.kv_len].to_vec(), s.kv_len, device)?,
+        seqinfo: Tensor::from_vec(vec![0u32, s.q_len as u32, 0, s.kv_len as u32], 4, device)?,
+        tiles: Tensor::from_vec(tiles, nt, device)?,
+    })
+}
+
 fn disable_fused_decode(e: &anyhow::Error) {
     if FUSED_DECODE.swap(false, std::sync::atomic::Ordering::Relaxed) {
         tracing::warn!("fused attention kernels disabled, using the generic path: {e:#}");
@@ -139,6 +193,28 @@ pub struct DeviceBatch {
     /// per token row, u32 `[T]`, the recurrent-state slot it leaves its state in, and its chain
     /// link (bit 0 fresh, bit 1 not the first row of its sequence, `>> 8` rows that follow).
     pub chain: Option<(Tensor, Tensor)>,
+    /// A static batch's packed-upload layout ([`Self::upload_packed`]), made on first use.
+    packer: std::sync::OnceLock<Packer>,
+}
+
+/// Where each table of a static batch comes from in one packed upload: a staging buffer of
+/// `[lens of the tables][each table's words at a fixed offset]` and the `batch_unpack` segment
+/// list that copies (or expands) them into the batch's tables.
+struct Packer {
+    stage: Tensor,
+    segs: Tensor,
+    /// Per table: offset in the stage (words) and capacity (source words).
+    offs: Vec<(usize, usize)>,
+}
+
+/// How `batch_unpack` fills a table: copy, repeat each word `w` times, or gather `w`-wide rows
+/// of a 2- or 4-byte table at the uploaded indices.
+#[derive(Clone, Copy)]
+enum Fill {
+    Copy,
+    Repeat(usize),
+    /// Row width, element bytes, and whether the rows come from the sin table (else cos).
+    Gather(usize, usize, bool),
 }
 
 impl DeviceBatch {
@@ -236,6 +312,7 @@ impl DeviceBatch {
                 Some((a, b)) => Some((a.copy()?, b.copy()?)),
                 None => None,
             },
+            packer: std::sync::OnceLock::new(),
         })
     }
 
@@ -248,6 +325,112 @@ impl DeviceBatch {
             }
             _ => false,
         }
+    }
+
+    /// The tables a packed upload fills, in order, and how (as a static batch fills them).
+    fn pack_tables(&self) -> Result<Vec<(&Tensor, Fill)>> {
+        let Some(pc) = &self.paged else {
+            bail!("batch has no fused decode tables");
+        };
+        let mut v = Vec::new();
+        if let Some(f) = &self.fresh {
+            v.push((f, Fill::Copy));
+        }
+        if let Some((steps, order)) = &self.substeps {
+            for s in steps {
+                v.push((&s.rows, Fill::Copy));
+                v.push((&s.state_idx, Fill::Copy));
+                v.push((&s.fresh, Fill::Copy));
+                if let Some(p) = &s.prev_idx {
+                    v.push((p, Fill::Copy));
+                }
+            }
+            v.push((order, Fill::Copy));
+        }
+        if let Some((a, b)) = &self.chain {
+            v.push((a, Fill::Copy));
+            v.push((b, Fill::Copy));
+        }
+        let (ct, st) = self.rotary.tables();
+        let w = self.cos.dims().last().copied().unwrap_or(1);
+        v.push((&self.cos, Fill::Gather(w, ct.dtype().size_in_bytes(), false)));
+        v.push((&self.sin, Fill::Gather(w, st.dtype().size_in_bytes(), true)));
+        v.push((&self.scatter_idx, Fill::Repeat(self.scatter_idx.dims().get(1).copied().unwrap_or(1))));
+        v.push((&self.state_idx, Fill::Copy));
+        v.push((&pc.starts, Fill::Copy));
+        v.push((&pc.slots, Fill::Copy));
+        Ok(v)
+    }
+
+    /// Overwrite this static batch's tables with `host`'s ([`Self::build_host`], same layout):
+    /// one upload and one kernel, where [`Self::copy_from`] makes some 20 copies.
+    #[cfg(feature = "cuda")]
+    pub fn upload_packed(&self, host: &DeviceBatch) -> Result<()> {
+        let mine = self.pack_tables()?;
+        let theirs = host.pack_tables()?;
+        let same = |a: Option<()>, b: Option<()>| a.is_some() == b.is_some();
+        if mine.len() != theirs.len()
+            || host.num_tokens != self.num_tokens
+            || !same(self.fresh.as_ref().map(|_| ()), host.fresh.as_ref().map(|_| ()))
+            || !same(self.chain.as_ref().map(|_| ()), host.chain.as_ref().map(|_| ()))
+            || self.ple_emb.len() != host.ple_emb.len()
+        {
+            bail!("batch does not fit the captured graph");
+        }
+        let pk = match self.packer.get() {
+            Some(p) => p,
+            None => {
+                let mut offs = Vec::with_capacity(mine.len());
+                let mut segs: Vec<u64> = Vec::with_capacity(4 * mine.len());
+                let mut off = mine.len();
+                let (ct, st) = self.rotary.tables();
+                for (t, fill) in &mine {
+                    let n = t.elem_count();
+                    let (kind, table, w, cap) = match *fill {
+                        Fill::Copy => (0u64, 0u64, 1usize, n),
+                        Fill::Repeat(w) => (1, 0, w, n / w.max(1)),
+                        Fill::Gather(w, es, sin) => {
+                            let tab = if sin { st } else { ct };
+                            (if es == 2 { 2 } else { 3 }, crate::kernels::cuda::device_address(tab)?, w, n / w.max(1))
+                        }
+                    };
+                    segs.extend_from_slice(&[crate::kernels::cuda::device_address(t)?, table, off as u64 | (kind << 32), w as u64]);
+                    offs.push((off, cap));
+                    off += cap;
+                }
+                let words: Vec<u32> = segs.iter().flat_map(|x| [*x as u32, (x >> 32) as u32]).collect();
+                let device = self.state_idx.device();
+                let p = Packer {
+                    stage: Tensor::zeros(off, DType::U32, device)?,
+                    segs: Tensor::from_vec(words, 8 * mine.len(), device)?,
+                    offs,
+                };
+                let _ = self.packer.set(p);
+                self.packer.get().expect("packer")
+            }
+        };
+        let mut buf = vec![0u32; pk.offs.last().map_or(0, |o| o.0)];
+        for (i, ((t, fill), &(off, cap))) in theirs.iter().zip(&pk.offs).enumerate() {
+            let words = t.flatten_all()?.to_vec1::<u32>()?;
+            let n = match fill {
+                // the host batch has the slots, not their broadcast
+                Fill::Repeat(w) if t.rank() == 2 => words.len() / w,
+                _ => words.len(),
+            };
+            if n > cap {
+                bail!("batch does not fit the captured graph");
+            }
+            buf[i] = n as u32;
+            if buf.len() < off + n {
+                buf.resize(off + n, 0);
+            }
+            buf[off..off + n].copy_from_slice(&words[..n]);
+        }
+        crate::kernels::cuda::batch_unpack(&pk.stage, &pk.segs, pk.offs.len(), &buf)?;
+        for (a, b) in self.ple_emb.iter().zip(&host.ple_emb) {
+            a.slice_set(b, 0, 0)?;
+        }
+        Ok(())
     }
 
     /// Overwrite this static batch's device tables in place with `o`'s (same batch size).
@@ -312,17 +495,42 @@ impl DeviceBatch {
         kv_width: usize,
         device: &Device,
     ) -> Result<Self> {
+        Self::build_in(meta, rotary, kv_width, device, false)
+    }
+
+    /// The tables [`Self::build`] makes for `device`, left on the host for
+    /// [`Self::upload_packed`] into a static batch: `cos` and `sin` hold the positions (u32
+    /// `[T]`) and `scatter_idx` the output slots (u32 `[T]`). No rope or images (mrope).
+    pub fn build_host(meta: &BatchMeta, rotary: &Rotary, kv_width: usize, device: &Device) -> Result<Self> {
+        if !meta.mrope.is_empty() {
+            bail!("packed batches have no multimodal rope");
+        }
+        Self::build_in(meta, rotary, kv_width, device, true)
+    }
+
+    fn build_in(meta: &BatchMeta, rotary: &Rotary, kv_width: usize, device: &Device, host: bool) -> Result<Self> {
         let t = meta.num_tokens();
-        let positions = Tensor::from_slice(&meta.positions, t, device)?;
+        // where the tables go (the layout still follows `device`)
+        let alloc = if host { &Device::Cpu } else { device };
         let max_pos = meta.positions.iter().copied().max().unwrap_or(0);
-        let (cos, sin) = if meta.mrope.is_empty() {
-            rotary.select(&positions, max_pos)?
+        let (cos, sin, scatter_idx) = if host {
+            if t > 0 && max_pos as usize >= rotary.max_positions() {
+                bail!("position {max_pos} exceeds the rope table ({}); raise --max-seq-len", rotary.max_positions());
+            }
+            let p = Tensor::from_slice(&meta.positions, t, alloc)?;
+            (p.clone(), p, Tensor::from_slice(&meta.out_loc, t, alloc)?)
         } else {
-            rotary.select_mrope(&meta.mrope, device)?
+            let positions = Tensor::from_slice(&meta.positions, t, device)?;
+            let (cos, sin) = if meta.mrope.is_empty() {
+                rotary.select(&positions, max_pos)?
+            } else {
+                rotary.select_mrope(&meta.mrope, device)?
+            };
+            let scatter_idx = Tensor::from_slice(&meta.out_loc, (t, 1), device)?
+                .broadcast_as((t, kv_width))?
+                .contiguous()?;
+            (cos, sin, scatter_idx)
         };
-        let scatter_idx = Tensor::from_slice(&meta.out_loc, (t, 1), device)?
-            .broadcast_as((t, kv_width))?
-            .contiguous()?;
 
         let b = meta.seqs.len();
         let lmax = meta.seqs.iter().map(|s| s.kv_len).max().unwrap_or(0);
@@ -359,8 +567,8 @@ impl DeviceBatch {
                 mask.extend(std::iter::repeat_n(MASK_VALUE, lmax - s.kv_len));
             }
             Some(DecodeCtx {
-                kv_idx: Tensor::from_vec(idx, b * lmax, device)?,
-                mask: Tensor::from_vec(mask, (b, 1, 1, lmax), device)?,
+                kv_idx: Tensor::from_vec(idx, b * lmax, alloc)?,
+                mask: Tensor::from_vec(mask, (b, 1, 1, lmax), alloc)?,
                 lmax,
             })
         } else {
@@ -402,8 +610,8 @@ impl DeviceBatch {
             }
             let n_starts = starts.len();
             Some(PagedCtx {
-                slots: Tensor::from_vec(slots.clone(), slots.len(), device)?,
-                starts: Tensor::from_vec(starts, n_starts, device)?,
+                slots: Tensor::from_vec(slots.clone(), slots.len(), alloc)?,
+                starts: Tensor::from_vec(starts, n_starts, alloc)?,
             })
         } else {
             None
@@ -433,14 +641,14 @@ impl DeviceBatch {
                 }
                 let n = rows.len();
                 steps.push(SubStep {
-                    rows: Tensor::from_vec(rows, n, device)?,
-                    state_idx: Tensor::from_vec(st, n, device)?,
-                    fresh: Tensor::from_vec(fr, n, device)?,
+                    rows: Tensor::from_vec(rows, n, alloc)?,
+                    state_idx: Tensor::from_vec(st, n, alloc)?,
+                    fresh: Tensor::from_vec(fr, n, alloc)?,
                     // always present for j > 0 (a captured graph needs the same shape every step)
-                    prev_idx: (j > 0).then(|| Tensor::from_vec(prev, n, device)).transpose()?,
+                    prev_idx: (j > 0).then(|| Tensor::from_vec(prev, n, alloc)).transpose()?,
                 });
             }
-            Some((steps, Tensor::from_vec(order, t, device)?))
+            Some((steps, Tensor::from_vec(order, t, alloc)?))
         } else {
             None
         };
@@ -456,7 +664,7 @@ impl DeviceBatch {
                     });
                 }
             }
-            Some((Tensor::from_vec(slots, t, device)?, Tensor::from_vec(links, t, device)?))
+            Some((Tensor::from_vec(slots, t, alloc)?, Tensor::from_vec(links, t, alloc)?))
         } else {
             None
         };
@@ -486,9 +694,9 @@ impl DeviceBatch {
             let n = slots.len();
             let nt = tiles.len();
             Some(PrefillCtx {
-                slots: Tensor::from_vec(slots, n, device)?,
-                seqinfo: Tensor::from_vec(seqinfo, b * 4, device)?,
-                tiles: Tensor::from_vec(tiles, nt, device)?,
+                slots: Tensor::from_vec(slots, n, alloc)?,
+                seqinfo: Tensor::from_vec(seqinfo, b * 4, alloc)?,
+                tiles: Tensor::from_vec(tiles, nt, alloc)?,
             })
         } else {
             None
@@ -500,7 +708,7 @@ impl DeviceBatch {
                 .iter()
                 .map(|s| u32::from(s.kv_len == s.q_len))
                 .collect();
-            Some(Tensor::from_vec(f, b, device)?)
+            Some(Tensor::from_vec(f, b, alloc)?)
         } else {
             None
         };
@@ -514,7 +722,7 @@ impl DeviceBatch {
             decode,
             paged,
             prefill,
-            state_idx: Tensor::from_vec(state_slots, b, device)?,
+            state_idx: Tensor::from_vec(state_slots, b, alloc)?,
             starts: meta.seqs.iter().map(|s| s.kv_len == s.q_len).collect(),
             fresh,
             tokens: meta.tokens.clone(),
@@ -524,6 +732,7 @@ impl DeviceBatch {
             ple_emb: vec![],
             substeps,
             chain,
+            packer: std::sync::OnceLock::new(),
         })
     }
 }
@@ -630,6 +839,13 @@ impl Indexer {
         let t = b.num_tokens;
         let (nh, d) = (self.heads, self.dim);
         let qk = self.qk.forward(x)?;
+        #[cfg(feature = "cuda")]
+        if attn_prep_enabled() && qk.device().is_cuda() && qk.dims() == [t, (nh + 1) * d] && qk.is_contiguous() {
+            let (qn, eps) = self.q_norm.parts();
+            if let Ok(q) = crate::kernels::cuda::qsa_prep(&qk, nh, d, qn, eps, &b.cos, &b.sin, pool, &b.scatter_idx) {
+                return Ok(q);
+            }
+        }
         let q = self.q_norm.forward(&qk.narrow(1, 0, nh * d)?.reshape((t, nh, d))?)?;
         let q = Rotary::apply(&q, &b.cos, &b.sin)?;
         let k = qk.narrow(1, nh * d, d)?.contiguous()?;
@@ -909,6 +1125,10 @@ impl Attention {
         let v = qkv.pop().expect("v").reshape((t, kvh * d))?;
         let mut k = qkv.pop().expect("k").reshape((t, kvh, d))?;
         let qp = qkv.pop().expect("q");
+        #[cfg(feature = "cuda")]
+        if let Some(o) = self.forward_prep_fused(x, &qp, &k.reshape((t, kvh * d))?, &v, b, kv)? {
+            return Ok(o);
+        }
         let (mut q, gate) = if self.output_gate {
             let qg = qp.reshape((t, h, 2 * d))?;
             (
@@ -925,23 +1145,62 @@ impl Attention {
         let q = Rotary::apply(&q, &b.cos, &b.sin)?;
         let k = Rotary::apply(&k, &b.cos, &b.sin)?.reshape((t, kvh * d))?;
         kv.write(&b.scatter_idx, &k, &v, kvh)?;
+        self.finish(x, q, None, gate, b, kv)
+    }
+
+    /// The norms, rotary, pool rotation and KV write of a decode step in one launch
+    /// (TurboQuant pools): `None` when the step does not qualify.
+    #[cfg(feature = "cuda")]
+    fn forward_prep_fused(&self, x: &Tensor, qp: &Tensor, k: &Tensor, v: &Tensor, b: &DeviceBatch, kv: &LayerKv) -> Result<Option<Tensor>> {
+        let (h, kvh, d) = (self.heads, self.kv_heads, self.head_dim);
+        let (Some((rot, _)), Some(_)) = (&kv.rot, &b.paged) else { return Ok(None) };
+        if kv.fmt != crate::kvcache::KvFormat::Turbo4 || kv.simulated() || !attn_prep_enabled() || !fused_decode_enabled()
+            || !crate::kernels::cuda::paged_decode_supported(h, kvh, d) || qp.dtype() != kv.dtype
+            || !matches!(qp.dtype(), candle_core::DType::BF16 | candle_core::DType::F16)
+        {
+            return Ok(None);
+        }
+        let t = b.num_tokens;
+        let norms = match (&self.q_norm, &self.k_norm) {
+            (Some(qn), Some(kn)) => {
+                let ((qw, eps), (kw, keps)) = (qn.parts(), kn.parts());
+                if eps != keps {
+                    return Ok(None);
+                }
+                Some((qw, kw, eps))
+            }
+            (None, None) => None,
+            _ => return Ok(None),
+        };
+        let qhead = if self.output_gate { 2 * d } else { d };
+        let (q, qr) = crate::kernels::cuda::attn_prep_tq4(
+            qp, qhead, k, v, norms, &b.cos, &b.sin, rot, &kv.k, &kv.v, &b.scatter_idx, h, kvh, d,
+        )?;
+        let gate = if self.output_gate { Some(qp.reshape((t, h, 2 * d))?.narrow(2, d, d)?.reshape((t, h * d))?) } else { None };
+        Ok(Some(self.finish(x, q, Some(qr), gate, b, kv)?))
+    }
+
+    /// Attention over the stored keys and values, the output gate and projection. `qr`: the
+    /// queries already in the pool's rotated space (for the fused decode).
+    fn finish(&self, x: &Tensor, q: Tensor, qr: Option<Tensor>, gate: Option<Tensor>, b: &DeviceBatch, kv: &LayerKv) -> Result<Tensor> {
+        let qr = qr.as_ref();
         let out = match (&self.indexer, &kv.idx) {
             (Some(ix), Some(pool)) => {
                 let qi = ix.queries(x, b, pool)?;
-                match self.qsa_decode_fused(ix, &qi, &q, b, kv, pool) {
+                match self.qsa_decode_fused(ix, &qi, &q, qr, b, kv, pool) {
                     Some(o) => o,
                     None => {
                         let sel = ix.select(&qi, b, pool)?;
                         if sel.iter().all(|s| matches!(s, Selection::All)) {
-                            self.attend_all(&q, b, kv)?
+                            self.attend_all(&q, qr, b, kv)?
                         } else {
-                            self.attend_selected(&q, b, kv, &sel)?
+                            self.attend_selected(&q, qr, b, kv, &sel)?
                         }
                     }
                 }
             }
             (Some(_), None) => bail!("QSA layer without an indexer key pool"),
-            _ => self.attend_all(&q, b, kv)?,
+            _ => self.attend_all(&q, qr, b, kv)?,
         };        let out = out.to_dtype(x.dtype())?;
         let out = match gate {
             Some(g) => (out * candle_nn::ops::sigmoid(&g)?)?,
@@ -953,12 +1212,12 @@ impl Attention {
     /// QSA decode entirely on the device: selection kernel, then the paged decode kernel over
     /// the selected slots. `None` (the host path runs) when either is unavailable.
     #[cfg(feature = "cuda")]
-    fn qsa_decode_fused(&self, ix: &Indexer, qi: &Tensor, q: &Tensor, b: &DeviceBatch, kv: &LayerKv, pool: &Tensor) -> Option<Tensor> {
+    fn qsa_decode_fused(&self, ix: &Indexer, qi: &Tensor, q: &Tensor, qr: Option<&Tensor>, b: &DeviceBatch, kv: &LayerKv, pool: &Tensor) -> Option<Tensor> {
         if !fused_decode_enabled() {
             return None;
         }
         match ix.select_device(qi, b, pool)? {
-            Ok(pc) => self.decode_fused(q, &pc, kv, None),
+            Ok(pc) => self.decode_fused(q, qr, &pc, kv, None),
             Err(e) => {
                 disable_fused_decode(&e);
                 None
@@ -967,15 +1226,16 @@ impl Attention {
     }
 
     #[cfg(not(feature = "cuda"))]
-    fn qsa_decode_fused(&self, _: &Indexer, _: &Tensor, _: &Tensor, _: &DeviceBatch, _: &LayerKv, _: &Tensor) -> Option<Tensor> {
+    fn qsa_decode_fused(&self, _: &Indexer, _: &Tensor, _: &Tensor, _: Option<&Tensor>, _: &DeviceBatch, _: &LayerKv, _: &Tensor) -> Option<Tensor> {
         None
     }
 
     /// Every query over its whole causal history.
-    fn attend_all(&self, q: &Tensor, b: &DeviceBatch, kv: &LayerKv) -> Result<Tensor> {
+    fn attend_all(&self, q: &Tensor, qr: Option<&Tensor>, b: &DeviceBatch, kv: &LayerKv) -> Result<Tensor> {
         let fused = match (&b.paged, &b.prefill) {
             (Some(pc), _) => self.decode_fused(
                 q,
+                qr,
                 pc,
                 kv,
                 b.chain.as_ref().map(|c| (&c.1, b.seqs.iter().map(|s| s.q_len).max().unwrap_or(1))),
@@ -1001,7 +1261,7 @@ impl Attention {
     }
 
     /// QSA: queries restricted to the indexer's selection.
-    fn attend_selected(&self, q: &Tensor, b: &DeviceBatch, kv: &LayerKv, sel: &[Selection]) -> Result<Tensor> {
+    fn attend_selected(&self, q: &Tensor, qr: Option<&Tensor>, b: &DeviceBatch, kv: &LayerKv, sel: &[Selection]) -> Result<Tensor> {
         let device = q.device();
         // a decode batch goes through the fused paged kernel with one slot list per query row:
         // a multi-token step (speculative verify) gives each row its own selection and causal end
@@ -1009,40 +1269,14 @@ impl Attention {
             let mut slots = Vec::new();
             let mut starts = vec![0u32];
             for (s, x) in b.seqs.iter().zip(sel) {
-                let first = s.kv_len - s.q_len;
-                let words: Option<(Vec<u32>, usize)> = match x {
-                    Selection::Blocks(QsaRows { bits: Some(bits), .. }) => Some((bits.flatten_all()?.to_vec1()?, bits.dim(1)?)),
-                    _ => None,
-                };
-                for i in 0..s.q_len {
-                    let end = first + i + 1;
-                    match x {
-                        Selection::Slots(v) => slots.extend_from_slice(v),
-                        Selection::All => slots.extend_from_slice(&s.slots[..end]),
-                        Selection::Blocks(rows) => {
-                            let r = rows.ratio;
-                            let visible = end / r;
-                            let mut take = |k: usize| slots.extend_from_slice(&s.slots[k * r..(k + 1) * r]);
-                            match (&words, rows.blocks.get(i)) {
-                                (Some((w, n)), _) => {
-                                    let row = &w[i * n..(i + 1) * n];
-                                    (0..visible).filter(|&k| row[k / 32] >> (k % 32) & 1 == 1).for_each(&mut take);
-                                }
-                                (None, Some(Some(list))) => list.iter().for_each(|&k| take(k as usize)),
-                                (None, _) => (0..visible).for_each(&mut take),
-                            }
-                            slots.extend_from_slice(&s.slots[visible * r..end]);
-                        }
-                    }
-                    starts.push(slots.len() as u32);
-                }
+                push_row_slots(s, x, &mut slots, &mut starts)?;
             }
             let (n, rows) = (slots.len(), starts.len());
             let pc = PagedCtx {
                 slots: Tensor::from_vec(slots, n, device)?,
                 starts: Tensor::from_vec(starts, rows, device)?,
             };
-            if let Some(o) = self.decode_fused(q, &pc, kv, None) {
+            if let Some(o) = self.decode_fused(q, qr, &pc, kv, None) {
                 return Ok(o);
             }
         }
@@ -1054,6 +1288,31 @@ impl Attention {
                     return Ok(o);
                 }
             }
+        }
+        // packed (TurboQuant) pools are only read by the fused kernels: a batch of several
+        // sequences (concurrent prompts, or a prefill chunk next to decode rows) runs them one
+        // sequence at a time
+        #[cfg(feature = "cuda")]
+        if kv.packed() {
+            let mut outs = Vec::with_capacity(b.seqs.len());
+            for (s, x) in b.seqs.iter().zip(sel) {
+                let qs = q.narrow(0, s.q_start, s.q_len)?;
+                let o = match x {
+                    Selection::All => self.prefill_fused(&qs, &single_prefill_ctx(s, device)?, kv),
+                    Selection::Blocks(QsaRows { bits: Some(bits), ratio, .. }) => {
+                        self.prefill_fused_qsa(&qs, &single_prefill_ctx(s, device)?, kv, bits, *ratio)
+                    }
+                    _ => {
+                        let (mut slots, mut starts) = (Vec::new(), vec![0u32]);
+                        push_row_slots(s, x, &mut slots, &mut starts)?;
+                        let (n, rows) = (slots.len(), starts.len());
+                        let pc = PagedCtx { slots: Tensor::from_vec(slots, n, device)?, starts: Tensor::from_vec(starts, rows, device)? };
+                        self.decode_fused(&qs, None, &pc, kv, None)
+                    }
+                };
+                outs.push(anyhow::Context::context(o, "packed KV pools are only read by the fused CUDA attention kernels (unavailable)")?);
+            }
+            return Ok(if outs.len() == 1 { outs.pop().unwrap() } else { Tensor::cat(&outs, 0)? });
         }
         let mut outs = Vec::with_capacity(b.seqs.len());
         for (s, x) in b.seqs.iter().zip(sel) {
@@ -1146,7 +1405,7 @@ impl Attention {
 
     /// carbon's fused paged-attention kernel; `None` when unavailable (the caller falls back).
     #[cfg(feature = "cuda")]
-    fn decode_fused(&self, q: &Tensor, pc: &PagedCtx, kv: &LayerKv, links: Option<(&Tensor, usize)>) -> Option<Tensor> {
+    fn decode_fused(&self, q: &Tensor, qr: Option<&Tensor>, pc: &PagedCtx, kv: &LayerKv, links: Option<(&Tensor, usize)>) -> Option<Tensor> {
         use crate::kernels::cuda;
         let (h, kvh, d) = (self.heads, self.kv_heads, self.head_dim);
         if !cuda::paged_decode_supported(h, kvh, d) {
@@ -1154,7 +1413,10 @@ impl Attention {
         }
         let run = || -> Result<Tensor> {
             let b = q.dim(0)?;
-            let q = kv.rotate_queries(&q.to_dtype(kv.dtype)?.reshape((b, h, d))?)?;
+            let q = match qr {
+                Some(r) => r.clone(),
+                None => kv.rotate_queries(&q.to_dtype(kv.dtype)?.reshape((b, h, d))?)?,
+            };
             let o = cuda::paged_decode(
                 &q,
                 &kv.k,
@@ -1244,7 +1506,7 @@ impl Attention {
     }
 
     #[cfg(not(feature = "cuda"))]
-    fn decode_fused(&self, _: &Tensor, _: &PagedCtx, _: &LayerKv, _: Option<(&Tensor, usize)>) -> Option<Tensor> {
+    fn decode_fused(&self, _: &Tensor, _: Option<&Tensor>, _: &PagedCtx, _: &LayerKv, _: Option<(&Tensor, usize)>) -> Option<Tensor> {
         None
     }
 

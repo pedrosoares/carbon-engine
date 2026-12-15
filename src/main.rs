@@ -235,6 +235,11 @@ struct EngineArgs {
     /// Confidence a draft needs for the head to draft one more (`--mtp-drafts` above 2).
     #[arg(long, default_value_t = 0.6)]
     mtp_min_prob: f32,
+    /// MTP drafts score only the tokens in this file (little-endian 32-bit token ids, e.g.
+    /// Strata's draft_vocab.bin): the draft head reads those rows of a K-quant LM head instead
+    /// of all of them. Output is unchanged; drafts outside the subset are never proposed.
+    #[arg(long)]
+    mtp_draft_vocab: Option<String>,
     /// Do not load the checkpoint's vision tower: no image input, its VRAM (~0.9 GB for
     /// Qwen3.6 / 3.8) goes to the KV and expert caches.
     #[arg(long)]
@@ -286,6 +291,10 @@ impl EngineArgs {
         // the GGUF loader finds the projector through the environment
         if let Some(m) = &self.mmproj {
             std::env::set_var("CARBON_MMPROJ", m);
+        }
+        // and the model head its draft vocabulary
+        if let Some(v) = &self.mtp_draft_vocab {
+            std::env::set_var("CARBON_MTP_DRAFT_VOCAB", v);
         }
         let layer_split = if self.layer_split.trim().is_empty() {
             vec![]

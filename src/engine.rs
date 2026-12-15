@@ -138,10 +138,17 @@ impl Default for NgramSpec {
 /// Tests only: a draft from the request's tokens so far (see `Engine::mtp_oracle`).
 pub type MtpOracle = std::sync::Arc<dyn Fn(&[u32]) -> u32 + Send + Sync>;
 
-/// Most decoding sequences a speculative (MTP verify) step takes; larger batches decode one
-/// token per step. Measured on Qwen3.8-Flash-Next with offloaded experts (RTX 5090): +37% at one
+/// Most rows a speculative (MTP verify) step takes: the decode kernels' widest step.
+pub const MTP_MAX_ROWS: usize = 16;
+
+/// Most decoding sequences a speculative (MTP verify) step takes with resident experts (two rows
+/// each at most); larger batches decode one token per step. Qwen4-35B-A3B UD-Q4_K_XL on an RTX
+/// 5090, per request: 3 requests 182 -> 260 tok/s, 4: 167 -> 216, 6: 134 -> 181 (from a cap of 2).
+pub const MTP_MAX_BATCH: usize = MTP_MAX_ROWS / 2;
+
+/// The same with offloaded experts. Measured on Qwen3.8-Flash-Next (RTX 5090): +37% at one
 /// sequence, +13% at two, -21% at four (each verified token adds its own expert copies).
-pub const MTP_MAX_BATCH: usize = 2;
+pub const MTP_MAX_BATCH_OFFLOAD: usize = 2;
 
 pub struct Engine {
     pub cfg: Arc<ModelConfig>,
@@ -166,8 +173,12 @@ pub struct Engine {
     ngram: Option<NgramSpec>,
     /// Stages roll a verify step's recurrent state back themselves (`Stage::spec_rollback`)
     /// rather than through spare per-token state slots.
+    /// `--cuda-graphs`: MTP draft steps are captured too.
+    cuda_graphs: bool,
     rollback_in_place: bool,
     pub spare_states: usize,
+    /// Most sequences a verify step takes (`MTP_MAX_BATCH`, or `MTP_MAX_BATCH_OFFLOAD`).
+    spec_max_batch: usize,
     /// Tests only: replaces the MTP head's draft with `oracle(request tokens so far)`, so the
     /// accept path of speculative decoding can be exercised with a random head.
     #[doc(hidden)]
@@ -300,8 +311,15 @@ impl Engine {
         };
         let speculating = (ec.mtp_speculate || ngram.is_some()) && speculation_supported;
         // verify steps put each draft's recurrent state in a spare slot
+        // (sized before the stages decide where experts live: wide batches unless offloading
+        // was asked for; an `auto` that ends up offloading keeps the narrow cap below)
+        let wide = {
+            use crate::model::moe::MoeStrategy as S;
+            !matches!(ec.moe.strategy, S::Offload | S::Cpu | S::Hybrid)
+        };
+        let max_batch = if wide { MTP_MAX_BATCH } else { MTP_MAX_BATCH_OFFLOAD };
         let spare_states = if speculating && cfg.is_hybrid() && !rollback_in_place {
-            MTP_MAX_BATCH * spec_drafts
+            (1..=max_batch).map(|c| c * spec_drafts.min((MTP_MAX_ROWS / c).saturating_sub(1))).max().unwrap_or(0)
         } else {
             0
         };
@@ -474,9 +492,12 @@ impl Engine {
         // pinned memory, while every token needs rows from random places of the PLE table: fill
         // the memory left with the table (CARBON_PLE_PRELOAD=0: only cache rows as they are used)
         let offloads = stages.iter().any(|s| s.expert_bank().is_some());
-        if offloads && !prefetchers.is_empty() && !std::env::var("CARBON_PLE_PRELOAD").is_ok_and(|v| v == "0") {
+        let spec_max_batch = if offloads { MTP_MAX_BATCH_OFFLOAD } else { max_batch };
+        // Without offloaded experts too: a step's rows are then mapped pages rather than page
+        // faults (~250 -> ~50 us of host time before each 10-request decode step)
+        if !prefetchers.is_empty() && !std::env::var("CARBON_PLE_PRELOAD").is_ok_and(|v| v == "0") {
             let p = prefetchers.clone();
-            if let Some(g) = src.gguf() {
+            if let Some(g) = src.gguf().filter(|_| offloads) {
                 g.release_loaded_files();
             }
             std::thread::Builder::new()
@@ -537,8 +558,10 @@ impl Engine {
             mtp_min_prob: ec.mtp_min_prob,
             ngram: ngram.map(|n| NgramSpec { drafts: spec_drafts, ..n }),
             rollback_in_place,
+            cuda_graphs: ec.cuda_graphs,
             mtp,
             spare_states,
+            spec_max_batch,
             mtp_oracle: None,
             vision,
             image_processor,
@@ -576,15 +599,22 @@ impl Engine {
         inject: &[(usize, Tensor)],
     ) -> Result<(Tensor, Tensor)> {
         debug_assert!(meta.validate().is_ok());
+        let t0 = std::time::Instant::now();
         let mut hidden = self.head.embed_with(tokens, inject)?;
+        crate::hostprof::add("v.embed", t0);
+        let t0 = std::time::Instant::now();
         for s in &self.stages {
             hidden = s.forward(&meta, hidden)?;
         }
+        crate::hostprof::add("v.stages", t0);
         if sample_rows.is_empty() {
             let z = Tensor::zeros((0, self.cfg.vocab_size), DType::F32, &self.head.device)?;
             return Ok((z, hidden));
         }
-        Ok((self.head.logits(&hidden, sample_rows)?, hidden))
+        let t0 = std::time::Instant::now();
+        let l = self.head.logits(&hidden, sample_rows)?;
+        crate::hostprof::add("v.logits", t0);
+        Ok((l, hidden))
     }
 
     /// Run the vision tower on one image: its language-model tokens `[n, hidden]` on the head
@@ -634,6 +664,11 @@ impl Engine {
         self.mtp.is_some()
     }
 
+    /// Most decoding sequences a speculative step takes.
+    pub fn spec_max_batch(&self) -> usize {
+        self.spec_max_batch
+    }
+
     /// Decode with the MTP head's drafts (verify steps) rather than only scoring them.
     pub fn mtp_speculates(&self) -> bool {
         self.mtp_speculate
@@ -677,21 +712,88 @@ impl Engine {
         chained: bool,
         scored: bool,
     ) -> Result<(Vec<u32>, Vec<f32>, Tensor)> {
+        self.mtp_draft_scored_then(meta, hidden, next, rows, chained, scored, None)
+    }
+
+    /// [`Engine::mtp_draft_scored`]; `then`: the draft step likely to follow (one token per
+    /// sequence, drafted from every row), whose tables are uploaded while this one runs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mtp_draft_scored_then(
+        &self,
+        meta: &BatchMeta,
+        hidden: &Tensor,
+        next: &[u32],
+        rows: &[u32],
+        chained: bool,
+        scored: bool,
+        then: Option<&BatchMeta>,
+    ) -> Result<(Vec<u32>, Vec<f32>, Tensor)> {
         let m = self.mtp.as_ref().context("no MTP head")?;
-        let emb = self.head.embed_single(next)?;
+        let t0 = std::time::Instant::now();
+        // queued on the device already (chain_inputs): the replay does not read it
+        #[cfg(feature = "cuda")]
+        let ready = self.cuda_graphs && chained && m.flash().is_some_and(|f| meta.seqs.iter().all(|s| s.q_len == 1) && f.inputs_ready(rows.len()));
+        #[cfg(not(feature = "cuda"))]
+        let ready = false;
+        let mut emb = if ready { hidden.clone() } else { self.head.embed_single(next)? };
+        crate::hostprof::add("d.embed", t0);
+        #[cfg(feature = "cuda")]
+        if let (true, Some(f)) = (self.cuda_graphs, m.flash()) {
+            let post = |mixed: &Tensor| -> Result<Tensor> {
+                let (logits, _) = self.head.project_draft(mixed)?;
+                Ok(crate::kernels::cuda::logit_pick_dev(&logits)?)
+            };
+            let t0 = std::time::Instant::now();
+            let dg = f.draft_graphed(meta, hidden, &emb, rows, &post)?;
+            crate::hostprof::add("d.graphed", t0);
+            if let Some((picks, multi)) = dg {
+                if let Some(nm) = then {
+                    f.prepare_graphed(nm, nm.seqs.len())?;
+                    // the next step's inputs from this one's outputs, on the device
+                    if nm.seqs.len() == rows.len() && mtp_chain_inputs() {
+                        let t0 = std::time::Instant::now();
+                        match self.head.embed_picks(&picks) {
+                            Ok(emb) => {
+                                f.chain_inputs(rows.len(), &multi, &emb)?;
+                            }
+                            Err(e) => {
+                                tracing::warn!("MTP draft inputs stay on the host: {e:#}");
+                                MTP_CHAIN_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                        crate::hostprof::add("d.chain", t0);
+                    }
+                }
+                let vocab = self.head.draft_ids();
+                let t0 = std::time::Instant::now();
+                let pv = picks.to_vec2::<f32>()?;
+                crate::hostprof::add("d.readback", t0);
+                let (ids, probs) = pv
+                    .into_iter()
+                    .map(|r| (vocab.map_or(r[0].to_bits(), |v| v[r[0].to_bits() as usize]), r[1]))
+                    .unzip();
+                return Ok((ids, probs, multi));
+            }
+            if ready {
+                // not replayed (the batch outgrew the graph): the real embedding for the eager step
+                f.unchain();
+                emb = self.head.embed_single(next)?;
+            }
+        }
         let (mixed, multi) = m.forward(meta, hidden, &emb, rows, chained)?;
         if rows.is_empty() {
             return Ok((vec![], vec![], multi));
         }
-        let logits = self.head.project(&mixed)?;
+        let (logits, vocab) = self.head.project_draft(&mixed)?;
+        let to_token = |i: u32| vocab.map_or(i, |v| v[i as usize]);
         #[cfg(feature = "cuda")]
         if logits.device().is_cuda() {
             if let Ok(picks) = crate::kernels::cuda::logit_pick(&logits) {
-                let (ids, probs) = picks.into_iter().unzip();
+                let (ids, probs) = picks.into_iter().map(|(i, p)| (to_token(i), p)).unzip();
                 return Ok((ids, probs, multi));
             }
         }
-        let ids = logits.argmax(1)?.to_vec1::<u32>()?;
+        let ids = logits.argmax(1)?.to_vec1::<u32>()?.into_iter().map(to_token).collect();
         let probs = if scored {
             // p(argmax) = 1 / sum(exp(logit - max))
             let max = logits.max_keepdim(1)?;
@@ -714,6 +816,14 @@ impl Engine {
     }
 
     /// Drafts per verify step (`--mtp-drafts`).
+    /// Forget draft-step inputs queued ahead (the drafting is over).
+    pub fn mtp_unchain(&self) {
+        #[cfg(feature = "cuda")]
+        if let Some(f) = self.mtp.as_ref().and_then(|m| m.flash()) {
+            f.unchain();
+        }
+    }
+
     pub fn mtp_drafts(&self) -> usize {
         self.mtp_max_drafts
     }
@@ -757,3 +867,16 @@ impl Engine {
         self.stages.iter().flat_map(|s| s.stats()).collect()
     }
 }
+
+/// `CARBON_MTP_CHAIN_INPUTS` (default on): a draft step's inputs queued on the device behind the
+/// step before (with `CARBON_MTP_PREPARE`).
+#[cfg(feature = "cuda")]
+fn mtp_chain_inputs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CARBON_MTP_CHAIN_INPUTS").map_or(true, |v| v != "0"))
+        && !MTP_CHAIN_OFF.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Set when [`mtp_chain_inputs`] failed once.
+#[cfg(feature = "cuda")]
+static MTP_CHAIN_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
