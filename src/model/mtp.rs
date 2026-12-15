@@ -749,6 +749,7 @@ fn batch_sig(meta: &BatchMeta) -> Vec<u64> {
     v
 }
 
+#[cfg(feature = "cuda")]
 mod graphs {
     use super::super::attention::DeviceBatch;
     use candle_core::cuda_backend::cudarc::driver::CudaGraph;

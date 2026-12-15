@@ -331,17 +331,17 @@ struct RouterArgs {
 }
 
 /// Whether [`MoeStep::compute`] takes the one-launch path (moe_fused).
-fn moe_fused_fits(t: usize, kk: usize, h: usize, n: usize) -> bool {
+fn moe_fused_fits(dev: &Device, t: usize, kk: usize, h: usize, n: usize) -> bool {
     // more than 8 rows: two token groups of at most 8 (moe_step.cu), each with at most 64 pairs
     let group = if t > 8 { t.div_ceil(2) } else { t };
-    t >= 2 && t <= 16 && group * kk <= 64 && h % 64 == 0 && n % 32 == 0 && h / 64 <= MOE_FUSED_RANGES && moe_fused_enabled()
+    t >= 2 && t <= 16 && group * kk <= 64 && h % 64 == 0 && n % 32 == 0 && h / 64 <= MOE_FUSED_RANGES && moe_fused_enabled(dev)
 }
 
 /// Whether [`MoeStep`] takes `t` rows with `top_k` experts in one fused launch (wider steps run
 /// in pieces).
-pub fn moe_fused_rows(t: usize, top_k: usize) -> bool {
+pub fn moe_fused_rows(dev: &Device, t: usize, top_k: usize) -> bool {
     let group = if t > 8 { t.div_ceil(2) } else { t };
-    t <= 16 && group * top_k <= 64 && moe_fused_enabled()
+    t <= 16 && group * top_k <= 64 && moe_fused_enabled(dev)
 }
 
 /// `CARBON_MOE_ROUTE_FUSED` (default on): moe_fused runs the router's blocks as its first tickets.
@@ -381,10 +381,17 @@ fn moe_grouped_enabled(dev: &Device) -> bool {
 /// Column ranges (`H / 64`) the fused MoE step's counters cover.
 const MOE_FUSED_RANGES: usize = 256;
 
-/// `CARBON_MOE_FUSED` (default on): multi-token MoE steps in one launch ([`MoeStep::compute`]).
-fn moe_fused_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("CARBON_MOE_FUSED").map_or(true, |v| v != "0"))
+/// `CARBON_MOE_FUSED`: multi-token MoE steps in one launch ([`MoeStep::compute`]); on by default
+/// on GPUs of compute capability 8.0 and later. The ROCm builds report 7.5: on AMD GPUs the
+/// launch's blocks do not give a token the same sums alone and in a longer step.
+fn moe_fused_enabled(dev: &Device) -> bool {
+    static ENV: OnceLock<Option<bool>> = OnceLock::new();
+    static TC: OnceLock<bool> = OnceLock::new();
+    match (ENV.get_or_init(|| std::env::var("CARBON_MOE_FUSED").ok().map(|v| v != "0")), dev) {
+        (Some(on), _) => *on,
+        (None, Device::Cuda(d)) => *TC.get_or_init(|| k::has_tensor_cores(d)),
+        _ => false,
+    }
 }
 
 /// The fused MoE step's ticket and completion counters on `dev`: zero between launches (each
@@ -433,7 +440,7 @@ impl<'a> MoeStep<'a> {
         let logits = empty(t * (e + 1), DType::F32, dev)?;
         let count = table.route_counters(dev, t)?;
         let at = raw_ptr(&route)?;
-        if defer && moe_route_fused_enabled() && moe_fused_fits(t, top_k, h, table.inter) && h * 4 <= t.min(8) * k::kq_prep_stride(h) * 4 {
+        if defer && moe_route_fused_enabled() && moe_fused_fits(dev, t, top_k, h, table.inter) && h * 4 <= t.min(8) * k::kq_prep_stride(h) * 4 {
             let router = RouterArgs {
                 x,
                 gate: raw_ptr(gate)?,
@@ -472,7 +479,7 @@ impl<'a> MoeStep<'a> {
 
     /// The routed experts' weighted sum plus the gated shared expert, `[T, H]`.
     pub fn compute(&self) -> Result<Tensor> {
-        if self.router.is_some() && !moe_fused_fits(self.t, self.top_k, self.table.hidden, self.table.inter) {
+        if self.router.is_some() && !moe_fused_fits(self.route.device(), self.t, self.top_k, self.table.hidden, self.table.inter) {
             candle_core::bail!("moe step: deferred routing without the fused launch");
         }
         let (tb, t, kk) = (self.table, self.t, self.top_k);
@@ -486,7 +493,7 @@ impl<'a> MoeStep<'a> {
         let act = empty(t * kt * stride, DType::F32, dev)?;
         let y = empty((t, h), self.dtype, dev)?;
         let ids = raw_ptr(&self.route)?;
-        if moe_fused_fits(t, kk, h, n) {
+        if moe_fused_fits(dev, t, kk, h, n) {
             // one launch: gate/up, down and the sum (moe_fused); same arithmetic as the three below
             let cnt = moe_fused_counters(dev)?;
             let part = empty((t * kk + t) * h, DType::F32, dev)?;

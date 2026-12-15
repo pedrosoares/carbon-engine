@@ -429,7 +429,8 @@ pub fn kernel_selftest(device: &Device, dtype: DType) -> Vec<(&'static str, Resu
                 "carbon paged decode attention (vs cpu)",
                 Box::new(move || check_paged_decode(d, dtype)),
             ));
-            if dtype != DType::F32 {
+            // (the tensor-core attention module: not in the ROCm builds)
+            if dtype != DType::F32 && matches!(d, Device::Cuda(c) if crate::kernels::cuda::has_tensor_cores(c)) {
                 ops.push((
                     "carbon attention prep, turbo4 pools (vs tensor ops)",
                     Box::new(move || check_attn_prep(d, dtype)),

@@ -735,6 +735,7 @@ impl Engine {
         let ready = self.cuda_graphs && chained && m.flash().is_some_and(|f| meta.seqs.iter().all(|s| s.q_len == 1) && f.inputs_ready(rows.len()));
         #[cfg(not(feature = "cuda"))]
         let ready = false;
+        #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
         let mut emb = if ready { hidden.clone() } else { self.head.embed_single(next)? };
         crate::hostprof::add("d.embed", t0);
         #[cfg(feature = "cuda")]
